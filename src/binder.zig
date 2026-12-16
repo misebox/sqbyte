@@ -871,7 +871,7 @@ pub const Binder = struct {
 
     pub fn createQuery(self: *Binder) Error!*Query {
         const query = try self.arena.create(Query);
-        query.* = .{ .ctx = self.ctx, .storage = .init(self.ctx.gpa), .cache_storage = .init(self.ctx.gpa) };
+        query.* = .{ .ctx = self.ctx, .storage = .{ .gpa = self.ctx.gpa }, .cache_storage = .{ .gpa = self.ctx.gpa } };
         try self.ctx.queries.append(self.ctx.gpa, query);
         return query;
     }

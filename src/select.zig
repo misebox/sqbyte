@@ -405,8 +405,8 @@ pub const Query = struct {
 
     /// 直前の next で得た行
     row: []Value = &.{},
-    storage: std.heap.ArenaAllocator,
-    cache_storage: std.heap.ArenaAllocator,
+    storage: context.Temp,
+    cache_storage: context.Temp,
     core_position: usize = 0,
     distinct: RowMap = .init(&.{}),
     remaining: ?u64 = null,
@@ -431,7 +431,7 @@ pub const Query = struct {
     }
 
     pub fn open(self: *Query) Error!void {
-        _ = self.storage.reset(.retain_capacity);
+        self.storage.release(.{});
         self.buffered = null;
         self.buffer_position = 0;
         self.core_position = 0;
@@ -610,7 +610,7 @@ pub const Query = struct {
     /// FROM 句の副問い合わせとして、全ての行を返す
     pub fn materialize(self: *Query) Error![]const []const Value {
         if (self.materialized) |rows| if (!self.is_correlated and self.materialized_run == self.ctx.run) return rows;
-        _ = self.cache_storage.reset(.retain_capacity);
+        self.cache_storage.release(.{});
         const arena = self.cache_storage.allocator();
         var rows: std.ArrayList([]const Value) = .empty;
         const mark = self.ctx.temp.mark();
@@ -627,7 +627,7 @@ pub const Query = struct {
 
     fn prepareCache(self: *Query, subquery: *ast.Subquery) Error!bool {
         if (!self.is_correlated and subquery.cache.run == self.ctx.run) return true;
-        _ = self.cache_storage.reset(.retain_capacity);
+        self.cache_storage.release(.{});
         subquery.cache = .{};
         return false;
     }

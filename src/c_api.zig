@@ -54,6 +54,11 @@ const Cursor = struct {
     }
 };
 
+export fn sqbyte_version() [*:0]const u8 {
+    const version: [:0]const u8 = @import("build_options").version ++ "";
+    return version.ptr;
+}
+
 // ---- 接続 ----
 
 export fn sqbyte_open(path: [*:0]const u8, result: *?*Connection) c_int {

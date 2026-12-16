@@ -37,6 +37,9 @@ enum {
     SQBYTE_BLOB = 4
 };
 
+/* The library version, such as "0.1.0". */
+const char *sqbyte_version(void);
+
 /* An empty path or ":memory:" opens an in-memory database. */
 int sqbyte_open(const char *path, sqbyte_db **db);
 

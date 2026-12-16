@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Remove debug information and unwind tables");
     const unwind_tables: ?std.builtin.UnwindTables = if (strip orelse false) .none else null;
     const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption(bool, "json", b.option(bool, "json", "Include the JSON functions (default: true)") orelse true);
 
     const module = b.addModule("sqbyte", .{

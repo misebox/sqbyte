@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 
 const usage =
     \\usage: sqbyte [-header] [-separator TEXT] [-nullvalue TEXT] FILE [SQL]
+    \\       sqbyte --version
     \\Reads SQL from standard input when SQL is omitted.
     \\
 ;
@@ -150,7 +151,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 fn start(gpa: Allocator, args: std.process.Args) !u8 {
-    const options = parseArguments(try args.toSlice(gpa)) orelse {
+    const words = try args.toSlice(gpa);
+    if (words.len == 2 and (std.mem.eql(u8, words[1], "--version") or std.mem.eql(u8, words[1], "-version"))) {
+        try writeAll(1, sqbyte.version ++ "\n");
+        return 0;
+    }
+    const options = parseArguments(words) orelse {
         try writeAll(2, usage);
         return 2;
     };

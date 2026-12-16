@@ -6,6 +6,8 @@ pub const Value = database.Value;
 pub const Error = database.Error;
 pub const formatNumber = @import("value.zig").formatNumber;
 pub const statementEnd = @import("tokenizer.zig").statementEnd;
+/// build.zig.zon の .version
+pub const version: [:0]const u8 = @import("build_options").version ++ "";
 
 test {
     _ = @import("value.zig");

@@ -787,11 +787,7 @@ pub const Cursor = struct {
             var high: usize = cellCount(page);
             while (low < high) {
                 const middle = (low + high) / 2;
-                const order = self.compareSimple(page, middle, key) orelse slow: {
-                    const cell = try cellAt(self.pager, page, middle);
-                    break :slow try self.comparePayload(&cell.payload, key);
-                };
-                const is_before = switch (order) {
+                const is_before = switch (try self.compareAt(page, middle, key)) {
                     .lt => true,
                     .gt => false,
                     .eq => bias == .after_equal,
@@ -802,6 +798,12 @@ pub const Cursor = struct {
             if (isLeaf(page)) return;
             try self.pushPage(childOfCell(page, low));
         }
+    }
+
+    fn compareAt(self: *Cursor, page: *const Page, index: usize, key: []const Value) Error!std.math.Order {
+        if (self.compareSimple(page, index, key)) |order| return order;
+        const cell = try cellAt(self.pager, page, index);
+        return self.comparePayload(&cell.payload, key);
     }
 
     /// 短いセルの、整数と文字列だけのキーなら、セルを解析せずに順序を返す

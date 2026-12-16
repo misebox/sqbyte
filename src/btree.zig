@@ -526,6 +526,17 @@ pub const Cursor = struct {
         self.state = .unpositioned;
     }
 
+    /// 同じ木をたどる other と同じ位置へ移動する
+    pub fn follow(self: *Cursor, other: *const Cursor) void {
+        self.reset();
+        for (other.pages[0..other.depth]) |page| page.pins += 1;
+        self.pages = other.pages;
+        self.indexes = other.indexes;
+        self.depth = other.depth;
+        self.state = other.state;
+        self.tree_version = other.tree_version;
+    }
+
     fn pushPage(self: *Cursor, number: u32) Error!void {
         if (self.depth == max_depth) return error.Corrupt;
         const page = try getTreePage(self.pager, number);
@@ -715,11 +726,12 @@ pub const Cursor = struct {
         var low_key = try rowidAt(self.pager, page, low, is_leaf);
         if (rowid <= low_key) return .{ .index = 0, .is_match = rowid == low_key };
         // low のキー < rowid <= high のキー
-        var is_predictable = true;
+        // 範囲を狭めた後の予測はほぼ当たる。偏った並びでは二分探索に切り替える
+        var predictions_left: u8 = 4;
         while (high - low > 1) {
             const width = high - low;
-            defer is_predictable = is_predictable and high - low < width / 4;
-            const middle = if (is_predictable) predicted: {
+            defer predictions_left -|= 1;
+            const middle = if (predictions_left > 0) predicted: {
                 const ratio = distance(low_key, rowid) / distance(low_key, high_key);
                 const offset: usize = @intFromFloat(@as(f64, @floatFromInt(width)) * ratio);
                 break :predicted low + std.math.clamp(offset, 1, width - 1);

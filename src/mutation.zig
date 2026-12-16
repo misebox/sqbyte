@@ -63,6 +63,10 @@ pub const Mutation = struct {
     needs_savepoint: bool = true,
     /// collectTargets が集めた、UPDATE / DELETE の対象の行
     found: ?[]const []const Value = null,
+    /// rowid の等値条件で、対象が 1 行以下に決まるときの表
+    single_target: ?*Source = null,
+    single_identity: [1]Value = undefined,
+    single_rows: [1][]const Value = undefined,
 
     results: std.ArrayList([]const Value) = .empty,
     result_storage: std.heap.ArenaAllocator.State = .init,
@@ -291,6 +295,9 @@ pub const Mutation = struct {
         target.query.finds_target_rows = true;
         try planner.plan(binder.arena, target.query, target.core, &target.filters, false);
         self.source = target.query;
+        if (self.is_view or target.core.loops.len != 1 or source.scan != .table) return;
+        const path = source.scan.table.path;
+        if (path.kind == .rowid_equal and !path.equalities[0].isMultiple()) self.single_target = source;
     }
 
     fn compileUpdate(binder: *Binder, definition: *ast.Update) Error!*Mutation {
@@ -347,9 +354,28 @@ pub const Mutation = struct {
         if (self.event == .insert) return self.needs_savepoint or self.returning.len > 0;
         const has_side_effects = self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active;
         if (self.clears_table or self.is_view or has_side_effects or self.canReplace() or self.returning.len > 0) return true;
+        if (self.single_target != null) return false;
         const found = try self.source.?.materialize();
         self.found = found;
         return found.len > 1;
+    }
+
+    /// 対象の行を探したカーソルの位置を、書き込みに引き継ぐ
+    fn findSingleTarget(self: *Mutation, target: *Source) Error![]const []const Value {
+        const query = self.source.?;
+        try query.open();
+        defer query.reset();
+        if (!try query.next()) return &.{};
+        self.writer.cursor.follow(&target.scan.table.cursor);
+        self.single_identity[0] = query.row[0];
+        self.single_rows[0] = &self.single_identity;
+        return &self.single_rows;
+    }
+
+    fn findTargets(self: *Mutation) Error![]const []const Value {
+        if (self.found) |found| return found;
+        if (self.single_target) |target| return self.findSingleTarget(target);
+        return self.source.?.materialize();
     }
 
     pub fn run(self: *Mutation) Error!void {
@@ -365,7 +391,7 @@ pub const Mutation = struct {
             defer arena_state.deinit();
             const row_mark = self.ctx.temp.mark();
             const identity_len = self.writer.table.identity.len;
-            for (self.found orelse try self.source.?.materialize()) |found| {
+            for (try self.findTargets()) |found| {
                 defer self.ctx.temp.release(row_mark);
                 // UPDATE FROM の RIGHT JOIN では、対象のない行も返る
                 if (!self.is_view and found[0] == .null) continue;

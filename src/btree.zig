@@ -730,6 +730,13 @@ pub const Cursor = struct {
         return true;
     }
 
+    /// 末尾の葉にいて、rowid が最後の行より後ろに並ぶか
+    fn isPastLastRow(self: *const Cursor, rowid: i64) Error!bool {
+        if (!self.isOnLeaf() or !self.isOnRightEdge()) return false;
+        const page = self.top();
+        return rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true);
+    }
+
     /// rowid があるとすれば、今いる葉の中か
     fn isWithinLeaf(self: *const Cursor, rowid: i64) Error!bool {
         if (!self.isOnLeaf()) return false;
@@ -746,6 +753,10 @@ pub const Cursor = struct {
         if (is_here) {
             self.state = .valid;
             return true;
+        }
+        if (try self.isPastLastRow(rowid)) {
+            self.topIndex().* = cellCount(self.top());
+            return false;
         }
         if (try self.isWithinLeaf(rowid)) {
             const index = self.topIndex().*;

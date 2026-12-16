@@ -97,13 +97,19 @@ pub const Context = struct {
     raised: ?@import("ast.zig").ConflictAction = null,
 
     pub fn init(db: *Database) Context {
-        return .{ .db = db, .gpa = db.gpa, .temp = .{ .gpa = db.gpa } };
+        const temp = db.spare_temp orelse Temp{ .gpa = db.gpa };
+        db.spare_temp = null;
+        return .{ .db = db, .gpa = db.gpa, .temp = temp };
     }
 
     pub fn deinit(self: *Context) void {
         for (self.queries.items) |query| query.deinit();
         self.queries.deinit(self.gpa);
-        self.temp.deinit();
+        // 短い文を続けて実行するときのために、最初のチャンクだけの領域は次の文へ渡す
+        if (self.db.spare_temp == null and self.temp.chunks.items.len == 1) {
+            self.temp.release(.{});
+            self.db.spare_temp = self.temp;
+        } else self.temp.deinit();
     }
 
     pub fn fail(self: *Context, comptime format: []const u8, args: anytype) Error {

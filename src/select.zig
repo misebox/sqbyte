@@ -116,7 +116,11 @@ pub const Aggregation = struct {
             if (is_updated and i == self.representative) is_representative = true;
         }
         if (!is_representative) return;
-        for (self.bare.items, group.bare) |bare, *value| value.* = try (try bare.source.column(bare.index)).dupe(arena);
+        for (self.bare.items, group.bare) |bare, *kept| {
+            var value: Value = undefined;
+            try bare.source.column(bare.index, &value);
+            kept.* = try value.dupe(arena);
+        }
     }
 
     fn next(self: *Aggregation, ctx: *Context) Error!bool {

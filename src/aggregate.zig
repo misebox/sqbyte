@@ -68,7 +68,7 @@ pub const State = struct {
         if (call.filter) |filter| if (!try eval.isTrue(ctx, filter)) return false;
         var buffer: [2]Value = undefined;
         const args = buffer[0..call.args.len];
-        for (call.args, args) |expr, *arg| arg.* = try eval.eval(ctx, expr);
+        for (call.args, args) |expr, *arg| try eval.evalInto(ctx, expr, arg);
         if (call.is_distinct) {
             if (args[0] == .null and kind != .json_group_array) return false;
             if (self.seen == null) self.seen = .init(&.{});
@@ -85,40 +85,47 @@ pub const State = struct {
             self.count += 1;
             return false;
         }
-        const value = args[0];
-        if (value == .null and kind != .json_group_array) return false;
+        const value = &args[0];
+        if (value.* == .null and kind != .json_group_array) return false;
         switch (kind) {
             .count => {},
-            .sum, .total, .avg => {
+            .sum, .total, .avg => switch (value.*) {
+                .int => |int| self.addInt(int),
+                .real => |real| self.addReal(real),
                 // 数値に見えない文字列や BLOB があれば、合計は実数になる
-                const number = value_module.applyNumericToText(value);
-                self.add(if (number == .int) number else .{ .real = value_module.toReal(number) });
+                else => self.add(switch (value_module.applyNumericToText(value.*)) {
+                    .int => |int| .{ .int = int },
+                    else => |number| .{ .real = value_module.toReal(number) },
+                }),
             },
             .min, .max => {
                 const wanted: std.math.Order = if (kind == .min) .lt else .gt;
-                if (self.count > 0 and value_module.compare(value, self.best, collation) != wanted) return false;
+                if (self.count > 0 and value_module.compare(value.*, self.best, collation) != wanted) return false;
                 self.best = try value.dupe(arena);
                 self.count += 1;
                 return true;
             },
-            .group_concat => {
-                const separator = if (self.count == 0) "" else if (args.len == 2) try value_module.toText(args[1], ctx.arena()) else ",";
-                const text = try value_module.toText(value, ctx.arena());
-                const length = self.text.items.len + separator.len + text.len;
-                if (length > self.text.capacity) {
-                    // ウィンドウ関数の途中の結果が参照しているので、古い領域は解放しない
-                    var grown: std.ArrayList(u8) = try .initCapacity(arena, length * 2);
-                    grown.appendSliceAssumeCapacity(self.text.items);
-                    self.text = grown;
-                }
-                self.text.appendSliceAssumeCapacity(separator);
-                self.text.appendSliceAssumeCapacity(text);
-            },
-            .json_group_array => if (build_options.json) try json.appendArrayItem(arena, &self.text, value),
-            .json_group_object => if (build_options.json) try json.appendMember(arena, &self.text, try value_module.toText(value, ctx.arena()), args[1]),
+            .group_concat, .json_group_array, .json_group_object => try self.appendText(ctx, arena, kind, args),
         }
         self.count += 1;
         return false;
+    }
+
+    noinline fn appendText(self: *State, ctx: *Context, arena: Allocator, kind: Kind, args: []const Value) Error!void {
+        const value = args[0];
+        if (kind == .json_group_array) return if (build_options.json) json.appendArrayItem(arena, &self.text, value);
+        const text = try value_module.toText(value, ctx.arena());
+        if (kind == .json_group_object) return if (build_options.json) json.appendMember(arena, &self.text, text, args[1]);
+        const separator = if (self.count == 0) "" else if (args.len == 2) try value_module.toText(args[1], ctx.arena()) else ",";
+        const length = self.text.items.len + separator.len + text.len;
+        if (length > self.text.capacity) {
+            // ウィンドウ関数の途中の結果が参照しているので、古い領域は解放しない
+            var grown: std.ArrayList(u8) = try .initCapacity(arena, length * 2);
+            grown.appendSliceAssumeCapacity(self.text.items);
+            self.text = grown;
+        }
+        self.text.appendSliceAssumeCapacity(separator);
+        self.text.appendSliceAssumeCapacity(text);
     }
 
     pub fn canRemove(kind: Kind) bool {
@@ -141,20 +148,31 @@ pub const State = struct {
     }
 
     fn add(self: *State, number: Value) void {
-        if (number == .int and !self.is_real) {
-            const result = @addWithOverflow(self.int_sum, number.int);
+        if (number == .int) self.addInt(number.int) else self.addReal(value_module.toReal(number));
+    }
+
+    fn addInt(self: *State, int: i64) void {
+        if (!self.is_real) {
+            const result = @addWithOverflow(self.int_sum, int);
             if (result[1] == 0) {
                 self.int_sum = result[0];
                 return;
             }
             self.has_overflow = true;
         }
+        self.addTerm(@floatFromInt(int));
+    }
+
+    fn addReal(self: *State, real: f64) void {
+        self.has_overflow = false;
+        self.addTerm(real);
+    }
+
+    fn addTerm(self: *State, term: f64) void {
         if (!self.is_real) {
             self.is_real = true;
             self.real_sum = @floatFromInt(self.int_sum);
         }
-        if (number == .real) self.has_overflow = false;
-        const term = value_module.toReal(number);
         const sum = self.real_sum + term;
         if (std.math.isFinite(sum)) {
             self.correction += if (@abs(self.real_sum) > @abs(term)) (self.real_sum - sum) + term else (term - sum) + self.real_sum;

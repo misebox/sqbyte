@@ -8,29 +8,64 @@ const Error = os.Error;
 const Expr = ast.Expr;
 const Value = value_module.Value;
 
-/// 式の節ごとに再帰するので、スタックを小さく保つ。大きな処理は noinline の関数に分ける
-pub fn eval(ctx: *Context, expr: *const Expr) Error!Value {
+pub inline fn eval(ctx: *Context, expr: *const Expr) Error!Value {
+    var value: Value = undefined;
+    try evalInto(ctx, expr, &value);
+    return value;
+}
+
+/// 式の節ごとに再帰するので、スタックとコピーを小さく保つ。
+/// 大きな処理は noinline の関数に分け、結果は Error!Value で返さずに result へ直接書く
+pub fn evalInto(ctx: *Context, expr: *const Expr, result: *Value) Error!void {
     switch (expr.*) {
-        .literal => |literal| return literal,
-        .column => |column| return column.source.column(column.index),
-        .group_value => |group| return group.value.*,
-        .parameter => |index| return if (index <= ctx.parameters.len) ctx.parameters[index - 1] else .null,
-        .unary => |unary| return evalUnary(unary.op, try eval(ctx, unary.operand)),
-        .binary => |*binary| {
-            if (binary.op == .@"and" or binary.op == .@"or") return evalLogical(ctx, binary);
-            if (binary.op.isComparison() and binary.left.* == .row) return evalRowComparison(ctx, binary);
-            const left = try eval(ctx, binary.left);
-            const right = try eval(ctx, binary.right);
-            if (isNumber(left) and isNumber(right)) {
-                if (binary.op.isComparison()) {
-                    if (binary.comparison.conversion != .to_text) return .fromBool(satisfies(binary.op, value_module.compare(left, right, .binary)));
-                } else if (binary.op.isArithmetic()) return arithmetic(binary.op, left, right);
-            }
-            return evalOperands(ctx, binary, left, right);
+        .literal => |*literal| result.* = literal.*,
+        .column => |column| return column.source.column(column.index, result),
+        .group_value => |*group| result.* = group.value.*,
+        .parameter => |index| result.* = if (index <= ctx.parameters.len) ctx.parameters[index - 1] else .null,
+        .unary => |unary| {
+            var operand: Value = undefined;
+            try evalInto(ctx, unary.operand, &operand);
+            result.* = evalUnary(unary.op, operand);
         },
-        .call => |*call| return evalCall(ctx, call),
-        else => return evalOther(ctx, expr),
+        .binary => |*binary| {
+            if (binary.op == .@"and" or binary.op == .@"or") {
+                result.* = try evalLogical(ctx, binary);
+                return;
+            }
+            if (binary.op.isComparison() and binary.left.* == .row) {
+                result.* = try evalRowComparison(ctx, binary);
+                return;
+            }
+            var left: Value = undefined;
+            var right: Value = undefined;
+            try evalInto(ctx, binary.left, &left);
+            try evalInto(ctx, binary.right, &right);
+            if (left == .int and right == .int) {
+                if (intOperation(binary, left.int, right.int)) |int| {
+                    result.* = .{ .int = int };
+                    return;
+                }
+            }
+            result.* = try evalOperands(ctx, binary, &left, &right);
+        },
+        .call => |*call| result.* = try evalCall(ctx, call),
+        else => result.* = try evalOther(ctx, expr),
     }
+}
+
+/// よく使う整数の演算。ここで計算できなければ null
+inline fn intOperation(binary: anytype, a: i64, b: i64) ?i64 {
+    const sum = switch (binary.op) {
+        .add => @addWithOverflow(a, b),
+        .subtract => @subWithOverflow(a, b),
+        .multiply => @mulWithOverflow(a, b),
+        .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {
+            if (binary.comparison.conversion == .to_text) return null;
+            return @intFromBool(satisfies(binary.op, std.math.order(a, b)));
+        },
+        else => return null,
+    };
+    return if (sum[1] == 0) sum[0] else null;
 }
 
 noinline fn evalOther(ctx: *Context, expr: *const Expr) Error!Value {
@@ -77,7 +112,13 @@ pub fn evalRow(ctx: *Context, exprs: []const *Expr) Error![]Value {
 }
 
 pub fn isTrue(ctx: *Context, expr: *const Expr) Error!bool {
-    return value_module.toBool(try eval(ctx, expr)) orelse false;
+    var value: Value = undefined;
+    try evalInto(ctx, expr, &value);
+    return if (value == .int) value.int != 0 else value_module.toBool(value) orelse false;
+}
+
+fn isNumber(value: *const Value) bool {
+    return value.* == .int or value.* == .real;
 }
 
 noinline fn evalUnary(op: ast.UnaryOp, operand: Value) Value {
@@ -105,11 +146,15 @@ noinline fn evalLogical(ctx: *Context, binary: anytype) Error!Value {
     return if (left == null or right == null) .null else .fromBool(!decisive);
 }
 
-fn isNumber(value: Value) bool {
-    return value == .int or value == .real;
-}
-
-noinline fn evalOperands(ctx: *Context, binary: anytype, left: Value, right: Value) Error!Value {
+noinline fn evalOperands(ctx: *Context, binary: anytype, left_operand: *const Value, right_operand: *const Value) Error!Value {
+    const left = left_operand.*;
+    const right = right_operand.*;
+    if (isNumber(&left) and isNumber(&right)) switch (binary.op) {
+        .add, .subtract, .multiply, .divide, .remainder => return arithmetic(binary.op, left, right),
+        .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => if (binary.comparison.conversion != .to_text)
+            return .fromBool(satisfies(binary.op, value_module.compare(left, right, .binary))),
+        else => {},
+    };
     if (binary.op.isComparison()) {
         return if (try compareWith(ctx, binary.op, left, right, binary.comparison)) |result| .fromBool(result) else .null;
     }

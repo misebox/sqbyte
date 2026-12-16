@@ -77,7 +77,7 @@ pub const Payload = struct {
     overflow: u32,
 };
 
-const Cell = struct {
+pub const Cell = struct {
     rowid: i64 = 0,
     payload: Payload = .{ .local = &.{}, .total = 0, .overflow = 0 },
     size: usize,
@@ -91,19 +91,20 @@ fn localPayloadSize(usable: usize, kind: TreeKind, total: usize) usize {
     return if (candidate <= max_local) candidate else min_local;
 }
 
-fn parseCell(pager: *const Pager, page_type: u8, bytes: []const u8) Error!Cell {
+fn parseCell(pager: *const Pager, page_type: u8, bytes: []const u8, cell: *Cell) Error!void {
     var position: usize = if (page_type & 8 == 0) 4 else 0;
     if (bytes.len <= position) return error.Corrupt;
     if (page_type == interior_table) {
         const rowid = record.readVarint(bytes[position..]) orelse return error.Corrupt;
-        return .{ .rowid = @bitCast(rowid.value), .size = position + rowid.len };
+        cell.* = .{ .rowid = @bitCast(rowid.value), .size = position + rowid.len };
+        return;
     }
     const stored_total = record.readVarint(bytes[position..]) orelse return error.Corrupt;
     position += stored_total.len;
     if (stored_total.value > std.math.maxInt(i32)) return error.Corrupt;
     const total: usize = @intCast(stored_total.value);
-    var cell: Cell = .{ .size = 0 };
     const kind: TreeKind = if (page_type == leaf_table) .table else .index;
+    cell.rowid = 0;
     if (kind == .table) {
         const rowid = record.readVarint(bytes[position..]) orelse return error.Corrupt;
         cell.rowid = @bitCast(rowid.value);
@@ -119,13 +120,18 @@ fn parseCell(pager: *const Pager, page_type: u8, bytes: []const u8) Error!Cell {
         .overflow = if (has_overflow) std.mem.readInt(u32, bytes[position + local ..][0..4], .big) else 0,
     };
     cell.size = @max(end, min_cell_size);
-    return cell;
 }
 
 pub fn cellAt(pager: *const Pager, page: *const Page, index: usize) Error!Cell {
+    var cell: Cell = undefined;
+    try readCellAt(pager, page, index, &cell);
+    return cell;
+}
+
+fn readCellAt(pager: *const Pager, page: *const Page, index: usize, cell: *Cell) Error!void {
     const offset = cellOffset(page, index);
     if (offset >= pager.usable_size) return error.Corrupt;
-    return parseCell(pager, pageType(page), page.data[offset..pager.usable_size]);
+    return parseCell(pager, pageType(page), page.data[offset..pager.usable_size], cell);
 }
 
 fn cellBytes(pager: *const Pager, page: *const Page, index: usize) Error![]const u8 {
@@ -544,9 +550,15 @@ pub const Cursor = struct {
         return true;
     }
 
-    pub fn next(self: *Cursor) Error!bool {
+    pub inline fn next(self: *Cursor) Error!bool {
         if (self.state != .valid) return false;
-        self.topIndex().* += 1;
+        const index = self.topIndex();
+        index.* += 1;
+        if (isLeaf(self.top()) and index.* < cellCount(self.top())) return true;
+        return self.leavePage();
+    }
+
+    noinline fn leavePage(self: *Cursor) Error!bool {
         if (!isLeaf(self.top())) try self.descendToFirst();
         return self.settleForward();
     }
@@ -597,36 +609,62 @@ pub const Cursor = struct {
         while (true) {
             const page = self.top();
             const is_leaf = isLeaf(page);
-            var low: usize = 0;
-            var high: usize = cellCount(page);
-            // 末尾への追加を速くする
-            if (high > 0 and rowid > try rowidAt(self.pager, page, high - 1, is_leaf)) low = high;
-            while (low < high) {
-                const middle = (low + high) / 2;
-                const key = try rowidAt(self.pager, page, middle, is_leaf);
-                if (key == rowid) {
-                    low = middle;
-                    if (is_leaf) {
-                        self.topIndex().* = middle;
-                        self.state = .valid;
-                        return true;
-                    }
-                    break;
-                }
-                if (key < rowid) low = middle + 1 else high = middle;
+            const found = try self.searchRowid(page, rowid, is_leaf);
+            self.topIndex().* = found.index;
+            if (is_leaf) {
+                if (found.is_match) self.state = .valid;
+                return found.is_match;
             }
-            self.topIndex().* = low;
-            if (is_leaf) return false;
-            try self.pushPage(childOfCell(page, low));
+            try self.pushPage(childOfCell(page, found.index));
         }
+    }
+
+    const SearchResult = struct { index: usize, is_match: bool };
+
+    /// rowid 以上の最初のセルを探す。rowid は連番に近いことが多いので、予測が当たる間は両端の値から位置を決める
+    fn searchRowid(self: *const Cursor, page: *const Page, rowid: i64, is_leaf: bool) Error!SearchResult {
+        const count = cellCount(page);
+        if (count == 0) return .{ .index = 0, .is_match = false };
+        var low: usize = 0;
+        var high: usize = count - 1;
+        var low_key = try rowidAt(self.pager, page, low, is_leaf);
+        var high_key = try rowidAt(self.pager, page, high, is_leaf);
+        if (rowid > high_key) return .{ .index = count, .is_match = false };
+        if (rowid <= low_key) return .{ .index = 0, .is_match = rowid == low_key };
+        // low のキー < rowid <= high のキー
+        var is_predictable = true;
+        while (high - low > 1) {
+            const width = high - low;
+            defer is_predictable = is_predictable and high - low < width / 4;
+            const middle = if (is_predictable) predicted: {
+                const ratio = distance(low_key, rowid) / distance(low_key, high_key);
+                const offset: usize = @intFromFloat(@as(f64, @floatFromInt(width)) * ratio);
+                break :predicted low + std.math.clamp(offset, 1, width - 1);
+            } else (low + high) / 2;
+            const key = try rowidAt(self.pager, page, middle, is_leaf);
+            if (key == rowid) return .{ .index = middle, .is_match = true };
+            if (key < rowid) {
+                low = middle;
+                low_key = key;
+            } else {
+                high = middle;
+                high_key = key;
+            }
+        }
+        return .{ .index = high, .is_match = high_key == rowid };
+    }
+
+    fn distance(from: i64, to: i64) f64 {
+        return @floatFromInt(@as(u64, @bitCast(to -% from)));
     }
 
     fn rowidAt(pager: *const Pager, page: *const Page, index: usize, is_leaf: bool) Error!i64 {
         const offset = cellOffset(page, index);
         var bytes: []const u8 = page.data[offset..pager.usable_size];
         if (is_leaf) {
-            const payload_size = record.readVarint(bytes) orelse return error.Corrupt;
-            bytes = bytes[payload_size.len..];
+            var size_len: usize = 1;
+            while (size_len < @min(9, bytes.len) and bytes[size_len - 1] >= 0x80) size_len += 1;
+            bytes = bytes[size_len..];
         } else bytes = bytes[4..];
         const rowid = record.readVarint(bytes) orelse return error.Corrupt;
         return @bitCast(rowid.value);
@@ -655,7 +693,7 @@ pub const Cursor = struct {
             while (low < high) {
                 const middle = (low + high) / 2;
                 const cell = try cellAt(self.pager, page, middle);
-                const is_before = switch (try self.compareCell(cell.payload, key)) {
+                const is_before = switch (try self.comparePayload(&cell.payload, key)) {
                     .lt => true,
                     .gt => false,
                     .eq => bias == .after_equal,
@@ -668,11 +706,11 @@ pub const Cursor = struct {
         }
     }
 
-    fn compareCell(self: *Cursor, cell_payload: Payload, key: []const Value) Error!std.math.Order {
-        if (cell_payload.overflow == 0) return record.compare(cell_payload.local, key, self.keys);
-        const full = try self.pager.gpa.alloc(u8, cell_payload.total);
+    pub fn comparePayload(self: *Cursor, found: *const Payload, key: []const Value) Error!std.math.Order {
+        if (found.overflow == 0) return record.compare(found.local, key, self.keys);
+        const full = try self.pager.gpa.alloc(u8, found.total);
         defer self.pager.gpa.free(full);
-        try readPayload(self.pager, cell_payload, full);
+        try readPayload(self.pager, found.*, full);
         return record.compare(full, key, self.keys);
     }
 
@@ -692,7 +730,8 @@ pub const Cursor = struct {
     }
 
     pub fn compareCurrent(self: *Cursor, key: []const Value) Error!std.math.Order {
-        return self.compareCell(try self.payload(), key);
+        const current = try self.payload();
+        return self.comparePayload(&current, key);
     }
 
     // ---- 現在の要素 ----
@@ -701,9 +740,15 @@ pub const Cursor = struct {
         return rowidAt(self.pager, self.top(), self.topIndex().*, true);
     }
 
-    pub fn payload(self: *Cursor) Error!Payload {
+    pub fn payload(self: *const Cursor) Error!Payload {
+        var cell: Cell = undefined;
+        try self.readCell(&cell);
+        return cell.payload;
+    }
+
+    pub fn readCell(self: *const Cursor, cell: *Cell) Error!void {
         if (self.state != .valid) return error.Corrupt;
-        return (try cellAt(self.pager, self.top(), self.topIndex().*)).payload;
+        return readCellAt(self.pager, self.top(), self.indexes[self.depth - 1], cell);
     }
 
     // ---- 変更 ----
@@ -945,7 +990,8 @@ pub const Cursor = struct {
 
     fn makeDivider(pager: *const Pager, arena: Allocator, page: *const Page, cells: []const []const u8, end: usize, is_leaf: bool, keeps_dividers: bool) Error![]u8 {
         if (!keeps_dividers) {
-            const last_cell = try parseCell(pager, leaf_table, cells[end - 1]);
+            var last_cell: Cell = undefined;
+            try parseCell(pager, leaf_table, cells[end - 1], &last_cell);
             const divider = try arena.alloc(u8, 13);
             std.mem.writeInt(u32, divider[0..4], page.number, .big);
             return divider[0 .. 4 + record.writeVarint(divider[4..], @bitCast(last_cell.rowid))];

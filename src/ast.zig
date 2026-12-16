@@ -33,14 +33,6 @@ pub const BinaryOp = enum {
     pub fn isComparison(op: BinaryOp) bool {
         return @intFromEnum(op) <= @intFromEnum(BinaryOp.is_not);
     }
-
-    pub fn isArithmetic(op: BinaryOp) bool {
-        return switch (op) {
-            .add, .subtract, .multiply, .divide, .remainder => true,
-            else => false,
-        };
-    }
-
     /// 左右を入れ替えても同じ意味になる演算子
     pub fn mirrored(op: BinaryOp) BinaryOp {
         return switch (op) {

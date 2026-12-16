@@ -578,6 +578,13 @@ pub const Cursor = struct {
 
     /// まだ 1 ページもない DB なら false
     fn openRoot(self: *Cursor) Error!bool {
+        // 木の形が変わっていなければ、保持している根から始める
+        if (self.depth > 0 and self.tree_version == self.pager.tree_version) {
+            while (self.depth > 1) self.popPage();
+            self.indexes[0] = 0;
+            self.state = .unpositioned;
+            return true;
+        }
         self.reset();
         self.tree_version = self.pager.tree_version;
         if (self.pager.page_count == 0) {
@@ -786,8 +793,7 @@ pub const Cursor = struct {
 
     /// key の前方一致で、等しい要素の直前または直後の境界へ移動する
     fn seekBoundary(self: *Cursor, key: []const Value, bias: SeekBias) Error!void {
-        self.reset();
-        try self.pushPage(self.root);
+        if (!try self.openRoot()) return error.Corrupt;
         while (true) {
             const page = self.top();
             var low: usize = 0;

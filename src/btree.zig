@@ -690,6 +690,13 @@ pub const Cursor = struct {
 
     /// 一致する行があれば true。なければ挿入位置を指す
     pub fn seekRowid(self: *Cursor, rowid: i64) Error!bool {
+        // 葉の両端を読むより先に、既に読んである現在位置を確かめる
+        const is_here = self.isOnLeaf() and self.topIndex().* < cellCount(self.top()) and
+            try rowidAt(self.pager, self.top(), self.topIndex().*, true) == rowid;
+        if (is_here) {
+            self.state = .valid;
+            return true;
+        }
         if (try self.isWithinLeaf(rowid)) {
             const index = self.topIndex().*;
             const end = @min(index + 2, cellCount(self.top()));

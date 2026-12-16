@@ -1,5 +1,7 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const ast = @import("ast.zig");
+const json = @import("json.zig");
 const os = @import("os.zig");
 const eval = @import("eval.zig");
 const value_module = @import("value.zig");
@@ -9,12 +11,29 @@ const Allocator = std.mem.Allocator;
 const Error = os.Error;
 const Value = value_module.Value;
 
-pub const Kind = enum { count, sum, total, avg, min, max, group_concat };
+pub const Kind = enum {
+    count,
+    sum,
+    total,
+    avg,
+    min,
+    max,
+    group_concat,
+    json_group_array,
+    json_group_object,
 
-const names = std.StaticStringMapWithEql(Kind, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    pub inline fn returnsJson(self: Kind) bool {
+        return build_options.json and (self == .json_group_array or self == .json_group_object);
+    }
+};
+
+const Names = std.StaticStringMapWithEql(Kind, std.static_string_map.eqlAsciiIgnoreCase);
+const base_names = .{
     .{ "count", .count },               .{ "sum", .sum },               .{ "total", .total }, .{ "avg", .avg }, .{ "min", .min }, .{ "max", .max },
     .{ "group_concat", .group_concat }, .{ "string_agg", .group_concat },
-});
+};
+const json_names = .{ .{ "json_group_array", .json_group_array }, .{ "json_group_object", .json_group_object } };
+const names: Names = .initComptime(if (build_options.json) base_names ++ json_names else base_names);
 
 /// min(a, b) のように引数が複数ならスカラー関数
 pub fn kindOf(call: *const ast.Call) ?Kind {
@@ -27,6 +46,7 @@ pub fn acceptsArguments(kind: Kind, call: *const ast.Call) bool {
     return switch (kind) {
         .count => call.args.len <= 1,
         .group_concat => call.args.len == 1 or call.args.len == 2,
+        .json_group_object => call.args.len == 2,
         else => call.args.len == 1,
     };
 }
@@ -51,7 +71,7 @@ pub const State = struct {
             return false;
         }
         const value = try eval.eval(ctx, call.args[0]);
-        if (value == .null) return false;
+        if (value == .null and kind != .json_group_array) return false;
         if (call.is_distinct) {
             if (self.seen == null) self.seen = .init(&.{});
             self.seen.?.context.collations = @as(*const [1]value_module.Collation, &call.collation);
@@ -80,6 +100,8 @@ pub const State = struct {
                 }
                 try self.text.appendSlice(arena, try value_module.toText(value, ctx.arena()));
             },
+            .json_group_array => if (build_options.json) try json.appendArrayItem(arena, &self.text, value),
+            .json_group_object => if (build_options.json) try json.appendMember(arena, &self.text, try value_module.toText(value, ctx.arena()), try eval.eval(ctx, call.args[1])),
         }
         self.count += 1;
         return false;
@@ -115,6 +137,11 @@ pub const State = struct {
     pub fn finish(self: *const State, ctx: *Context, kind: Kind) Error!Value {
         return switch (kind) {
             .count => .{ .int = self.count },
+            .json_group_array, .json_group_object => {
+                if (!build_options.json) unreachable;
+                var text = self.text;
+                return .{ .text = try if (kind == .json_group_array) json.finishArray(ctx.arena(), &text) else json.finishObject(ctx.arena(), &text) };
+            },
             .total => .fromReal(self.realSum()),
             .sum => {
                 if (self.count == 0) return .null;

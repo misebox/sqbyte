@@ -8,8 +8,8 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 
 | 項目 | 目標 | 現在 | SQLite 3.55.0 |
 | --- | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 300 KB 以下 | 374 KB | 911 KB (`-Os`) |
-| コード量 | 10,000 行以下 | 約 15,000 行 | 約 128,000 行 |
+| 動的ライブラリ (サイズ優先) | 300 KB 以下 | 410 KB | 911 KB (`-Os`) |
+| コード量 | 10,000 行以下 | 約 16,400 行 | 約 128,000 行 |
 | 速度 (18 種類のクエリの合計) | SQLite と同等以上 | 1.0〜1.15 倍の時間 | `-O2` ビルド |
 | ファイル形式 | SQLite 3 と相互に読み書きできる | 達成 | - |
 
@@ -33,7 +33,7 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 | 5. WASM | 完了 |
 | 6. スキーマ機能 | 完了 |
 | 7. 性能と堅牢性 | 完了 |
-| 8. 追加機能 | `RIGHT` / `FULL JOIN` まで完了 |
+| 8. 追加機能 | JSON 関数まで完了 |
 
 ### 1. ストレージ
 
@@ -93,12 +93,12 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 
 1. WAL (完了)
 2. `RIGHT` / `FULL JOIN` (完了)
-3. JSON 関数
+3. JSON 関数 (完了)
 4. ウィンドウ関数
 5. 生成列
 6. `WITHOUT ROWID`
 
-使わない場合にバイナリへ含めないよう、JSON はビルドオプションにする。
+JSON 関数は、ビルドオプション `-Djson=false` でバイナリから外せる。
 
 ## 未対応
 
@@ -108,7 +108,8 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 - `ALTER TABLE ... ADD / DROP CONSTRAINT`、`ALTER COLUMN`
 - `ALTER TABLE` に伴う、ビューとトリガーの本体の書き換え。参照が壊れる変更はエラーにする
 - 集約関数の引数の `ORDER BY`、副問い合わせから外側の問い合わせの集約を参照する式
-- テーブル値関数 (`pragma_table_info()` など)、`EXPLAIN`、`ANALYZE` の統計
+- JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
+- `json_each` / `json_tree` 以外のテーブル値関数 (`pragma_table_info()` など)、`EXPLAIN`、`ANALYZE` の統計
 - `PRAGMA recursive_triggers`、`VACUUM INTO`、`VACUUM` によるページサイズの変更
 - 式を対象にした UPSERT
 

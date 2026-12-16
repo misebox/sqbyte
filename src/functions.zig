@@ -1,6 +1,8 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const date = @import("date.zig");
 const decimal = @import("decimal.zig");
+const json = @import("json.zig");
 const os = @import("os.zig");
 const printf = @import("printf.zig");
 const value_module = @import("value.zig");
@@ -21,14 +23,16 @@ pub const Function = struct {
     form: enum { scalar, coalesce, iif } = .scalar,
     run: *const fn (Environment, []const Value) Error!Value = unused,
 
-    fn init(name: []const u8, min_args: u8, max_args: u8, run: *const fn (Environment, []const Value) Error!Value) Function {
+    pub fn init(name: []const u8, min_args: u8, max_args: u8, run: *const fn (Environment, []const Value) Error!Value) Function {
         return .{ .name = name, .min_args = min_args, .max_args = max_args, .run = run };
     }
 };
 
-const many = 255;
+pub const many = 255;
 
-const table = [_]Function{
+const table = if (build_options.json) base_table ++ json.table else base_table;
+
+const base_table = [_]Function{
     .{ .name = "coalesce", .min_args = 2, .max_args = many, .form = .coalesce },
     .{ .name = "ifnull", .min_args = 2, .max_args = 2, .form = .coalesce },
     .{ .name = "iif", .min_args = 2, .max_args = many, .form = .iif },

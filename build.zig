@@ -5,6 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Remove debug information and unwind tables");
     const unwind_tables: ?std.builtin.UnwindTables = if (strip orelse false) .none else null;
+    const options = b.addOptions();
+    options.addOption(bool, "json", b.option(bool, "json", "Include the JSON functions (default: true)") orelse true);
 
     const module = b.addModule("sqbyte", .{
         .root_source_file = b.path("src/root.zig"),
@@ -14,6 +16,7 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = unwind_tables,
         .link_libc = true,
     });
+    module.addOptions("build_options", options);
 
     const cli = b.addExecutable(.{
         .name = "sqbyte",
@@ -43,6 +46,7 @@ pub fn build(b: *std.Build) void {
                 .pic = true,
             }),
         });
+        library.root_module.addOptions("build_options", options);
         // C コンパイラーだけでリンクできるようにする
         if (linkage == .static) library.bundle_compiler_rt = true;
         library.installHeader(b.path("include/sqbyte.h"), "sqbyte.h");
@@ -58,6 +62,7 @@ pub fn build(b: *std.Build) void {
             .strip = true,
         }),
     });
+    wasm.root_module.addOptions("build_options", options);
     wasm.entry = .disabled;
     wasm.rdynamic = true;
     const wasm_step = b.step("wasm", "Build the WebAssembly module and its JavaScript wrapper");

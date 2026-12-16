@@ -838,6 +838,10 @@ pub const Parser = struct {
         } else {
             item.is_qualified = self.peekAfter() == .dot;
             item.name = try self.objectName();
+            if (self.accept(.left_paren)) {
+                item.args = if (self.at(.right_paren)) &.{} else try self.expressionList();
+                try self.expect(.right_paren);
+            }
         }
         item.alias = try self.optionalAliasOrIndexHint();
         return item;

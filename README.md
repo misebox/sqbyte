@@ -13,6 +13,8 @@ zig build wasm                             # zig-out/wasm/ に sqbyte.wasm と s
 zig build test
 ```
 
+`-Djson=false` を付けると JSON 関数を含めない。約 20 KB 減る。
+
 macOS では、動的ライブラリに `strip -x` を実行するとさらに約 40 KB 減る。
 
 ## CLI
@@ -71,6 +73,7 @@ const bytes = db.serialize();
 - `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約
 - UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
 - 文字列・数値・日付関数
+- JSON 関数、`->` / `->>`、`json_each()` / `json_tree()`
 - ロールバックジャーナルと WAL による復旧、複数プロセスからの利用 (ロックも SQLite と互換)
 - `VACUUM`、`auto_vacuum` (`NONE` / `FULL` / `INCREMENTAL`)、`incremental_vacuum`
 
@@ -86,8 +89,8 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 
 | | sqbyte | SQLite |
 | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 374 KB | 911 KB |
-| WASM | 367 KB (gzip 後 148 KB) | - |
-| ソースコード | 約 15,000 行 | 約 128,000 行 |
+| 動的ライブラリ (サイズ優先) | 410 KB | 911 KB |
+| WASM | 400 KB (gzip 後 162 KB) | - |
+| ソースコード | 約 16,400 行 | 約 128,000 行 |
 
 18 種類のクエリの合計時間は SQLite (`-O2`) の 1.0〜1.15 倍。`GROUP BY`、並べ替え、大量の削除は SQLite より速く、全件の `UPDATE` は 3〜4 倍、単純な結合や挿入は 1.5〜2.5 倍かかる。

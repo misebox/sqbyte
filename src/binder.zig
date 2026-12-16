@@ -1,9 +1,11 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const aggregate = @import("aggregate.zig");
 const ast = @import("ast.zig");
 const btree = @import("btree.zig");
 const eval = @import("eval.zig");
 const functions = @import("functions.zig");
+const json = @import("json.zig");
 const os = @import("os.zig");
 const parser_module = @import("parser.zig");
 const planner = @import("planner.zig");
@@ -215,7 +217,53 @@ pub const Binder = struct {
             .value = &bare.value,
             .affinity = source.columnAffinity(index),
             .collation = .{ .collation = source.columnCollation(index), .is_explicit = false },
+            .is_json = index != rowid_column and source.columns[index].is_json,
         } };
+    }
+
+    // ---- JSON ----
+
+    /// 値が必ず JSON の文字列か NULL になる式か
+    fn isJson(expr: *const Expr) bool {
+        return switch (expr.*) {
+            .literal => |literal| literal == .null,
+            .column => |column| column.index != rowid_column and column.source.columns[column.index].is_json,
+            .group_value => |group| group.is_json,
+            .scalar_select => |subquery| subquery.query.?.columns[0].is_json,
+            .call => |call| if (call.function) |function| json.returnsJson(function) else false,
+            else => false,
+        };
+    }
+
+    /// JSON に埋め込むため、JSON の文字列か NULL を返す式に直す
+    fn toJson(self: *Binder, expr: *Expr) Error!*Expr {
+        if (isJson(expr)) return expr;
+        switch (expr.*) {
+            .column => |column| if (column.source.scan == .rows and column.source.scan.rows.function != null) {
+                if (column.index == @intFromEnum(json.RowColumn.value)) return self.columnExpr(column.source, @intFromEnum(json.RowColumn.raw));
+            },
+            .case => |case| {
+                const branches = try self.arena.dupe(ast.Branch, case.branches);
+                for (branches) |*branch| branch.then = try self.toJson(branch.then);
+                const otherwise = if (case.otherwise) |otherwise| try self.toJson(otherwise) else null;
+                return self.create(.{ .case = .{ .operand = case.operand, .branches = branches, .otherwise = otherwise } });
+            },
+            .call => |call| {
+                const function = call.function.?;
+                const is_extract = json.isExtract(function);
+                if (is_extract or function.form != .scalar) {
+                    var copy = call;
+                    if (is_extract) copy.function = &json.extract_json else copy.args = try self.arena.dupe(*Expr, call.args);
+                    if (!is_extract) for (copy.args, 0..) |*arg, i| {
+                        const is_condition = function.form == .iif and i % 2 == 0 and i + 1 < copy.args.len;
+                        if (!is_condition) arg.* = try self.toJson(arg.*);
+                    };
+                    return self.create(.{ .call = copy });
+                }
+            },
+            else => {},
+        }
+        return self.create(.{ .call = .{ .name = json.to_json.name, .args = try self.arena.dupe(*Expr, &.{expr}), .function = &json.to_json } });
     }
 
     /// 結果の列を別の場所で使うための複製。元の式は解決済みかもしれないので、文字列から解析し直す
@@ -348,6 +396,9 @@ pub const Binder = struct {
                 call.collation = use.collation;
             };
         }
+        if (build_options.json) for (call.args, 0..) |*arg, i| {
+            if (json.embedsArgument(call.function.?, i)) arg.* = try self.toJson(arg.*);
+        };
     }
 
     fn bindAggregate(self: *Binder, expr: *Expr, kind: aggregate.Kind) Error!void {
@@ -368,6 +419,10 @@ pub const Binder = struct {
         scope.used_mask = 0;
         query.is_correlated = false;
         try self.bindAll(call.args);
+        if (kind.returnsJson()) {
+            const embedded = &call.args[call.args.len - 1];
+            embedded.* = try self.toJson(embedded.*);
+        }
         // SQL の規則では外側の SELECT の集約になる
         if (query.is_correlated and scope.used_mask == 0) return self.ctx.fail("aggregates of an outer query are not supported: {s}()", .{call.name});
         scope.used_mask |= saved_mask;
@@ -377,7 +432,7 @@ pub const Binder = struct {
             item.call.collation = use.collation;
         };
         try scope.aggregation.?.calls.append(self.arena, item);
-        expr.* = .{ .group_value = .{ .value = &item.result, .affinity = null, .collation = null } };
+        expr.* = .{ .group_value = .{ .value = &item.result, .affinity = null, .collation = null, .is_json = kind.returnsJson() } };
     }
 
     // ---- FROM ----
@@ -415,6 +470,32 @@ pub const Binder = struct {
         return source;
     }
 
+    /// 引数は、FROM 句の全ての表が揃ってから解決する
+    fn functionSource(self: *Binder, name: []const u8, args: []*Expr, alias: []const u8) Error!*Source {
+        const is_tree = std.ascii.eqlIgnoreCase(name, "json_tree");
+        if (!build_options.json or !is_tree and !std.ascii.eqlIgnoreCase(name, "json_each")) return self.ctx.fail("no such table: {s}", .{name});
+        if (args.len == 0 or args.len > 2) return self.ctx.fail("wrong number of arguments to {s}()", .{name});
+        const function = try self.arena.create(source_module.TableFunction);
+        function.* = .{ .args = args, .is_recursive = is_tree, .storage = .init(self.ctx.gpa) };
+        const columns = try self.arena.alloc(ColumnInfo, json.row_columns.len);
+        for (json.row_columns, columns) |column, *info| {
+            const is_raw = column == .raw;
+            info.* = .{ .name = if (is_raw) "" else @tagName(column), .affinity = null, .is_hidden = is_raw, .is_json = is_raw };
+        }
+        const source = try self.arena.create(Source);
+        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .rows = .{ .function = function } } };
+        return source;
+    }
+
+    fn bindFunctionArguments(self: *Binder, scope: *Scope, source: *Source, position: usize, has_outer_join: bool) Error!void {
+        if (source.scan != .rows) return;
+        const function = source.scan.rows.function orelse return;
+        scope.used_mask = 0;
+        try self.bindAll(function.args);
+        source.dependencies = scope.used_mask;
+        if (has_outer_join and scope.used_mask >> @intCast(position) != 0) return self.ctx.fail("table-function argument references tables to its right", .{});
+    }
+
     fn bindFromItem(self: *Binder, item: ast.FromItem) Error!*Source {
         const alias = item.alias orelse item.name;
         if (item.select) |select| {
@@ -422,6 +503,7 @@ pub const Binder = struct {
             source.is_group = item.is_group and item.alias == null;
             return source;
         }
+        if (item.args) |args| return self.functionSource(item.name, args, alias);
 
         var current = if (item.is_qualified) null else self.ctes;
         while (current) |ctes| : (current = ctes.parent) {
@@ -523,6 +605,7 @@ pub const Binder = struct {
         } };
         const saved = self.ctes;
         self.ctes = &scope;
+        for (initial.columns) |*column| column.is_json = false;
         const step = try self.compileSelect(step_select);
         self.ctes = saved;
         if (step.columns.len != initial.columns.len) return self.compoundMismatch(op);
@@ -608,6 +691,7 @@ pub const Binder = struct {
             core.op = definition.op;
             columns.* = try self.compileCore(query, core, definition, if (select.cores.len == 1) select else null);
             if (i == 0) try self.setColumns(query, columns.*) else if (columns.len != query.columns.len) return self.compoundMismatch(definition.op);
+            for (query.columns, columns.*) |*column, own| column.is_json = column.is_json and own.is_json;
         }
         if (select.cores.len > 1) query.sort_keys = try self.compoundSortKeys(query, select, core_columns);
         const saved_scope = self.scope;
@@ -718,6 +802,7 @@ pub const Binder = struct {
             if (column.expr.* == .scalar_select and column.expr.scalar_select.query.?.columns.len != 1)
                 return self.ctx.fail("sub-select returns {d} columns - expected 1", .{column.expr.scalar_select.query.?.columns.len});
             info.affinity = eval.affinityOf(column.expr);
+            info.is_json = build_options.json and isJson(column.expr);
             if (eval.collationOf(column.expr)) |use| info.collation = use.collation;
             expr.* = column.expr;
         }
@@ -770,6 +855,7 @@ pub const Binder = struct {
             condition.* = if (item.is_natural or item.using.len > 0) try self.joinUsing(scope, position, item, filters.right_join > 0) else null;
         }
         for (items, implied, base..) |item, implied_condition, position| {
+            try self.bindFunctionArguments(scope, sources[position], position, item.join.isOuter() or filters.right_join > 0);
             if (item.join.keepsRight()) scope.right_join = position;
             var on_terms: std.ArrayList(planner.Term) = .empty;
             const target = if (item.join.isOuter()) &on_terms else &filters.terms;
@@ -806,7 +892,8 @@ pub const Binder = struct {
             for (scope.sources) |source| {
                 const is_named = column.star == .table;
                 for (source.columns, 0..) |*info, i| {
-                    if (is_named and !belongsTo(source, info, column.star_table)) continue;
+                    const is_internal = info.is_hidden and info.name.len == 0;
+                    if (is_internal or is_named and !belongsTo(source, info, column.star_table)) continue;
                     is_found = true;
                     const is_merged = !is_named and info.merged.items.len > 0;
                     if (is_merged) try expanded.append(self.arena, .{ .expr = try self.visibleColumn(source, @intCast(i)), .text = info.name });

@@ -252,6 +252,8 @@ const Planner = struct {
         // 再帰 CTE の自己参照は回ごとに行が変わるので、ハッシュを作り置きできない
         const is_recursive = source.scan == .rows and source.scan.rows.shared != null;
         if (is_recursive) return .{ .rows = 1, .cost = 1 };
+        // 引数が他の表に依存する関数は、開くたびに行が変わる
+        if (source.dependencies != 0) return .{ .rows = 25, .cost = 25 };
         if (placed != 0 and best.kind == .full) {
             for (self.constraints[position].items) |*constraint| {
                 if (!isHashable(constraint, placed)) continue;
@@ -305,7 +307,7 @@ const Planner = struct {
     // ---- 結合順 ----
 
     fn isEligible(self: *const Planner, position: usize, placed: u64) bool {
-        if (placed & bit(position) != 0) return false;
+        if ((placed & bit(position)) | (self.sources[position].dependencies & ~placed) != 0) return false;
         var fixed = self.fixed_positions;
         while (fixed != 0) : (fixed &= fixed - 1) {
             const outer: usize = @ctz(fixed);
@@ -529,6 +531,7 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
     planner.search(0, 0, 0, 1);
     planner.is_greedy = false;
     if (sources.len > 1) planner.search(0, 0, 0, 1);
+    if (std.math.isInf(planner.best_cost)) return query.ctx.fail("no query solution", .{});
 
     core.loops = try arena.alloc(*Source, sources.len);
     core.constant_terms = try takeTerms(arena, filters.terms.items, 0);

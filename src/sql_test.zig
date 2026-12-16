@@ -106,6 +106,28 @@ test "式と型変換" {
     try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
 }
 
+test "JSON" {
+    if (!@import("build_options").json) return error.SkipZigTest;
+    try expectFresh(
+        \\SELECT json(' {"a" : [1, 2.50, "\u00e9"]} '), json_valid('[1,]'), json_type('{"a":[]}', '$.a'), json_array_length('[1,[2]]');
+        \\SELECT json_extract('{"a":[1,{"b c":"x\n"}]}', '$.a[#-1]."b c"') || '.', '{"a":{"b":1}}' -> 'a', '[5,6]' ->> -1, '{}' -> 'a';
+        \\SELECT json_set('{"a":1}', '$.a', 'x', '$.b.c[0]', json('[]')), json_insert('[1]', '$[0]', 2, '$[#]', 3), json_remove('[1,2,3]', '$[2]', '$[0]');
+        \\SELECT json_patch('{"a":1,"b":{"c":2}}', '{"a":null,"b":{"d":3}}'), json_array(1, NULL, 'q"', json_extract('{"a":[1]}', '$.a'), '[1]');
+    ,
+        \\{"a":[1,2.50,"\u00e9"]}|0|array|2
+        \\x
+        \\.|{"b":1}|6|NULL
+        \\{"a":"x","b":{"c":[[]]}}|[1,3]|[2]
+        \\{"b":{"c":2,"d":3}}|[1,null,"q\"",[1],"[1]"]
+    );
+    const setup = \\CREATE TABLE t(id, j); INSERT INTO t VALUES(1, '{"tags":["x",["y"]]}'), (2, '{}');
+    ;
+    try expectFresh(setup ++ "SELECT t.id, key, value, type FROM t LEFT JOIN json_each(j, '$.tags') ORDER BY t.id, key", "1|0|x|text\n1|1|[\"y\"]|array\n2|NULL|NULL|NULL");
+    try expectFresh(setup ++ "SELECT fullkey, atom FROM t, json_tree(j) WHERE atom NOT NULL", "$.tags[0]|x\n$.tags[1][0]|y");
+    try expectFresh(setup ++ "SELECT json_group_object(id, (SELECT json_group_array(value) FROM json_each(j, '$.tags'))) FROM t", "{\"1\":[\"x\",[\"y\"]],\"2\":[]}");
+    try expectFresh("SELECT json_set('{}', 'a', 1)", "error: bad JSON path: 'a'");
+}
+
 test "制約と UPSERT" {
     const setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE COLLATE NOCASE, n INT NOT NULL DEFAULT 7 CHECK(n > 0)); INSERT INTO t(k) VALUES('a');";
     try expectFresh(setup ++ "INSERT INTO t(k) VALUES('b'), ('A')", "error: UNIQUE constraint failed: t.k");

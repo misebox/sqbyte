@@ -1,7 +1,9 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const ast = @import("ast.zig");
 const btree = @import("btree.zig");
 const eval = @import("eval.zig");
+const json = @import("json.zig");
 const os = @import("os.zig");
 const record = @import("record.zig");
 const schema = @import("schema.zig");
@@ -27,6 +29,8 @@ pub const ColumnInfo = struct {
     is_used: bool = false,
     /// 括弧で囲んだ結合の列なら、元の表の名前
     table: []const u8 = "",
+    /// 値が必ず JSON の文字列か NULL になる列
+    is_json: bool = false,
     /// RIGHT / FULL JOIN の USING で、この列にまとめられた列。この列が NULL ならその値になる
     merged: std.ArrayList(struct { source: *Source, index: u16 }) = .empty,
 };
@@ -485,10 +489,28 @@ const HashIndex = struct {
     }
 };
 
+// ---- 行を返す関数 ----
+
+/// 開くたびに引数を評価し、全ての行を作る
+pub const TableFunction = struct {
+    args: []*Expr,
+    is_recursive: bool,
+    storage: std.heap.ArenaAllocator,
+
+    fn run(self: *TableFunction, ctx: *Context) Error![]const []const Value {
+        if (!build_options.json) unreachable;
+        _ = self.storage.reset(.retain_capacity);
+        var builder: json.RowBuilder = .{ .ctx = ctx, .arena = self.storage.allocator(), .is_recursive = self.is_recursive };
+        try builder.build(try eval.evalRow(ctx, self.args));
+        return builder.rows.items;
+    }
+};
+
 // ---- 副問い合わせの行 ----
 
 pub const RowsScan = struct {
     query: ?*Query = null,
+    function: ?*TableFunction = null,
     /// 最も外側なら、行を溜めずに 1 行ずつ取り出す
     is_streaming: bool = false,
     path: Path = .{},
@@ -503,12 +525,12 @@ pub const RowsScan = struct {
         self.position = 0;
         if (self.is_streaming) return self.query.?.open();
         if (self.path.kind == .hash) return self.hash.open(source, self.path);
-        try self.loadRows();
+        try self.loadRows(source.ctx);
     }
 
-    fn loadRows(self: *RowsScan) Error!void {
+    fn loadRows(self: *RowsScan, ctx: *Context) Error!void {
         self.position = 0;
-        self.rows = if (self.shared) |shared| shared.* else try self.query.?.materialize();
+        self.rows = if (self.shared) |shared| shared.* else if (self.function) |function| try function.run(ctx) else try self.query.?.materialize();
     }
 
     fn advance(self: *RowsScan) Error!bool {
@@ -552,6 +574,8 @@ pub const Source = struct {
     alias: []const u8,
     columns: []ColumnInfo,
     scan: union(enum) { table: TableScan, rows: RowsScan, row: SingleRow },
+    /// 先に位置が決まっていなければならない表のビット集合
+    dependencies: u64 = 0,
     /// 括弧で囲んだ結合か。列は元の表の名前で参照される
     is_group: bool = false,
     /// LEFT / FULL JOIN の右側か
@@ -577,7 +601,10 @@ pub const Source = struct {
                 scan.index_row.full.deinit(self.ctx.gpa);
                 scan.hash.deinit();
             },
-            .rows => |*rows| rows.hash.deinit(),
+            .rows => |*rows| {
+                rows.hash.deinit();
+                if (rows.function) |function| function.storage.deinit();
+            },
             .row => {},
         }
     }
@@ -667,7 +694,7 @@ pub const Source = struct {
     fn rewindFully(self: *Source) Error!void {
         switch (self.scan) {
             .table => |*scan| scan.cursor.reset(),
-            .rows => |*rows| try rows.loadRows(),
+            .rows => |*rows| try rows.loadRows(self.ctx),
             .row => {},
         }
     }

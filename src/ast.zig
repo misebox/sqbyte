@@ -59,7 +59,7 @@ pub const Expr = union(enum) {
     /// 名前解決後の列
     column: struct { source: *select_module.Source, index: u16 },
     /// 集約後の行から参照する値
-    group_value: struct { value: *Value, affinity: ?Affinity, collation: ?eval.CollationUse },
+    group_value: struct { value: *Value, affinity: ?Affinity, collation: ?eval.CollationUse, is_json: bool = false },
     unary: struct { op: UnaryOp, operand: *Expr },
     binary: struct { op: BinaryOp, left: *Expr, right: *Expr, comparison: Comparison = .{} },
     in_list: struct { operand: *Expr, list: []*Expr, is_negated: bool, comparison: Comparison = .{} },
@@ -137,6 +137,8 @@ pub const FromItem = struct {
     is_qualified: bool = false,
     /// select が、括弧で囲んだ結合を表すか
     is_group: bool = false,
+    /// json_each(...) のような、行を返す関数の引数
+    args: ?[]*Expr = null,
     select: ?*Select = null,
     alias: ?[]const u8 = null,
     join: JoinKind = .inner,

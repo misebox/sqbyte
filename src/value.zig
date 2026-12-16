@@ -244,6 +244,16 @@ pub fn toBool(value: Value) ?bool {
     };
 }
 
+/// applyAffinity を呼んでも変わらない型の値か
+pub inline fn hasAffinity(value: *const Value, affinity: Affinity) bool {
+    return switch (value.*) {
+        .null, .blob => true,
+        .int => affinity != .text and affinity != .real,
+        .real => affinity == .real or affinity == .blob,
+        .text => affinity == .text or affinity == .blob,
+    };
+}
+
 pub fn applyAffinity(value: Value, affinity: Affinity, arena: Allocator) Allocator.Error!Value {
     switch (affinity) {
         .blob => return value,

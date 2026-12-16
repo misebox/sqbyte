@@ -346,10 +346,10 @@ pub const TableWriter = struct {
     // ---- 制約 ----
 
     fn applyColumnTypes(self: *TableWriter, values: []Value) Error!void {
-        for (self.table.columns, values) |column, *value| {
+        for (self.table.columns, values) |*column, *value| {
             if (column.generated != null) continue;
-            value.* = try value_module.applyAffinity(value.*, column.affinity, self.ctx.arena());
-            if (self.table.is_strict) try self.checkStrictType(column, value.*);
+            if (!value_module.hasAffinity(value, column.affinity)) value.* = try value_module.applyAffinity(value.*, column.affinity, self.ctx.arena());
+            if (self.table.is_strict) try self.checkStrictType(column.*, value.*);
         }
     }
 
@@ -382,7 +382,7 @@ pub const TableWriter = struct {
     fn checkRow(self: *TableWriter, row: Row, conflict: ?ast.ConflictAction) Error!bool {
         for ([_]bool{ false, true }) |checks_generated| {
             var is_replaced = false;
-            for (self.table.columns, row.values, 0..) |column, *value, i| {
+            for (self.table.columns, row.values, 0..) |*column, *value, i| {
                 if ((column.generated != null) != checks_generated) continue;
                 if (!column.is_not_null or value.* != .null or i == self.table.rowid_alias) continue;
                 const action = conflict orelse column.not_null_conflict orelse .abort;

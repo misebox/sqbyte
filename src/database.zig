@@ -65,6 +65,8 @@ pub const Database = struct {
     /// 行を返している途中の SELECT
     active: std.ArrayList(*Statement) = .empty,
     run_count: u64 = 0,
+    /// 解放した文の領域。短い文を続けて実行するときに使い回す
+    spare_arena: std.heap.ArenaAllocator,
 
     pub const Options = struct { create: bool = true };
 
@@ -84,6 +86,7 @@ pub const Database = struct {
             .prng = .init(os.randomSeed()),
             .immediate_checks = .{ .arena_state = .init(gpa) },
             .deferred_checks = .{ .arena_state = .init(gpa) },
+            .spare_arena = .init(gpa),
         };
         return db;
     }
@@ -99,6 +102,7 @@ pub const Database = struct {
         self.active.deinit(gpa);
         self.immediate_checks.arena_state.deinit();
         self.deferred_checks.arena_state.deinit();
+        self.spare_arena.deinit();
         gpa.destroy(self);
     }
 
@@ -142,7 +146,8 @@ pub const Database = struct {
         errdefer self.gpa.destroy(statement);
         // 長いスクリプトの残り全部を、1 文ごとに複製しない
         const first = sql[0 .. tokenizer.statementEnd(sql) orelse sql.len];
-        statement.* = .{ .db = self, .arena_state = .init(self.gpa), .ctx = .init(self), .sql = try self.gpa.dupe(u8, first) };
+        statement.* = .{ .db = self, .arena_state = self.spare_arena, .ctx = .init(self), .sql = try self.gpa.dupe(u8, first) };
+        self.spare_arena = .init(self.gpa);
         errdefer statement.release();
         try statement.compile();
         statement.tail = sql[statement.consumed..];
@@ -423,6 +428,8 @@ pub const Statement = struct {
         for (self.bound) |value| freeValue(gpa, value);
         gpa.free(self.bound);
         self.ctx.deinit();
+        _ = self.arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
+        std.mem.swap(std.heap.ArenaAllocator, &self.arena_state, &self.db.spare_arena);
         self.arena_state.deinit();
         if (self.schema) |schema| schema.release();
         gpa.free(self.sql);

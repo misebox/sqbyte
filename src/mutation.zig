@@ -43,6 +43,8 @@ pub const Mutation = struct {
     source: ?*Query = null,
     /// INSERT で、source の各列を入れる位置。rowid なら null
     targets: []const ?usize = &.{},
+    /// INSERT で、値を指定されず DEFAULT の値になる列
+    defaulted: []const usize = &.{},
     streams_source: bool = false,
     conflict: ?ast.ConflictAction = null,
     definitions: []const ast.Upsert = &.{},
@@ -155,6 +157,14 @@ pub const Mutation = struct {
             var targets: std.ArrayList(?usize) = .empty;
             for (table.columns, 0..) |column, i| if (column.generated == null) try targets.append(binder.arena, i);
             self.targets = targets.items;
+        }
+        if (!self.is_view) {
+            var defaulted: std.ArrayList(usize) = .empty;
+            for (table.columns, 0..) |column, i| {
+                const is_supplied = definition.select != null and std.mem.findScalar(?usize, self.targets, i) != null;
+                if (column.default_text != null and !is_supplied) try defaulted.append(binder.arena, i);
+            }
+            self.defaulted = defaulted.items;
         }
         if (definition.select) |select| {
             const reads_before = binder.read_tables.items.len;
@@ -391,10 +401,8 @@ pub const Mutation = struct {
         const table = self.writer.table;
         const values = try self.ctx.arena().alloc(Value, table.columns.len);
         var explicit_rowid: ?Value = null;
-        for (values, 0..) |*value, i| {
-            const is_supplied = supplied != null and std.mem.findScalar(?usize, self.targets, i) != null;
-            value.* = if (is_supplied or self.is_view) .null else try self.writer.defaultValue(i);
-        }
+        @memset(values, .null);
+        for (self.defaulted) |i| values[i] = try self.writer.defaultValue(i);
         if (supplied) |row| for (self.targets, row) |target, value| {
             if (target) |position| values[position] = value else explicit_rowid = value;
         };

@@ -627,9 +627,9 @@ pub const Cursor = struct {
         if (count == 0) return .{ .index = 0, .is_match = false };
         var low: usize = 0;
         var high: usize = count - 1;
-        var low_key = try rowidAt(self.pager, page, low, is_leaf);
         var high_key = try rowidAt(self.pager, page, high, is_leaf);
         if (rowid > high_key) return .{ .index = count, .is_match = false };
+        var low_key = try rowidAt(self.pager, page, low, is_leaf);
         if (rowid <= low_key) return .{ .index = 0, .is_match = rowid == low_key };
         // low のキー < rowid <= high のキー
         var is_predictable = true;

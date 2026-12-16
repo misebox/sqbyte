@@ -45,6 +45,28 @@ const IndexWriter = struct {
         return key;
     }
 
+    /// キーを計算しなくても、更新で変わらないとわかるか
+    fn isUnaffected(self: *const IndexWriter, old: Row, new: Row) bool {
+        if (self.where != null) return false;
+        for (self.index.fields) |field| {
+            const column = field orelse return false;
+            const is_same = if (column == rowid_column) old.rowid == new.rowid else isSameStorage(old.values[column], new.values[column]);
+            if (!is_same) return false;
+        }
+        return true;
+    }
+
+    /// 文字列と BLOB は、同じ領域を指すときだけ同じとみなす
+    fn isSameStorage(a: Value, b: Value) bool {
+        return switch (a) {
+            .null => b == .null,
+            .int => |int| b == .int and int == b.int,
+            .real => |real| b == .real and real == b.real,
+            .text => |text| b == .text and text.ptr == b.text.ptr and text.len == b.text.len,
+            .blob => |blob| b == .blob and blob.ptr == b.blob.ptr and blob.len == b.blob.len,
+        };
+    }
+
     fn findConflict(self: *IndexWriter, writer: *TableWriter, key: []const Value) Error!?Identity {
         const prefix = key[0..self.index.columns.len];
         for (prefix) |value| if (value == .null) return null;
@@ -572,8 +594,13 @@ pub const TableWriter = struct {
             if (!try self.seek(replaced)) return .{ .ignored, row };
         }
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
-        const old_keys = try self.indexKeys(old);
-        const keys = try self.indexKeys(row);
+        const old_keys = try self.ctx.arena().alloc(?[]Value, self.indexes.len);
+        const keys = try self.ctx.arena().alloc(?[]Value, self.indexes.len);
+        for (self.indexes, old_keys, keys) |*index, *old_key, *key| {
+            const is_unaffected = index.isUnaffected(old, row);
+            old_key.* = if (is_unaffected) null else try index.keyOf(self, old);
+            key.* = if (is_unaffected) null else try index.keyOf(self, row);
+        }
         const outcome = try self.resolveClashes(row, replaced, keys, conflict, &.{});
         if (outcome != .written) return .{ outcome, row };
 

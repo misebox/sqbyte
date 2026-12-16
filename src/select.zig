@@ -391,6 +391,8 @@ pub const Query = struct {
     is_correlated: bool = false,
     /// 索引の順序だけで ORDER BY を満たせる
     is_presorted: bool = false,
+    /// 見つけた行を後で書き換えるか。表の順に返すと、書き換えでページを順に読める
+    finds_target_rows: bool = false,
 
     /// 直前の next で得た行
     row: []Value = &.{},

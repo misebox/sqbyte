@@ -276,6 +276,7 @@ pub const Mutation = struct {
         for (values) |assignment| try columns.append(binder.arena, assignment.expr);
         target.core.columns = columns.items;
         target.query.row = try binder.arena.alloc(Value, columns.items.len);
+        target.query.finds_target_rows = true;
         try planner.plan(binder.arena, target.query, target.core, &target.filters, false);
         self.source = target.query;
     }

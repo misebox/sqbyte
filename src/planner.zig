@@ -545,7 +545,7 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
             try satisfyOrder(arena, query, core, source, &path, has_limit);
             if (core.aggregation) |aggregation| if (sources.len == 1 and !has_filters) shortenExtreme(aggregation, core, source, &path);
         }
-        const needs_path_order = level == 0 and (query.is_presorted or core.stops_after_match);
+        const needs_path_order = level == 0 and (query.is_presorted or core.stops_after_match or query.finds_target_rows);
         if (path.kind == .full and !needs_path_order) path = coveringScan(source) orelse path;
         placed |= bit(position);
         switch (source.scan) {

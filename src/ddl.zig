@@ -196,7 +196,12 @@ const Editor = struct {
     }
 
     fn addTable(self: *Editor, definition: *const ast.CreateTable) Error!void {
-        if (definition.is_without_rowid) return self.ctx.fail("WITHOUT ROWID tables are not supported", .{});
+        if (definition.is_without_rowid) {
+            if (definition.is_autoincrement) return self.ctx.fail("AUTOINCREMENT not allowed on WITHOUT ROWID tables", .{});
+            for (definition.uniques) |unique| {
+                if (unique.is_primary) break;
+            } else return self.ctx.fail("PRIMARY KEY missing on table {s}", .{definition.name});
+        }
         for (definition.uniques) |unique| {
             for (unique.columns) |key| {
                 const found = for (definition.columns) |column| {
@@ -207,7 +212,7 @@ const Editor = struct {
         }
         if (definition.is_strict) for (definition.columns) |column| try self.checkStrictColumn(definition.name, column);
         const pager = &self.db.pager;
-        const root = try btree.createTree(pager, .table);
+        const root = try btree.createTree(pager, if (definition.is_without_rowid) .index else .table);
         try self.addEntry("table", definition.name, definition.name, root, definition.text);
         if (definition.is_autoincrement and self.db.schema.findTable("sqlite_sequence") == null) {
             try self.addEntry("table", "sqlite_sequence", "sqlite_sequence", try btree.createTree(pager, .table), "CREATE TABLE sqlite_sequence(name,seq)");
@@ -216,7 +221,7 @@ const Editor = struct {
         const table = self.db.schema.findTable(definition.name) orelse return error.Corrupt;
         if (definition.is_autoincrement and table.rowid_alias == null) return self.ctx.fail("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY", .{});
         if (table.indexes.len > 0) {
-            for (table.indexes) |index| try self.addEntry("index", index.name, table.name, try btree.createTree(pager, .index), null);
+            for (table.indexes) |index| if (!index.isClustered()) try self.addEntry("index", index.name, table.name, try btree.createTree(pager, .index), null);
             try self.reload();
         }
         // CHECK の式が正しいかを確かめる
@@ -439,7 +444,7 @@ const Editor = struct {
         const name = table.name;
         const has_rows = try self.hasRows(table);
         if (column.generated) |generated| if (generated.is_stored and has_rows) return self.ctx.fail("cannot add a STORED column", .{});
-        const default =if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
+        const default = if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
         if (has_rows and default == null) return self.ctx.fail("Cannot add a column with non-constant default", .{});
         if (has_rows and column.is_not_null and column.generated == null and default.? == .null) return self.ctx.fail("Cannot add a NOT NULL column with default value NULL", .{});
         const check_count = table.checks.len;
@@ -454,7 +459,7 @@ const Editor = struct {
     }
 
     fn hasRows(self: *Editor, table: *const schema.Table) Error!bool {
-        var cursor = btree.Cursor.init(&self.db.pager, table.root, .table, &.{});
+        var cursor = table.openCursor(&self.db.pager);
         defer cursor.reset();
         return cursor.first();
     }
@@ -471,15 +476,16 @@ const Editor = struct {
         // 前後どちらかのカンマも一緒に消す
         const start = if (position + 1 < columns.len) columns[position].start else columns[position - 1].end;
         const end = if (position + 1 < columns.len) columns[position + 1].start else columns[position].end;
-        const root = table.root;
+        const name_of_table = table.name;
         const storage = table.columns[position].storage;
         try self.replaceTableText(table, try std.mem.concat(self.arena, u8, &.{ table.text[0..start], table.text[end..] }));
-        if (storage) |stored_position| try self.removeStoredColumn(root, stored_position);
+        const changed = self.db.schema.findTable(name_of_table) orelse return error.Corrupt;
+        if (storage) |stored_position| try self.removeStoredColumn(changed, stored_position);
     }
 
-    fn removeStoredColumn(self: *Editor, root: u32, position: usize) Error!void {
+    fn removeStoredColumn(self: *Editor, table: *const schema.Table, position: usize) Error!void {
         const pager = &self.db.pager;
-        var cursor = btree.Cursor.init(pager, root, .table, &.{});
+        var cursor = table.openCursor(pager);
         defer cursor.reset();
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(self.ctx.gpa);
@@ -488,17 +494,28 @@ const Editor = struct {
         while (is_present) {
             defer self.ctx.temp.release(mark);
             const arena = self.ctx.arena();
-            const rowid = try cursor.rowidOfCurrent();
+            const rowid = if (table.clustered == null) try cursor.rowidOfCurrent() else 0;
             const payload = try cursor.payload();
             const stored = try arena.alloc(u8, payload.total);
             try btree.readPayload(pager, payload, stored);
             var values: std.ArrayList(Value) = .empty;
             try record.decodeAll(arena, stored, &values);
-            if (position < values.items.len) {
+            const is_stored = position < values.items.len;
+            if (is_stored) {
                 _ = values.orderedRemove(position);
                 try record.encode(self.ctx.gpa, &bytes, values.items);
-                try cursor.replaceRow(rowid, bytes.items);
             }
+            if (table.clustered != null) {
+                // 主キーの列は削除できないので、位置は変わらない
+                const key = values.items[0..table.identity.len];
+                if (is_stored) {
+                    try cursor.deleteCurrent();
+                    try cursor.insertKey(key, bytes.items);
+                }
+                is_present = try cursor.seekKeyForward(key, .after_equal);
+                continue;
+            }
+            if (is_stored) try cursor.replaceRow(rowid, bytes.items);
             is_present = rowid < std.math.maxInt(i64) and try cursor.seekRowidForward(rowid + 1);
         }
     }
@@ -511,6 +528,7 @@ const Editor = struct {
             const writer = try self.openWriter(table);
             defer writer.reset();
             for (table.indexes) |index| {
+                if (index.isClustered()) continue;
                 try btree.clearTree(&self.db.pager, index.root);
                 try writer.fillIndex(index);
             }
@@ -541,11 +559,12 @@ const Editor = struct {
             const root: u32 = std.math.cast(u32, value_module.toInt(entry.values[Entry.root])) orelse return error.Corrupt;
             if (root > 0) {
                 const is_index = entry.has(Entry.kind, "index");
-                const index = if (is_index) self.db.schema.findIndex(entry.values[Entry.name].text) else null;
+                const name = entry.values[Entry.name].text;
                 // 並び順がわからない木は、正しい順序で詰め直せない
-                if (is_index and index == null) return self.ctx.fail("cannot VACUUM: unsupported index {s}", .{entry.values[Entry.name].text});
-                if (!is_index and self.db.schema.findTable(entry.values[Entry.name].text) == null)
-                    return self.ctx.fail("cannot VACUUM: unsupported table {s}", .{entry.values[Entry.name].text});
+                const index: ?*const schema.Index = if (is_index)
+                    self.db.schema.findIndex(name) orelse return self.ctx.fail("cannot VACUUM: unsupported index {s}", .{name})
+                else
+                    (self.db.schema.findTable(name) orelse return self.ctx.fail("cannot VACUUM: unsupported table {s}", .{name})).clustered;
                 entry.values[Entry.root] = .{ .int = try self.copyTree(&packed_pager, root, index) };
             }
             try record.encode(self.ctx.gpa, &bytes, entry.values);

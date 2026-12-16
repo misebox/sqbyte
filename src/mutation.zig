@@ -19,7 +19,6 @@ const Row = writer_module.Row;
 const Source = select_module.Source;
 const TableWriter = writer_module.TableWriter;
 const Value = value_module.Value;
-const rowid_column = schema.rowid_column;
 
 /// 代入先の列と、新しい値を求める式
 const Assignment = struct {
@@ -40,7 +39,7 @@ pub const Mutation = struct {
     event: ast.TriggerEvent,
     writer: *TableWriter,
     is_view: bool,
-    /// INSERT なら挿入する行、UPDATE / DELETE なら対象の rowid を返す
+    /// INSERT なら挿入する行、UPDATE / DELETE なら対象の行を特定する列を返す
     source: ?*Query = null,
     /// INSERT で、source の各列を入れる位置。rowid なら null
     targets: []const ?usize = &.{},
@@ -146,7 +145,7 @@ pub const Mutation = struct {
             const targets = try binder.arena.alloc(?usize, definition.columns.len);
             for (definition.columns, targets) |name, *target| {
                 target.* = table.columnPosition(name);
-                if (target.* == null and (!schema.isRowidName(name) or self.is_view))
+                if (target.* == null and (!table.hasRowidNamed(name) or self.is_view))
                     return ctx.fail("table {s} has no column named {s}", .{ table.name, name });
                 if (target.*) |position| if (table.columns[position].generated != null)
                     return ctx.fail("cannot INSERT into generated column \"{s}\"", .{table.columns[position].name});
@@ -220,7 +219,7 @@ pub const Mutation = struct {
             if (exprs.len != definition.columns.len) return self.ctx.fail("{d} columns assigned {d} values", .{ definition.columns.len, exprs.len });
             for (definition.columns, exprs) |name, expr| {
                 const position = table.columnPosition(name);
-                if (position == null and (!schema.isRowidName(name) or self.is_view)) return self.ctx.fail("no such column: {s}", .{name});
+                if (position == null and (!table.hasRowidNamed(name) or self.is_view)) return self.ctx.fail("no such column: {s}", .{name});
                 if (position) |i| if (table.columns[i].generated != null) return self.ctx.fail("cannot UPDATE generated column \"{s}\"", .{table.columns[i].name});
                 try assignments.append(binder.arena, .{ .position = position, .expr = expr });
             }
@@ -273,7 +272,7 @@ pub const Mutation = struct {
         var columns: std.ArrayList(*Expr) = .empty;
         if (self.is_view) {
             for (0..source.columns.len) |i| try columns.append(binder.arena, try binder.columnExpr(source, @intCast(i)));
-        } else try columns.append(binder.arena, try binder.columnExpr(source, rowid_column));
+        } else for (self.writer.table.identity) |key| try columns.append(binder.arena, try binder.columnExpr(source, key.column.?));
         for (values) |assignment| try columns.append(binder.arena, assignment.expr);
         target.core.columns = columns.items;
         target.query.row = try binder.arena.alloc(Value, columns.items.len);
@@ -340,13 +339,19 @@ pub const Mutation = struct {
             var arena_state: std.heap.ArenaAllocator = .init(self.ctx.gpa);
             defer arena_state.deinit();
             const row_mark = self.ctx.temp.mark();
+            const identity_len = self.writer.table.identity.len;
             for (try self.source.?.materialize()) |found| {
                 defer self.ctx.temp.release(row_mark);
                 // UPDATE FROM の RIGHT JOIN では、対象のない行も返る
                 if (!self.is_view and found[0] == .null) continue;
                 // UPDATE FROM で同じ行が何度も一致しても、更新は 1 度だけ
-                if (self.takes_values_from_source and !self.is_view and !try updated.insert(arena_state.allocator(), found[0..1])) continue;
-                if (self.is_view) try self.changeView(found) else if (self.event == .update) try self.updateOne(found) else if (try self.writer.deleteRow(found[0].int, true)) |row| try self.addResult(row);
+                if (self.takes_values_from_source and !self.is_view and !try updated.insert(arena_state.allocator(), found[0..identity_len])) continue;
+                if (self.is_view) {
+                    try self.changeView(found);
+                    continue;
+                }
+                const identity = self.writer.toIdentity(found[0..identity_len]);
+                if (self.event == .update) try self.updateOne(identity, found[identity_len..]) else if (try self.writer.deleteRow(identity, true)) |row| try self.addResult(row);
             }
         }
         try self.writer.flushSequence();
@@ -357,7 +362,7 @@ pub const Mutation = struct {
         const table = self.writer.table;
         const count = try btree.countEntries(pager, table.root, 0);
         try btree.clearTree(pager, table.root);
-        for (table.indexes) |index| try btree.clearTree(pager, index.root);
+        for (table.indexes) |index| if (!index.isClustered()) try btree.clearTree(pager, index.root);
         self.ctx.db.changes += @intCast(count);
         self.ctx.db.total_changes += @intCast(count);
     }
@@ -401,16 +406,16 @@ pub const Mutation = struct {
         switch (outcome) {
             .written => try self.addResult(row),
             .ignored => {},
-            .conflict => |conflict| try self.resolveConflict(conflict.rowid, conflict.upsert, row),
+            .conflict => |conflict| try self.resolveConflict(conflict.identity, conflict.upsert, row),
         }
     }
 
-    fn resolveConflict(self: *Mutation, rowid: i64, definition: *const ast.Upsert, proposed: Row) Error!void {
+    fn resolveConflict(self: *Mutation, identity: writer_module.Identity, definition: *const ast.Upsert, proposed: Row) Error!void {
         const upsert = for (self.upserts) |*candidate| {
             if (candidate.definition == definition) break candidate;
         } else return;
         if (definition.assignments == null) return;
-        const old = try self.writer.load(rowid) orelse return error.Corrupt;
+        const old = try self.writer.load(identity) orelse return error.Corrupt;
         show(self.current, old);
         show(self.excluded.?, proposed);
         if (upsert.where) |where| if (!try eval.isTrue(self.ctx, where)) return;
@@ -423,10 +428,10 @@ pub const Mutation = struct {
         source.scan.row.rowid = row.rowid;
     }
 
-    fn updateOne(self: *Mutation, found: []const Value) Error!void {
-        const old = try self.writer.load(found[0].int) orelse return;
+    fn updateOne(self: *Mutation, identity: writer_module.Identity, supplied: []const Value) Error!void {
+        const old = try self.writer.load(identity) orelse return;
         show(self.current, old);
-        try self.assign(old, self.assignments, if (self.takes_values_from_source) found[1..] else null, self.conflict);
+        try self.assign(old, self.assignments, if (self.takes_values_from_source) supplied else null, self.conflict);
     }
 
     fn assign(self: *Mutation, old: Row, assignments: []const Assignment, supplied: ?[]const Value, conflict: ?ast.ConflictAction) Error!void {

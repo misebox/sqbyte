@@ -46,13 +46,22 @@ pub const Index = struct {
     table: *Table,
     root: u32,
     columns: []IndexColumn,
-    /// columns に rowid を加えた並び順
-    key_parts: []record.KeyPart,
+    /// レコードの各要素に入っている列。columns の後ろに、行を特定する列が続く。式なら null
+    fields: []const ?u16 = &.{},
+    /// fields の並び順
+    key_parts: []record.KeyPart = &.{},
+    /// 行を特定する列が、fields の何番目にあるか
+    identity: []const u16 = &.{},
     is_unique: bool,
     conflict: ?ast.ConflictAction = null,
     where_text: ?[]const u8 = null,
     /// CREATE INDEX ではなく UNIQUE / PRIMARY KEY 制約で作られたか
     is_implicit: bool,
+
+    /// WITHOUT ROWID の表の本体か
+    pub fn isClustered(self: *const Index) bool {
+        return self.table.clustered == self;
+    }
 };
 
 pub const Table = struct {
@@ -61,6 +70,10 @@ pub const Table = struct {
     columns: []Column,
     /// レコードに保存する列を、保存する順に並べたもの
     stored_columns: []const u16 = &.{},
+    /// 行を特定する列。rowid の表では rowid だけ
+    identity: []const IndexColumn = &.{.{ .column = rowid_column, .text = "", .collation = .binary, .is_descending = false }},
+    /// WITHOUT ROWID の表の本体。主キーの順に並び、全ての保存する列を含む
+    clustered: ?*Index = null,
     rowid_alias: ?usize = null,
     rowid_conflict: ?ast.ConflictAction = null,
     is_autoincrement: bool = false,
@@ -77,7 +90,15 @@ pub const Table = struct {
         for (self.columns, 0..) |column, i| {
             if (std.ascii.eqlIgnoreCase(column.name, name)) return if (i == self.rowid_alias) rowid_column else @intCast(i);
         }
-        return if (isRowidName(name)) rowid_column else null;
+        return if (self.hasRowidNamed(name)) rowid_column else null;
+    }
+
+    pub fn hasRowidNamed(self: *const Table, name: []const u8) bool {
+        return self.clustered == null and isRowidName(name);
+    }
+
+    pub fn openCursor(self: *const Table, pager: *Pager) btree.Cursor {
+        return if (self.clustered) |index| .init(pager, self.root, .index, index.key_parts) else .init(pager, self.root, .table, &.{});
     }
 
     /// rowid の別名でも、定義順の位置を返す
@@ -204,7 +225,7 @@ pub const Schema = struct {
             return;
         };
         switch (statement) {
-            .create_table => |definition| if (!definition.is_without_rowid) try self.addTable(arena, definition, root),
+            .create_table => |definition| try self.addTable(arena, definition, root),
             .create_index => |definition| try self.addIndex(arena, definition, root),
             .create_view => |definition| {
                 const view = try arena.create(View);
@@ -272,25 +293,36 @@ pub const Schema = struct {
             .foreign_keys = definition.foreign_keys,
             .text = definition.text,
         };
+        var integer_key: ?ast.UniqueConstraint = null;
         for (definition.uniques) |unique| {
             if (!unique.is_primary) continue;
             table.primary_key = unique.columns;
+            if (definition.is_without_rowid) {
+                table.identity = try distinctColumns(arena, try indexColumns(arena, table, unique.columns));
+                for (table.identity) |key| columns[key.column.?].is_not_null = true;
+            }
             const position = table.columnPosition(unique.columns[0].name) orelse continue;
             const is_rowid = unique.columns.len == 1 and std.ascii.eqlIgnoreCase(columns[position].type_name, "INTEGER");
             // 列定義に書いた INTEGER PRIMARY KEY DESC だけは rowid の別名にならない
             if (!is_rowid or (unique.columns[0].is_descending and unique.is_column_constraint)) continue;
+            integer_key = unique;
+            if (definition.is_without_rowid) continue;
             table.rowid_alias = position;
             table.rowid_conflict = unique.conflict;
         }
+        if (definition.is_without_rowid and table.primary_key.len == 0) return error.Corrupt;
         try self.tables.append(arena, table);
-        for (definition.uniques) |unique| try self.addImplicitIndex(arena, table, unique);
+        for (definition.uniques) |unique| {
+            if (!unique.is_primary or integer_key == null) try self.addImplicitIndex(arena, table, unique, definition.is_without_rowid);
+        }
+        // SQLite と同じ番号の名前にするため、INTEGER の主キーは最後に加える
+        if (definition.is_without_rowid) if (integer_key) |unique| try self.addImplicitIndex(arena, table, unique, true);
+        if (definition.is_without_rowid) try cluster(arena, table);
     }
 
-    /// 既存のインデックスと同じ列の制約には、新しいインデックスを作らない
-    fn addImplicitIndex(self: *Schema, arena: Allocator, table: *Table, unique: ast.UniqueConstraint) Error!void {
-        if (unique.is_primary and table.rowid_alias != null) return;
-        const columns = try arena.alloc(IndexColumn, unique.columns.len);
-        for (unique.columns, columns) |key, *target| {
+    fn indexColumns(arena: Allocator, table: *const Table, keys: []const ast.KeyColumn) Error![]IndexColumn {
+        const columns = try arena.alloc(IndexColumn, keys.len);
+        for (keys, columns) |key, *target| {
             const column = table.findColumn(key.name) orelse return error.Corrupt;
             target.* = .{
                 .column = column,
@@ -299,12 +331,57 @@ pub const Schema = struct {
                 .is_descending = key.is_descending,
             };
         }
+        return columns;
+    }
+
+    fn positionOf(columns: []const IndexColumn, wanted: IndexColumn) ?u16 {
+        for (columns, 0..) |column, i| if (column.column == wanted.column and column.collation == wanted.collation) return @intCast(i);
+        return null;
+    }
+
+    fn distinctColumns(arena: Allocator, columns: []const IndexColumn) Error![]IndexColumn {
+        var distinct: std.ArrayList(IndexColumn) = .empty;
+        for (columns) |column| if (positionOf(distinct.items, column) == null) try distinct.append(arena, column);
+        return distinct.items;
+    }
+
+    /// 主キーのインデックスに残りの列を加え、表の本体にする
+    fn cluster(arena: Allocator, table: *Table) Error!void {
+        const index = table.clustered orelse return error.Corrupt;
+        var stored: std.ArrayList(u16) = .empty;
+        for (table.identity) |key| try stored.append(arena, key.column.?);
+        for (table.stored_columns) |column| {
+            if (std.mem.findScalar(u16, stored.items[0..table.identity.len], column) == null) try stored.append(arena, column);
+        }
+        const fields = try arena.alloc(?u16, stored.items.len);
+        index.key_parts = try arena.alloc(record.KeyPart, stored.items.len);
+        @memset(index.key_parts, .{});
+        for (table.identity, index.key_parts[0..table.identity.len]) |key, *part| part.* = .{ .collation = key.collation, .descending = key.is_descending };
+        for (stored.items, fields, 0..) |column, *field, i| {
+            field.* = column;
+            if (std.mem.findScalar(u16, stored.items[0..i], column) == null) table.columns[column].storage = @intCast(i);
+        }
+        index.fields = fields;
+        index.root = table.root;
+        table.stored_columns = stored.items;
+    }
+
+    /// 既存のインデックスと同じ列の制約には、新しいインデックスを作らない
+    fn addImplicitIndex(self: *Schema, arena: Allocator, table: *Table, unique: ast.UniqueConstraint, is_without_rowid: bool) Error!void {
+        const is_clustered = unique.is_primary and is_without_rowid;
+        const columns = if (is_clustered) try arena.dupe(IndexColumn, table.identity) else try indexColumns(arena, table, unique.columns);
         for (table.indexes) |existing| {
             if (existing.columns.len != columns.len) continue;
             const is_same = for (existing.columns, columns) |a, b| {
                 if (a.column != b.column or a.collation != b.collation) break false;
             } else true;
-            if (is_same) return;
+            if (!is_same) continue;
+            if (is_clustered) {
+                existing.columns = columns;
+                existing.conflict = existing.conflict orelse unique.conflict;
+                table.clustered = existing;
+            }
+            return;
         }
         const name = try std.fmt.allocPrint(arena, "sqlite_autoindex_{s}_{d}", .{ table.name, table.indexes.len + 1 });
         try self.appendIndex(arena, .{
@@ -312,11 +389,11 @@ pub const Schema = struct {
             .table = table,
             .root = 0,
             .columns = columns,
-            .key_parts = &.{},
             .is_unique = true,
             .conflict = unique.conflict,
             .is_implicit = true,
         });
+        if (is_clustered) table.clustered = table.indexes[table.indexes.len - 1];
     }
 
     pub fn addIndex(self: *Schema, arena: Allocator, definition: ast.CreateIndex, root: u32) Error!void {
@@ -337,7 +414,6 @@ pub const Schema = struct {
             .table = table,
             .root = root,
             .columns = columns,
-            .key_parts = &.{},
             .is_unique = definition.is_unique,
             .where_text = definition.where_text,
             .is_implicit = false,
@@ -347,11 +423,25 @@ pub const Schema = struct {
     fn appendIndex(self: *Schema, arena: Allocator, definition: Index) Error!void {
         const index = try arena.create(Index);
         index.* = definition;
-        index.key_parts = try arena.alloc(record.KeyPart, definition.columns.len + 1);
-        for (definition.columns, index.key_parts[0..definition.columns.len]) |column, *part| {
-            part.* = .{ .collation = column.collation, .descending = column.is_descending };
+        var fields: std.ArrayList(?u16) = .empty;
+        var parts: std.ArrayList(record.KeyPart) = .empty;
+        for (definition.columns) |column| {
+            try fields.append(arena, column.column);
+            try parts.append(arena, .{ .collation = column.collation, .descending = column.is_descending });
         }
-        index.key_parts[definition.columns.len] = .{};
+        const identity = try arena.alloc(u16, index.table.identity.len);
+        for (index.table.identity, identity) |key, *position| {
+            const existing = if (key.column == rowid_column) null else positionOf(definition.columns, key);
+            position.* = existing orelse added: {
+                try fields.append(arena, key.column);
+                // 制約から作ったインデックスでは、主キーの DESC を無視するのが SQLite の形式
+                try parts.append(arena, .{ .collation = key.collation, .descending = key.is_descending and !definition.is_implicit });
+                break :added @intCast(fields.items.len - 1);
+            };
+        }
+        index.fields = fields.items;
+        index.key_parts = parts.items;
+        index.identity = identity;
         index.table.indexes = try std.mem.concat(arena, *Index, &.{ index.table.indexes, &.{index} });
         try self.indexes.append(arena, index);
     }

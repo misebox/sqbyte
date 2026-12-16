@@ -298,7 +298,7 @@ const Planner = struct {
     fn coversUsedColumns(source: *const Source, index: *const schema.Index) bool {
         columns: for (source.columns, 0..) |column, i| {
             if (!column.is_used or i == index.table.rowid_alias) continue;
-            for (index.columns) |indexed| if (indexed.column == @as(u16, @intCast(i))) continue :columns;
+            for (index.fields) |field| if (field == @as(u16, @intCast(i))) continue :columns;
             return false;
         }
         return true;
@@ -472,9 +472,9 @@ fn coveringScan(source: *const Source) ?Path {
     const stored_columns = table.stored_columns.len - @intFromBool(table.rowid_alias != null);
     var narrowest: ?*const schema.Index = null;
     for (table.indexes) |index| {
-        if (index.where_text != null or index.columns.len + 1 >= stored_columns) continue;
+        if (index.where_text != null or index.fields.len >= stored_columns) continue;
         if (!Planner.coversUsedColumns(source, index)) continue;
-        if (narrowest == null or index.columns.len < narrowest.?.columns.len) narrowest = index;
+        if (narrowest == null or index.fields.len < narrowest.?.fields.len) narrowest = index;
     }
     return if (narrowest) |index| .{ .kind = .index, .index = index } else null;
 }

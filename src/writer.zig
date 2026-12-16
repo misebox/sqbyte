@@ -17,7 +17,11 @@ const Expr = ast.Expr;
 const Value = value_module.Value;
 const rowid_column = schema.rowid_column;
 
+/// WITHOUT ROWID の表では、rowid は意味を持たない
 pub const Row = struct { rowid: i64, values: []Value };
+
+/// 行を特定する値。WITHOUT ROWID の表では主キー
+pub const Identity = union(enum) { rowid: i64, key: []const Value };
 
 const IndexWriter = struct {
     index: *const schema.Index,
@@ -26,40 +30,36 @@ const IndexWriter = struct {
     exprs: []?*Expr,
     where: ?*Expr,
 
-    /// 部分インデックスの対象外なら null。末尾は rowid
+    /// 部分インデックスの対象外か、表の本体なら null
     pub fn keyOf(self: *const IndexWriter, writer: *TableWriter, row: Row) Error!?[]Value {
+        if (self.index.isClustered()) return null;
         const ctx = writer.ctx;
         writer.checked.scan.row.show(row.rowid, row.values);
         ctx.is_deterministic = true;
         defer ctx.is_deterministic = false;
         if (self.where) |where| if (!try eval.isTrue(ctx, where)) return null;
-        const key = try ctx.arena().alloc(Value, self.exprs.len + 1);
-        for (self.exprs, self.index.columns, key[0..self.exprs.len]) |expr, column, *value| {
-            value.* = if (expr) |computed|
-                try eval.eval(ctx, computed)
-            else if (column.column.? == rowid_column)
-                .{ .int = row.rowid }
-            else
-                storedForm(row.values[column.column.?], self.index.table.columns[column.column.?].affinity);
+        const key = try ctx.arena().alloc(Value, self.index.fields.len);
+        for (self.index.fields, key, 0..) |field, *value, i| {
+            value.* = if (field) |column| writer.storedValue(row, column) else try eval.eval(ctx, self.exprs[i].?);
         }
-        key[self.exprs.len] = .{ .int = row.rowid };
         return key;
     }
 
-    fn findConflict(self: *IndexWriter, key: []const Value) Error!?i64 {
-        const prefix = key[0 .. key.len - 1];
+    fn findConflict(self: *IndexWriter, writer: *TableWriter, key: []const Value) Error!?Identity {
+        const prefix = key[0..self.index.columns.len];
         for (prefix) |value| if (value == .null) return null;
         if (!try self.cursor.seekKeyForward(prefix, .before_equal) or !try self.cursor.matchesKey(prefix)) return null;
+        const arena = writer.ctx.arena();
         var values: std.ArrayList(Value) = .empty;
-        const pager = self.cursor.pager;
-        defer values.deinit(pager.gpa);
         const payload = try self.cursor.payload();
-        const bytes = try pager.gpa.alloc(u8, payload.total);
-        defer pager.gpa.free(bytes);
-        try btree.readPayload(pager, payload, bytes);
-        try record.decodeAll(pager.gpa, bytes, &values);
-        const rowid = values.getLast();
-        return if (rowid == .int) rowid.int else error.Corrupt;
+        const bytes = try arena.alloc(u8, payload.total);
+        try btree.readPayload(self.cursor.pager, payload, bytes);
+        try record.decodeAll(arena, bytes, &values);
+        if (values.items.len != self.index.fields.len) return error.Corrupt;
+        const identity = try arena.alloc(Value, self.index.identity.len);
+        for (self.index.identity, identity) |position, *value| value.* = values.items[position];
+        if (writer.table.clustered == null and identity[0] != .int) return error.Corrupt;
+        return writer.toIdentity(identity);
     }
 
     pub fn insert(self: *IndexWriter, writer: *TableWriter, key: []const Value) Error!void {
@@ -90,7 +90,7 @@ pub const Outcome = union(enum) {
     written,
     ignored,
     /// UPSERT の対象になる既存の行
-    conflict: struct { rowid: i64, upsert: *const ast.Upsert },
+    conflict: struct { identity: Identity, upsert: *const ast.Upsert },
 };
 
 /// テーブルと、そのインデックス・制約・トリガーをまとめて更新する
@@ -124,7 +124,7 @@ pub const TableWriter = struct {
             .ctx = ctx,
             .arena = arena,
             .table = table,
-            .cursor = .init(&ctx.db.pager, table.root, .table, &.{}),
+            .cursor = table.openCursor(&ctx.db.pager),
             .indexes = try arena.alloc(IndexWriter, table.indexes.len),
             .checks = try arena.alloc(Check, table.checks.len),
             .defaults = try arena.alloc(?*Expr, table.columns.len),
@@ -188,7 +188,7 @@ pub const TableWriter = struct {
         var is_present = try self.cursor.first();
         while (is_present) : (is_present = try self.cursor.next()) {
             defer self.ctx.temp.release(mark);
-            const row: Row = .{ .rowid = try self.cursor.rowidOfCurrent(), .values = try self.decodeCurrent(try self.cursor.rowidOfCurrent()) };
+            const row = try self.currentRow();
             if (self.table.is_strict) try self.checkStrictType(column, row.values[position]);
             _ = try self.checkRow(row, .abort);
         }
@@ -201,14 +201,41 @@ pub const TableWriter = struct {
 
     // ---- 読み取り ----
 
-    /// 返す値は、行を書き換えても有効なまま残る
-    pub fn load(self: *TableWriter, rowid: i64) Error!?Row {
-        if (!try self.cursor.seekRowid(rowid)) return null;
-        return .{ .rowid = rowid, .values = try self.decodeCurrent(rowid) };
+    pub fn toIdentity(self: *const TableWriter, values: []const Value) Identity {
+        return if (self.table.clustered == null) .{ .rowid = values[0].int } else .{ .key = values };
     }
 
-    pub fn decodeCurrent(self: *TableWriter, rowid: i64) Error![]Value {
+    fn identityOf(self: *TableWriter, row: Row) Error!Identity {
+        if (self.table.clustered == null) return .{ .rowid = row.rowid };
+        const key = try self.ctx.arena().alloc(Value, self.table.identity.len);
+        for (self.table.identity, key) |item, *value| value.* = self.storedValue(row, item.column.?);
+        return .{ .key = key };
+    }
+
+    fn isSameRow(self: *const TableWriter, a: Identity, b: Identity) bool {
+        const index = self.table.clustered orelse return a.rowid == b.rowid;
+        return compareKeys(a.key, b.key, index.key_parts) == .eq;
+    }
+
+    fn seek(self: *TableWriter, identity: Identity) Error!bool {
+        return switch (identity) {
+            .rowid => |rowid| self.cursor.seekRowid(rowid),
+            .key => |key| try self.cursor.seekKeyForward(key, .before_equal) and try self.cursor.matchesKey(key),
+        };
+    }
+
+    fn storedValue(self: *const TableWriter, row: Row, column: u16) Value {
+        return if (column == rowid_column) .{ .int = row.rowid } else storedForm(row.values[column], self.table.columns[column].affinity);
+    }
+
+    /// 返す値は、行を書き換えても有効なまま残る
+    pub fn load(self: *TableWriter, identity: Identity) Error!?Row {
+        return if (try self.seek(identity)) try self.currentRow() else null;
+    }
+
+    pub fn currentRow(self: *TableWriter) Error!Row {
         const arena = self.ctx.arena();
+        const rowid = if (self.table.clustered == null) try self.cursor.rowidOfCurrent() else 0;
         const payload = try self.cursor.payload();
         const bytes = try arena.alloc(u8, payload.total);
         try btree.readPayload(&self.ctx.db.pager, payload, bytes);
@@ -224,8 +251,9 @@ pub const TableWriter = struct {
                 value.* = .{ .real = real };
             }
         }
-        try self.computeGenerated(.{ .rowid = rowid, .values = values }, .unstored);
-        return values;
+        const row: Row = .{ .rowid = rowid, .values = values };
+        try self.computeGenerated(row, .unstored);
+        return row;
     }
 
     fn computeGenerated(self: *TableWriter, row: Row, wanted: enum { all, unstored }) Error!void {
@@ -357,16 +385,25 @@ pub const TableWriter = struct {
         return true;
     }
 
-    const Clash = struct { rowid: i64, index: ?*const schema.Index };
+    /// index が null なら、rowid の重複
+    const Clash = struct { identity: Identity, index: ?*const schema.Index };
+
+    /// position 番目のインデックスで、row と重複する行
+    fn findClash(self: *TableWriter, position: usize, identity: Identity, keys: []const ?[]Value) Error!?Identity {
+        const index = &self.indexes[position];
+        if (index.index.isClustered()) return if (try self.seek(identity)) identity else null;
+        return if (index.index.is_unique and keys[position] != null) index.findConflict(self, keys[position].?) else null;
+    }
 
     /// 一意制約を調べる。重複した行は、動作が REPLACE なら削除する
-    fn resolveClashes(self: *TableWriter, row: Row, replaced_rowid: ?i64, keys: []const ?[]Value, conflict: ?ast.ConflictAction, upserts: []const ast.Upsert) Error!Outcome {
-        if (try self.findUpsert(row, keys, upserts)) |outcome| return outcome;
+    fn resolveClashes(self: *TableWriter, row: Row, replaced: ?Identity, keys: []const ?[]Value, conflict: ?ast.ConflictAction, upserts: []const ast.Upsert) Error!Outcome {
+        const own = try self.identityOf(row);
+        if (try self.findUpsert(own, keys, upserts)) |outcome| return outcome;
         for ([_]bool{ false, true }) |is_replacing| {
-            if (replaced_rowid != row.rowid and try self.cursor.seekRowid(row.rowid)) {
+            if (own == .rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own)) {
                 const action = conflict orelse self.table.rowid_conflict orelse .abort;
                 if ((action == .replace) == is_replacing) {
-                    const outcome = try self.resolveClash(.{ .rowid = row.rowid, .index = null }, action, upserts);
+                    const outcome = try self.resolveClash(.{ .identity = own, .index = null }, action, upserts);
                     if (outcome != .written) return outcome;
                 }
             }
@@ -374,14 +411,12 @@ pub const TableWriter = struct {
             var position = self.indexes.len;
             while (position > 0) {
                 position -= 1;
-                const index = &self.indexes[position];
-                const key = keys[position];
-                if (!index.index.is_unique or key == null) continue;
-                const action = conflict orelse index.index.conflict orelse .abort;
+                const index = self.indexes[position].index;
+                const action = conflict orelse index.conflict orelse .abort;
                 if ((action == .replace) != is_replacing) continue;
-                const rowid = try index.findConflict(key.?) orelse continue;
-                if (rowid == replaced_rowid) continue;
-                const outcome = try self.resolveClash(.{ .rowid = rowid, .index = index.index }, action, upserts);
+                const found = try self.findClash(position, own, keys) orelse continue;
+                if (replaced) |identity| if (self.isSameRow(identity, found)) continue;
+                const outcome = try self.resolveClash(.{ .identity = found, .index = index }, action, upserts);
                 if (outcome != .written) return outcome;
             }
         }
@@ -389,14 +424,14 @@ pub const TableWriter = struct {
     }
 
     /// 対象を指定した ON CONFLICT は、書かれた順に、ほかの一意制約より先に調べる
-    fn findUpsert(self: *TableWriter, row: Row, keys: []const ?[]Value, upserts: []const ast.Upsert) Error!?Outcome {
+    fn findUpsert(self: *TableWriter, own: Identity, keys: []const ?[]Value, upserts: []const ast.Upsert) Error!?Outcome {
         for (upserts) |*upsert| {
             if (upsert.target.len == 0) break;
-            if (self.targets(upsert, null) and try self.cursor.seekRowid(row.rowid)) return .{ .conflict = .{ .rowid = row.rowid, .upsert = upsert } };
-            for (self.indexes, keys) |*index, key| {
-                if (!index.index.is_unique or key == null or !self.targets(upsert, index.index)) continue;
-                const rowid = try index.findConflict(key.?) orelse continue;
-                return .{ .conflict = .{ .rowid = rowid, .upsert = upsert } };
+            if (self.targets(upsert, null) and try self.seek(own)) return .{ .conflict = .{ .identity = own, .upsert = upsert } };
+            for (self.indexes, 0..) |*index, position| {
+                if (!self.targets(upsert, index.index)) continue;
+                const found = try self.findClash(position, own, keys) orelse continue;
+                return .{ .conflict = .{ .identity = found, .upsert = upsert } };
             }
         }
         return null;
@@ -404,12 +439,12 @@ pub const TableWriter = struct {
 
     fn resolveClash(self: *TableWriter, clash: Clash, action: ast.ConflictAction, upserts: []const ast.Upsert) Error!Outcome {
         for (upserts) |*upsert| {
-            if (upsert.target.len == 0) return .{ .conflict = .{ .rowid = clash.rowid, .upsert = upsert } };
+            if (upsert.target.len == 0) return .{ .conflict = .{ .identity = clash.identity, .upsert = upsert } };
         }
         switch (action) {
             .ignore => return .ignored,
             .replace => {
-                _ = try self.deleteRow(clash.rowid, false);
+                _ = try self.deleteRow(clash.identity, false);
                 return .written;
             },
             else => {},
@@ -464,9 +499,22 @@ pub const TableWriter = struct {
     fn encodeRow(self: *TableWriter, row: Row) Error!void {
         const stored = try self.ctx.arena().alloc(Value, self.table.stored_columns.len);
         for (self.table.stored_columns, stored) |i, *target| {
-            target.* = if (i == self.table.rowid_alias) .null else storedForm(row.values[i], self.table.columns[i].affinity);
+            target.* = if (i == self.table.rowid_alias) .null else self.storedValue(row, i);
         }
         try record.encode(self.ctx.gpa, &self.buffer, stored);
+    }
+
+    /// 同じ行がないことを確かめてから呼ぶ
+    fn store(self: *TableWriter, row: Row) Error!void {
+        const identity = try self.identityOf(row);
+        try self.encodeRow(row);
+        switch (identity) {
+            .rowid => |rowid| {
+                if (try self.cursor.seekRowid(rowid)) return error.Corrupt;
+                try self.cursor.insertRow(rowid, self.buffer.items);
+            },
+            .key => |key| try self.cursor.insertKey(key, self.buffer.items),
+        }
     }
 
     /// values の rowid の別名列が NULL なら、新しい番号を割り当てて書き戻す
@@ -481,7 +529,8 @@ pub const TableWriter = struct {
             try self.computeGenerated(row, .all);
             if (!try self.triggers.fire(.before, null, row)) return .{ .ignored, row };
         }
-        if (numeric == .null) row.rowid = try self.nextRowid();
+        const has_rowid = self.table.clustered == null;
+        if (numeric == .null and has_rowid) row.rowid = try self.nextRowid();
         if (self.table.rowid_alias) |alias| values[alias] = .{ .int = row.rowid };
         try self.computeGenerated(row, .all);
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
@@ -490,9 +539,7 @@ pub const TableWriter = struct {
         if (outcome != .written) return .{ outcome, row };
 
         for (self.indexes, keys) |*index, key| if (key) |known| try index.insert(self, known);
-        try self.encodeRow(row);
-        if (try self.cursor.seekRowid(row.rowid)) return error.Corrupt;
-        try self.cursor.insertRow(row.rowid, self.buffer.items);
+        try self.store(row);
         if (self.table.is_autoincrement) {
             const sequence = try self.loadSequence();
             if (row.rowid > sequence.value) {
@@ -502,7 +549,7 @@ pub const TableWriter = struct {
         }
         try self.foreign_keys.afterChange(null, row);
         self.ctx.db.countChange();
-        self.ctx.db.last_insert_rowid = row.rowid;
+        if (has_rowid) self.ctx.db.last_insert_rowid = row.rowid;
         _ = try self.triggers.fire(.after, null, row);
         return .{ .written, row };
     }
@@ -516,17 +563,18 @@ pub const TableWriter = struct {
             row.rowid = numeric.int;
             if (self.table.rowid_alias) |alias| values[alias] = numeric;
         }
+        const replaced = try self.identityOf(old);
         try self.applyColumnTypes(values);
         try self.computeGenerated(row, .all);
         if (self.triggers.has(.before, .update)) {
             if (!try self.triggers.fire(.before, old, row)) return .{ .ignored, row };
             // トリガーが対象の行を消したら、更新しない
-            if (!try self.cursor.seekRowid(old.rowid)) return .{ .ignored, row };
+            if (!try self.seek(replaced)) return .{ .ignored, row };
         }
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
         const old_keys = try self.indexKeys(old);
         const keys = try self.indexKeys(row);
-        const outcome = try self.resolveClashes(row, old.rowid, keys, conflict, &.{});
+        const outcome = try self.resolveClashes(row, replaced, keys, conflict, &.{});
         if (outcome != .written) return .{ outcome, row };
 
         for (self.indexes, old_keys, keys) |*index, old_key, key| {
@@ -534,14 +582,13 @@ pub const TableWriter = struct {
             if (old_key) |known| try index.remove(known);
             if (key) |known| try index.insert(self, known);
         }
-        try self.encodeRow(row);
-        if (!try self.cursor.seekRowid(old.rowid)) return error.Corrupt;
-        if (row.rowid == old.rowid) {
+        if (!try self.seek(replaced)) return error.Corrupt;
+        if (replaced == .rowid and row.rowid == old.rowid) {
+            try self.encodeRow(row);
             try self.cursor.replaceRow(row.rowid, self.buffer.items);
         } else {
             try self.cursor.deleteCurrent();
-            if (try self.cursor.seekRowid(row.rowid)) return error.Corrupt;
-            try self.cursor.insertRow(row.rowid, self.buffer.items);
+            try self.store(row);
         }
         try self.foreign_keys.afterChange(old, row);
         self.ctx.db.countChange();
@@ -558,15 +605,15 @@ pub const TableWriter = struct {
     }
 
     /// 削除した行を返す。行がないか、トリガーが中止したら null
-    pub fn deleteRow(self: *TableWriter, rowid: i64, fires_triggers: bool) Error!?Row {
-        const row = try self.load(rowid) orelse return null;
+    pub fn deleteRow(self: *TableWriter, identity: Identity, fires_triggers: bool) Error!?Row {
+        const row = try self.load(identity) orelse return null;
         if (fires_triggers and self.triggers.has(.before, .delete)) {
             if (!try self.triggers.fire(.before, row, null)) return null;
-            if (!try self.cursor.seekRowid(rowid)) return null;
+            if (!try self.seek(identity)) return null;
         }
         const keys = try self.indexKeys(row);
         for (self.indexes, keys) |*index, key| if (key) |known| try index.remove(known);
-        if (!try self.cursor.seekRowid(rowid)) return error.Corrupt;
+        if (!try self.seek(identity)) return error.Corrupt;
         try self.cursor.deleteCurrent();
         try self.foreign_keys.afterChange(row, null);
         if (!fires_triggers) return row;
@@ -588,15 +635,14 @@ pub const TableWriter = struct {
         var is_present = try self.cursor.first();
         while (is_present) : (is_present = try self.cursor.next()) {
             defer self.ctx.temp.release(mark);
-            const rowid = try self.cursor.rowidOfCurrent();
-            const key = try writer.keyOf(self, .{ .rowid = rowid, .values = try self.decodeCurrent(rowid) }) orelse continue;
+            const key = try writer.keyOf(self, try self.currentRow()) orelse continue;
             try keys.append(arena, try @import("rowmap.zig").dupeRow(arena, key));
         }
         self.cursor.reset();
         std.mem.sortUnstable([]const Value, keys.items, wanted.key_parts, lessThanKey);
         for (keys.items, 0..) |key, i| {
-            if (wanted.is_unique and i > 0 and isDuplicate(keys.items[i - 1], key, wanted.key_parts)) {
-                _ = try self.resolveClash(.{ .rowid = 0, .index = wanted }, .abort, &.{});
+            if (wanted.is_unique and i > 0 and isDuplicate(keys.items[i - 1], key, wanted)) {
+                _ = try self.resolveClash(.{ .identity = .{ .rowid = 0 }, .index = wanted }, .abort, &.{});
             }
             try record.encode(self.ctx.gpa, &self.buffer, key);
             try writer.cursor.appendKey(self.buffer.items);
@@ -615,9 +661,9 @@ pub const TableWriter = struct {
         return compareKeys(a, b, parts) == .lt;
     }
 
-    fn isDuplicate(a: []const Value, b: []const Value, parts: []const record.KeyPart) bool {
-        const len = a.len - 1;
+    fn isDuplicate(a: []const Value, b: []const Value, index: *const schema.Index) bool {
+        const len = index.columns.len;
         for (a[0..len]) |value| if (value == .null) return false;
-        return compareKeys(a[0..len], b[0..len], parts) == .eq;
+        return compareKeys(a[0..len], b[0..len], index.key_parts) == .eq;
     }
 };

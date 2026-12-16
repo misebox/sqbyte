@@ -284,7 +284,7 @@ pub const Parser = struct {
         try self.expect(.right_paren);
         if (list.len == 1 and list[0].* == .scalar_select)
             return self.create(.{ .in_select = .{ .operand = left, .subquery = list[0].scalar_select, .is_negated = is_negated } });
-        return self.create(.{ .in_list =.{ .operand = left, .list = list, .is_negated = is_negated } });
+        return self.create(.{ .in_list = .{ .operand = left, .list = list, .is_negated = is_negated } });
     }
 
     fn selectAllFrom(self: *Parser, table: []const u8) Error!*ast.Select {

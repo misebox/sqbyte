@@ -69,7 +69,7 @@ const bytes = db.serialize();
 
 ## 対応範囲
 
-- 表、生成列、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`AUTOINCREMENT`
+- 表、生成列、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`WITHOUT ROWID`、`AUTOINCREMENT`
 - `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約、ウィンドウ関数
 - UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
 - 文字列・数値・日付関数
@@ -89,8 +89,8 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 
 | | sqbyte | SQLite |
 | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 430 KB | 911 KB |
-| WASM | 426 KB (gzip 後 171 KB) | - |
-| ソースコード | 約 17,200 行 | 約 128,000 行 |
+| 動的ライブラリ (サイズ優先) | 448 KB | 911 KB |
+| WASM | 445 KB (gzip 後 178 KB) | - |
+| ソースコード | 約 17,700 行 | 約 128,000 行 |
 
 18 種類のクエリの合計時間は SQLite (`-O2`) の 1.0〜1.15 倍。`GROUP BY`、並べ替え、ウィンドウ関数、大量の削除は SQLite より速く、全件の `UPDATE` は 3〜4 倍、単純な結合や挿入は 1.5〜2.5 倍かかる。

@@ -277,6 +277,25 @@ test "UPSERT の更新は、制約の ON CONFLICT に従わない" {
     , "error: UNIQUE constraint failed: t.a");
 }
 
+test "WITHOUT ROWID" {
+    const setup =
+        \\CREATE TABLE t(a, b TEXT COLLATE NOCASE, c, d AS (c * 2), PRIMARY KEY(b DESC, a)) WITHOUT ROWID; CREATE INDEX i ON t(c);
+        \\INSERT INTO t VALUES(1, 'x', 5), (2, 'X', 4), (1, 'y', 3);
+    ;
+    try expectFresh(setup ++ "SELECT * FROM t; SELECT a FROM t WHERE c = 4; SELECT last_insert_rowid()", "1|y|3|6\n1|x|5|10\n2|X|4|8\n2\n0");
+    try expectFresh(setup ++
+        \\UPDATE t SET a = a + 1 WHERE b = 'y'; UPDATE t SET b = 'Y' WHERE c = 3; DELETE FROM t WHERE c = 5;
+        \\INSERT INTO t VALUES(2, 'x', 9) ON CONFLICT(a, b) DO UPDATE SET c = excluded.c; REPLACE INTO t VALUES(2, 'y', 8), (0, 'z', 7);
+        \\ALTER TABLE t ADD COLUMN e DEFAULT 1; ALTER TABLE t DROP COLUMN d; VACUUM; REINDEX;
+        \\SELECT * FROM t; SELECT c FROM t ORDER BY c; PRAGMA integrity_check;
+    , "0|z|7|1\n2|y|8|1\n2|X|9|1\n7\n8\n9\nok");
+    try expectFresh(setup ++ "SELECT p.a, q.a FROM t p FULL JOIN (SELECT 3 AS a) q ON p.a = q.a AND p.c > 3 ORDER BY p.b, p.a", "NULL|3\n1|NULL\n2|NULL\n1|NULL");
+    try expectFresh(setup ++ "INSERT INTO t VALUES(1, 'X', 0)", "error: UNIQUE constraint failed: t.b, t.a");
+    try expectFresh(setup ++ "INSERT INTO t VALUES(NULL, 'X', 0)", "error: NOT NULL constraint failed: t.a");
+    try expectFresh(setup ++ "SELECT rowid FROM t", "error: no such column: rowid");
+    try expectFresh("CREATE TABLE t(a) WITHOUT ROWID", "error: PRIMARY KEY missing on table t");
+}
+
 test "生成列" {
     const setup =
         \\CREATE TABLE t(w INT GENERATED ALWAYS AS (m * 5), m AS (a * 2) STORED, a INT, x TEXT AS (typeof(c)) CHECK(x <> 'blob'), c NOT NULL);

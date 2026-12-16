@@ -134,7 +134,7 @@ pub const Binder = struct {
         if (found != null or !schema.isRowidName(name)) return found;
         for (sources, 0..) |source, position| {
             if (table) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, source.alias)) continue;
-            if (source.scan == .rows) continue;
+            if (!source.has_rowid) continue;
             if (found != null) return self.ctx.fail("ambiguous column name: {s}", .{name});
             found = .{ .source_position = position, .index = rowid_column };
         }
@@ -649,13 +649,13 @@ pub const Binder = struct {
             .type_name = column.type_name,
         };
         const source = try self.arena.create(Source);
-        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .table = .{
+        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .has_rowid = table.clustered == null, .scan = .{ .table = .{
             .table = table,
-            .cursor = .init(&self.ctx.db.pager, table.root, .table, &.{}),
+            .cursor = table.openCursor(&self.ctx.db.pager),
             .computed = try self.arena.alloc(?*Expr, table.columns.len),
         } } };
         @memset(source.scan.table.computed, null);
-        source.scan.table.row.fields = try self.arena.alloc(@typeInfo(@TypeOf(source.scan.table.row.fields)).pointer.child, table.columns.len);
+        source.scan.table.row.fields = try self.arena.alloc(@typeInfo(@TypeOf(source.scan.table.row.fields)).pointer.child, table.stored_columns.len);
         try self.read_tables.append(self.arena, table);
         return source;
     }

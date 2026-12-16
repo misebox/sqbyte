@@ -58,7 +58,7 @@ pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
     return switch (kind) {
         .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
         .table_xinfo => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk", "hidden" },
-        .table_list => &.{ "schema","name", "type", "ncol", "wr", "strict" },
+        .table_list => &.{ "schema", "name", "type", "ncol", "wr", "strict" },
         .index_list => &.{ "seq", "name", "unique", "origin", "partial" },
         .index_info => &.{ "seqno", "cid", "name" },
         .foreign_key_check => &.{ "table", "rowid", "parent", "fkid" },
@@ -142,7 +142,7 @@ pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const
     const is_set = argument != null;
     switch (kind) {
         .application_id, .user_version => {
-            const field: pager_module.HeaderField =if (kind == .user_version) .user_version else .application_id;
+            const field: pager_module.HeaderField = if (kind == .user_version) .user_version else .application_id;
             if (is_set) {
                 try pager.setHeaderField(field, @bitCast(@as(i32, @truncate(number))));
             } else try report.addInt(@as(i32, @bitCast(try pager.headerField(field))));
@@ -230,7 +230,7 @@ const Report = struct {
     fn tableList(self: *Report) Error!void {
         for (self.ctx.db.schema.tables.items) |table| {
             const name = if (table.root == schema.schema_root) "sqlite_schema" else table.name;
-            try self.add(&.{ .{ .text = "main" }, .{ .text = name }, .{ .text = "table" }, .{ .int = @intCast(table.columns.len) }, flag(false), flag(table.is_strict) });
+            try self.add(&.{ .{ .text = "main" }, .{ .text = name }, .{ .text = "table" }, .{ .int = @intCast(table.columns.len) }, flag(table.clustered != null), flag(table.is_strict) });
         }
         for (self.ctx.db.schema.views.items) |view| {
             try self.add(&.{ .{ .text = "main" }, .{ .text = view.name }, .{ .text = "view" }, .{ .int = @intCast(view.columns.len) }, flag(false), flag(false) });
@@ -278,7 +278,7 @@ const Report = struct {
         while (i > 0) {
             i -= 1;
             const index = table.indexes[i];
-            const origin = if (!index.is_implicit) "c" else if (isPrimaryKey(table, index)) "pk" else "u";
+            const origin = if (!index.is_implicit) "c" else if (index.isClustered() or isPrimaryKey(table, index)) "pk" else "u";
             try self.add(&.{
                 .{ .int = @intCast(table.indexes.len - 1 - i) },
                 .{ .text = index.name },
@@ -373,13 +373,13 @@ const Report = struct {
         var is_present = try writer.cursor.first();
         while (is_present) : (is_present = try writer.cursor.next()) {
             defer self.ctx.temp.release(mark);
-            const rowid = try writer.cursor.rowidOfCurrent();
-            const values = try writer.decodeCurrent(rowid);
+            const row = try writer.currentRow();
             for (0..keys.len) |id| {
                 const key = &keys[keys.len - 1 - id];
-                if (!try foreign_key.isOrphan(self.ctx, table, key, .{ .rowid = rowid, .values = values })) continue;
-                const row = [_]Value{ .{ .text = table.name }, .{ .int = rowid }, .{ .text = key.parent }, .{ .int = @intCast(id) } };
-                try self.rows.append(self.ctx.program_arena, try self.ctx.program_arena.dupe(Value, &row));
+                if (!try foreign_key.isOrphan(self.ctx, table, key, row)) continue;
+                const rowid: Value = if (table.clustered == null) .{ .int = row.rowid } else .null;
+                const found = [_]Value{ .{ .text = table.name }, rowid, .{ .text = key.parent }, .{ .int = @intCast(id) } };
+                try self.rows.append(self.ctx.program_arena, try self.ctx.program_arena.dupe(Value, &found));
             }
         }
     }
@@ -390,24 +390,28 @@ const Report = struct {
         const expected = try self.ctx.program_arena.alloc(u64, table.indexes.len);
         @memset(expected, 0);
         const mark = self.ctx.temp.mark();
+        var number: usize = 0;
         var previous: ?i64 = null;
         var is_present = try writer.cursor.first();
         while (is_present) : (is_present = try writer.cursor.next()) {
             defer self.ctx.temp.release(mark);
-            const rowid = try writer.cursor.rowidOfCurrent();
-            if (previous) |known| if (known >= rowid) try self.problem("rowid {d} out of order in {s}", .{ rowid, table.name });
-            previous = rowid;
-            const values = try writer.decodeCurrent(rowid);
-            for (table.columns, values, 0..) |column, value, i| {
+            number += 1;
+            const row = try writer.currentRow();
+            if (table.clustered == null) {
+                if (previous) |known| if (known >= row.rowid) try self.problem("rowid {d} out of order in {s}", .{ row.rowid, table.name });
+                previous = row.rowid;
+            }
+            for (table.columns, row.values, 0..) |column, value, i| {
                 if (column.is_not_null and value == .null and i != table.rowid_alias) try self.problem("NULL value in {s}.{s}", .{ table.name, column.name });
             }
             for (writer.indexes, expected) |*index, *count| {
-                const key = try index.keyOf(writer, .{ .rowid = rowid, .values = values }) orelse continue;
+                const key = try index.keyOf(writer, row) orelse continue;
                 count.* += 1;
-                if (!try index.contains(key)) try self.problem("row {d} missing from index {s}", .{ rowid, index.index.name });
+                if (!try index.contains(key)) try self.problem("row {d} missing from index {s}", .{ number, index.index.name });
             }
         }
         for (table.indexes, expected) |index, count| {
+            if (index.isClustered()) continue;
             if (try btree.countEntries(&self.ctx.db.pager, index.root, 0) != count) try self.problem("wrong # of entries in index {s}", .{index.name});
         }
     }

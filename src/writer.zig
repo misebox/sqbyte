@@ -432,6 +432,12 @@ pub const TableWriter = struct {
     /// 一意制約を調べる。重複した行は、動作が REPLACE なら削除する
     fn resolveClashes(self: *TableWriter, row: Row, replaced: ?Identity, keys: []const ?[]Value, conflict: ?ast.ConflictAction, upserts: []const ast.Upsert) Error!Outcome {
         const own = try self.identityOf(row);
+        // 行を特定する値もインデックスのキーも変わらない更新は、ほかの行と重複しない
+        const keeps_identity = if (replaced) |identity| self.isSameRow(identity, own) else false;
+        const changes_keys = for (keys) |key| {
+            if (key != null) break true;
+        } else false;
+        if (keeps_identity and !changes_keys) return .written;
         if (try self.findUpsert(own, keys, upserts)) |outcome| return outcome;
         for ([_]bool{ false, true }) |is_replacing| {
             if (own == .rowid and own.rowid != self.fresh_rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own)) {
@@ -539,9 +545,12 @@ pub const TableWriter = struct {
             return record.encode(self.ctx.gpa, &self.buffer, row.values);
         }
         const stored = try self.ctx.arena().alloc(Value, self.table.stored_columns.len);
+        const columns = self.table.columns;
         for (self.table.stored_columns, stored) |i, *target| {
-            target.* = if (i == self.table.rowid_alias) .null else self.storedValue(row, i);
+            const value = &row.values[i];
+            target.* = if (value.* == .real and columns[i].affinity == .real) storedForm(value.*, .real) else value.*;
         }
+        if (self.table.rowid_alias) |alias| stored[columns[alias].storage.?] = .null;
         try record.encode(self.ctx.gpa, &self.buffer, stored);
     }
 

@@ -487,8 +487,12 @@ pub const Mutation = struct {
         const values = try self.ctx.arena().dupe(Value, old.values);
         var explicit_rowid: ?Value = null;
         for (assignments, 0..) |assignment, i| {
-            const value = if (supplied) |row| row[i] else try eval.eval(self.ctx, assignment.expr);
-            if (assignment.position) |position| values[position] = value else explicit_rowid = value;
+            // 式が読むのは old の値なので、結果は代入先へ直接書ける
+            const position = assignment.position orelse {
+                explicit_rowid = if (supplied) |row| row[i] else try eval.eval(self.ctx, assignment.expr);
+                continue;
+            };
+            if (supplied) |row| values[position] = row[i] else try eval.evalInto(self.ctx, assignment.expr, &values[position]);
         }
         const outcome, const row = try self.writer.updateRow(old, values, explicit_rowid, conflict);
         if (outcome == .written) try self.addResult(row);

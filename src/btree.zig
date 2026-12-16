@@ -1053,8 +1053,11 @@ pub const Cursor = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const first_sibling = if (position == cellCount(parent)) position -| 2 else position -| 1;
-        const last_sibling = @min(first_sibling + 2, cellCount(parent));
+        // あふれたページは、隣が空いていれば隣と均し、そうでなければ 2 つに分ける。
+        // 常に両隣と均すと、3 ページ分のセルを頻繁に並べ直すことになる
+        const span: usize = if (edit.insert.len <= edit.remove) 2 else if (try self.hasRoomBeside(parent, position)) 1 else 0;
+        const first_sibling = if (span > 0 and position == cellCount(parent)) position -| span else position -| (span -| 1);
+        const last_sibling = @min(first_sibling + span, cellCount(parent));
         const is_leaf = isLeaf(page);
         const keeps_dividers = pageType(page) != leaf_table;
         const page_type = pageType(page);
@@ -1109,6 +1112,15 @@ pub const Cursor = struct {
         for (siblings.items[ranges.len..]) |surplus| try freePage(self.pager, surplus.number);
         self.indexes[level - 1] = first_sibling;
         try self.applyEdit(level - 1, .{ .start = first_sibling, .remove = last_sibling - first_sibling, .insert = dividers });
+    }
+
+    /// balance があふれたページと一緒に均す隣のページに、均す手間に見合う空きがあるか
+    fn hasRoomBeside(self: *Cursor, parent: *const Page, position: usize) Error!bool {
+        if (cellCount(parent) == 0) return false;
+        const beside = if (position == cellCount(parent)) position - 1 else position + 1;
+        const page = try getTreePage(self.pager, childOfCell(parent, beside));
+        defer self.pager.release(page);
+        return freeSpace(page) > self.pager.usable_size / 4;
     }
 
     fn makeDivider(pager: *const Pager, arena: Allocator, page: *const Page, cells: []const []const u8, end: usize, is_leaf: bool, keeps_dividers: bool) Error![]u8 {

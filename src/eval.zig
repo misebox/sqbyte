@@ -109,9 +109,7 @@ fn evalBinary(ctx: *Context, binary: anytype) Error!Value {
 fn concat(ctx: *Context, left: Value, right: Value) Error!Value {
     const arena = ctx.arena();
     const parts = [_][]const u8{ try value_module.toText(left, arena), try value_module.toText(right, arena) };
-    const is_blob = left == .blob and right == .blob;
-    const joined = try std.mem.concat(arena, u8, &parts);
-    return if (is_blob) .{ .blob = joined } else .{ .text = joined };
+    return .{ .text = try std.mem.concat(arena, u8, &parts) };
 }
 
 fn shift(value: i64, amount: i64) i64 {

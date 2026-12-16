@@ -191,39 +191,41 @@ fn intSerialType(number: i64) u64 {
 pub fn encode(gpa: Allocator, buffer: *std.ArrayList(u8), values: []const Value) Error!void {
     var types_size: usize = 0;
     var body_size: usize = 0;
-    for (values) |value| {
-        const serial_type = serialType(value);
-        types_size += varintSize(serial_type);
+    for (values) |*value| {
+        const serial_type = serialType(value.*);
+        types_size += if (serial_type < 0x80) 1 else varintSize(serial_type);
         body_size += serialSize(serial_type);
     }
     var header_size = types_size + 1;
     while (types_size + varintSize(header_size) > header_size) header_size += 1;
-    try buffer.resize(gpa, header_size + body_size);
-    const bytes = buffer.items;
-    var header_position = writeVarint(bytes, header_size);
+    // 整数は 8 バイトまとめて書くので、末尾に余白を持つ
+    try buffer.resize(gpa, header_size + body_size + 8);
+    buffer.items.len -= 8;
+    const bytes = buffer.items.ptr;
+    var header_position = writeVarint(bytes[0..9], header_size);
     var position = header_size;
-    for (values) |value| {
-        const serial_type = serialType(value);
-        header_position += writeVarint(bytes[header_position..], serial_type);
+    for (values) |*value| {
+        const serial_type = serialType(value.*);
+        if (serial_type < 0x80) {
+            bytes[header_position] = @intCast(serial_type);
+            header_position += 1;
+        } else header_position += writeVarint(bytes[header_position..][0..9], serial_type);
         const size = serialSize(serial_type);
-        const body = bytes[position..][0..size];
-        position += size;
-        switch (value) {
+        switch (value.*) {
             .null => {},
-            .int => |number| writeInt(body, number),
-            .real => |number| writeInt(body, @bitCast(number)),
-            .text, .blob => |content| @memcpy(body, content),
+            .int => |number| writeInt(bytes[position..][0..8], number, size),
+            .real => |number| writeInt(bytes[position..][0..8], @bitCast(number), size),
+            .text, .blob => |content| @memcpy(bytes[position..][0..size], content),
         }
+        position += size;
     }
 }
 
-fn writeInt(body: []u8, number: i64) void {
-    var rest = number;
-    var i = body.len;
-    while (i > 0) : (rest >>= 8) {
-        i -= 1;
-        body[i] = @truncate(@as(u64, @bitCast(rest)));
-    }
+/// number の下位 size バイトをビッグエンディアンで書く。target の残りは書き換わる
+inline fn writeInt(target: *[8]u8, number: i64, size: usize) void {
+    if (size == 0) return;
+    const shifted = @as(u64, @bitCast(number)) << @intCast(64 - 8 * size);
+    std.mem.writeInt(u64, target, shifted, .big);
 }
 
 test "varint は全長で往復する" {

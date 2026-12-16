@@ -777,11 +777,11 @@ pub const Parser = struct {
 
     /// 括弧で囲んだ結合を、外側からも表の名前で参照できるように展開する。意味が変わる場合は副問い合わせのままにする
     fn flatten(self: *Parser, items: *std.ArrayList(ast.FromItem), item: *ast.FromItem) Error!void {
-        if (!item.is_group or item.alias != null or item.join == .left or item.is_natural) return;
+        if (!item.is_group or item.alias != null or item.join.isOuter() or item.is_natural) return;
         const nested = item.select.?.cores[0].from;
         const last = &nested[nested.len - 1];
         if (items.items.len > 0) {
-            for (nested) |inner| if (inner.join == .left or inner.is_natural or inner.using.len > 0) return;
+            for (nested) |inner| if (inner.join.isOuter() or inner.is_natural or inner.using.len > 0) return;
         }
         if (items.items.len == 0 and (self.at(.ON) or self.at(.USING))) return;
         nested[0].join = item.join;
@@ -802,9 +802,10 @@ pub const Parser = struct {
         while (self.token.tag.isJoinKeyword()) {
             switch (self.token.tag) {
                 .NATURAL => join.is_natural = true,
-                .LEFT => join.kind = .left,
+                .LEFT => join.kind = if (join.kind.keepsRight()) .full else .left,
+                .RIGHT => join.kind = if (join.kind.keepsLeft()) .full else .right,
+                .FULL => join.kind = .full,
                 .CROSS => join.kind = .cross,
-                .RIGHT, .FULL => return self.fail("RIGHT and FULL OUTER JOINs are not supported", .{}),
                 else => {},
             }
             has_keyword = true;
@@ -830,6 +831,7 @@ pub const Parser = struct {
                 }
                 item.select = try self.selectAllFrom("");
                 item.select.?.cores[0].from = from;
+                item.select.?.cores[0].is_group = true;
                 item.is_group = true;
             }
             try self.expect(.right_paren);

@@ -68,7 +68,7 @@ const bytes = db.serialize();
 ## 対応範囲
 
 - 表、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`AUTOINCREMENT`
-- `INNER` / `LEFT` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約
+- `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約
 - UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
 - 文字列・数値・日付関数
 - ロールバックジャーナルと WAL による復旧、複数プロセスからの利用 (ロックも SQLite と互換)

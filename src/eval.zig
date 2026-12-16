@@ -277,6 +277,7 @@ pub fn affinityOf(expr: *const Expr) ?value_module.Affinity {
         .cast => |cast| cast.affinity,
         .collate => |collate| affinityOf(collate.operand),
         .scalar_select => |subquery| if (subquery.query) |query| query.columns[0].affinity else null,
+        .call => |call| if (call.is_merged_column) affinityOf(call.args[0]) else null,
         else => null,
     };
 }
@@ -291,7 +292,7 @@ pub fn collationOf(expr: *const Expr) ?CollationUse {
         .cast => |cast| collationOf(cast.operand),
         .unary => |unary| if (unary.op == .plus) collationOf(unary.operand) else explicitOnly(collationOf(unary.operand)),
         .binary => |binary| explicitOnly(collationOf(binary.left)) orelse explicitOnly(collationOf(binary.right)),
-        .call => |call| for (call.args) |arg| {
+        .call => |call| if (call.is_merged_column) collationOf(call.args[0]) else for (call.args) |arg| {
             if (explicitOnly(collationOf(arg))) |found| break found;
         } else null,
         .case => |case| {

@@ -145,6 +145,8 @@ pub const Core = struct {
     stops_after_match: bool = false,
 
     is_started: bool = false,
+    /// 今の段階で最も外側のループ。RIGHT JOIN で相手のなかった行を返す段階では、その表の位置になる
+    outermost: usize = 0,
     value_position: usize = 0,
     mark: context.Temp.Mark = .{},
 
@@ -174,6 +176,8 @@ pub const Core = struct {
             self.is_started = true;
             for (self.constant_terms) |term| if (!try eval.isTrue(ctx, term)) return false;
             if (loops.len == 0) return true;
+            self.outermost = 0;
+            for (loops) |source| source.matched.clearRetainingCapacity();
             try loops[0].open();
         }
         while (true) {
@@ -181,11 +185,24 @@ pub const Core = struct {
                 if (level + 1 == loops.len) return true;
                 level += 1;
                 try loops[level].open();
-            } else {
-                if (level == 0) return false;
+            } else if (level > self.outermost) {
                 level -= 1;
+            } else {
+                level = try self.openUnmatched() orelse return false;
             }
         }
+    }
+
+    /// 次の RIGHT JOIN について、相手のなかった行を返し始める
+    fn openUnmatched(self: *Core) Error!?usize {
+        for (self.loops[self.outermost + 1 ..], self.outermost + 1..) |source, level| {
+            if (!source.keeps_unmatched) continue;
+            for (self.loops[0..level]) |left| left.is_null_row = true;
+            try source.openUnmatched();
+            self.outermost = level;
+            return level;
+        }
+        return null;
     }
 
     /// 次の行へ進む。列の値はまだ計算しない

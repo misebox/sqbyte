@@ -25,6 +25,10 @@ pub const ColumnInfo = struct {
     /// USING / NATURAL で左側の列にまとめられた列
     is_hidden: bool = false,
     is_used: bool = false,
+    /// 括弧で囲んだ結合の列なら、元の表の名前
+    table: []const u8 = "",
+    /// RIGHT / FULL JOIN の USING で、この列にまとめられた列。この列が NULL ならその値になる
+    merged: std.ArrayList(struct { source: *Source, index: u16 }) = .empty,
 };
 
 // ---- アクセス経路 ----
@@ -348,6 +352,11 @@ pub const TableScan = struct {
         return try self.index_cursor.compareCurrent(prefix) == .eq;
     }
 
+    fn loadRow(self: *TableScan, ctx: *Context) Error!void {
+        try self.row.load(ctx, try self.cursor.payload());
+        self.is_row_loaded = true;
+    }
+
     fn column(self: *TableScan, ctx: *Context, index: u16) Error!Value {
         if (index == rowid_column or index == self.table.rowid_alias) return .{ .int = self.rowid };
         const definition = &self.table.columns[index];
@@ -356,8 +365,7 @@ pub const TableScan = struct {
         else stored: {
             if (!self.is_row_loaded) {
                 if (self.path.kind == .index and !try self.cursor.seekRowid(self.rowid)) return error.Corrupt;
-                try self.row.load(ctx, try self.cursor.payload());
-                self.is_row_loaded = true;
+                try self.loadRow(ctx);
             }
             break :stored try self.row.column(ctx, index) orelse return definition.missing_value;
         };
@@ -511,9 +519,8 @@ pub const RowsScan = struct {
             return true;
         }
         if (self.path.kind == .hash) {
-            const id = self.hash.next() orelse return false;
-            self.current = self.rows[@intCast(id)];
-            return true;
+            self.position = @intCast(self.hash.next() orelse return false);
+            return self.advanceRow();
         }
         return self.advanceRow();
     }
@@ -545,15 +552,24 @@ pub const Source = struct {
     alias: []const u8,
     columns: []ColumnInfo,
     scan: union(enum) { table: TableScan, rows: RowsScan, row: SingleRow },
+    /// 括弧で囲んだ結合か。列は元の表の名前で参照される
+    is_group: bool = false,
+    /// LEFT / FULL JOIN の右側か
     is_left: bool = false,
     is_null_row: bool = false,
     has_match: bool = false,
-    /// LEFT JOIN の ON 条件
+    /// RIGHT / FULL JOIN の右側か。相手のなかった行を最後に返す
+    keeps_unmatched: bool = false,
+    is_reading_unmatched: bool = false,
+    /// 相手のあった行
+    matched: std.AutoHashMapUnmanaged(i64, void) = .empty,
+    /// 外部結合の ON 条件
     on_terms: []const *Expr = &.{},
     where_terms: []const *Expr = &.{},
     mark: context.Temp.Mark = .{},
 
     pub fn deinit(self: *Source) void {
+        self.matched.deinit(self.ctx.gpa);
         switch (self.scan) {
             .table => |*scan| {
                 scan.reset();
@@ -594,6 +610,7 @@ pub const Source = struct {
     pub fn open(self: *Source) Error!void {
         self.is_null_row = false;
         self.has_match = false;
+        self.is_reading_unmatched = false;
         switch (self.scan) {
             .table => |*scan| try scan.open(self),
             .rows => |*rows| try rows.open(self),
@@ -602,8 +619,16 @@ pub const Source = struct {
         self.mark = self.ctx.temp.mark();
     }
 
+    pub fn openUnmatched(self: *Source) Error!void {
+        self.is_null_row = false;
+        self.is_reading_unmatched = true;
+        try self.rewindFully();
+        self.mark = self.ctx.temp.mark();
+    }
+
     /// ON と WHERE の条件を満たす次の行へ進む。LEFT JOIN で相手がなければ、全列 NULL の行を 1 度だけ返す
     pub fn advance(self: *Source) Error!bool {
+        if (self.is_reading_unmatched) return self.advanceUnmatched();
         while (!self.is_null_row) {
             self.ctx.temp.release(self.mark);
             const is_present = switch (self.scan) {
@@ -614,10 +639,21 @@ pub const Source = struct {
             if (is_present) {
                 if (!try self.allTrue(self.on_terms)) continue;
                 self.has_match = true;
+                if (self.keeps_unmatched) try self.matched.put(self.ctx.gpa, self.currentId(), {});
             } else {
                 if (!self.is_left or self.has_match) return false;
                 self.is_null_row = true;
             }
+            if (try self.allTrue(self.where_terms)) return true;
+        }
+        return false;
+    }
+
+    fn advanceUnmatched(self: *Source) Error!bool {
+        while (try self.advanceFully()) {
+            self.ctx.temp.release(self.mark);
+            if (self.matched.contains(self.currentId())) continue;
+            if (self.scan == .table) try self.scan.table.loadRow(self.ctx);
             if (try self.allTrue(self.where_terms)) return true;
         }
         return false;

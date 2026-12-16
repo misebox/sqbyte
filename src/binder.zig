@@ -36,6 +36,8 @@ pub const Scope = struct {
     is_ordering: bool = false,
     /// これまでに参照した sources のビット集合
     used_mask: u64 = 0,
+    /// これまでに解決した FROM 句で、最後の RIGHT JOIN の位置。なければ 0
+    right_join: usize = 0,
 };
 
 const CteScope = struct {
@@ -98,12 +100,15 @@ pub const Binder = struct {
     fn findInSources(self: *Binder, sources: []*Source, table: ?[]const u8, name: []const u8) Error!?Found {
         var found: ?Found = null;
         for (sources, 0..) |source, position| {
-            if (table) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, source.alias)) continue;
-            const index = findColumn(source, name, table != null) orelse continue;
-            if (found != null) {
-                return self.ctx.fail("ambiguous column name: {s}{s}{s}", .{ table orelse "", if (table != null) "." else "", name });
+            for (source.columns, 0..) |*column, index| {
+                if (if (table) |wanted| !belongsTo(source, column, wanted) else column.is_hidden) continue;
+                if (!std.ascii.eqlIgnoreCase(column.name, name)) continue;
+                if (found != null) {
+                    return self.ctx.fail("ambiguous column name: {s}{s}{s}", .{ table orelse "", if (table != null) "." else "", name });
+                }
+                found = .{ .source_position = position, .index = @intCast(index) };
+                if (!source.is_group) break;
             }
-            found = .{ .source_position = position, .index = index };
         }
         if (found != null or !schema.isRowidName(name)) return found;
         for (sources, 0..) |source, position| {
@@ -115,12 +120,26 @@ pub const Binder = struct {
         return found;
     }
 
-    fn findColumn(source: *const Source, name: []const u8, includes_hidden: bool) ?u16 {
+    fn belongsTo(source: *const Source, column: *const ColumnInfo, table: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(if (source.is_group) column.table else source.alias, table);
+    }
+
+    fn findVisibleColumn(source: *const Source, name: []const u8) ?u16 {
         for (source.columns, 0..) |column, i| {
-            if (column.is_hidden and !includes_hidden) continue;
-            if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
+            if (!column.is_hidden and std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
         }
         return null;
+    }
+
+    /// 表の名前を付けずに参照したときの値。まとめられた列があれば、左から順に NULL でない値を探す
+    fn visibleColumn(self: *Binder, source: *Source, index: u16) Error!*Expr {
+        const own = try self.columnExpr(source, index);
+        const merged = source.columns[index].merged.items;
+        if (merged.len == 0) return own;
+        const args = try self.arena.alloc(*Expr, merged.len + 1);
+        args[0] = own;
+        for (merged, args[1..]) |other, *arg| arg.* = try self.columnExpr(other.source, other.index);
+        return self.create(.{ .call = .{ .name = "coalesce", .args = args, .is_merged_column = true } });
     }
 
     fn bindName(self: *Binder, expr: *Expr) Error!void {
@@ -129,8 +148,15 @@ pub const Binder = struct {
         while (current) |scope| : (current = scope.parent) {
             if (try self.findInSources(scope.sources, name.table, name.column)) |found| {
                 self.markCorrelated(scope);
-                expr.* = try self.columnOf(scope, found.source_position, found.index);
-                return;
+                if (name.table != null or found.index == rowid_column) {
+                    expr.* = try self.columnOf(scope, found.source_position, found.index);
+                    return;
+                }
+                expr.* = (try self.visibleColumn(scope.sources[found.source_position], found.index)).*;
+                const saved = self.scope;
+                defer self.scope = saved;
+                self.scope = scope;
+                return self.bind(expr);
             }
             if (name.table != null) continue;
             for (scope.result) |column| {
@@ -196,6 +222,7 @@ pub const Binder = struct {
     fn copyResult(self: *Binder, column: ast.ResultColumn) Error!*Expr {
         switch (column.expr.*) {
             .name, .column, .literal, .group_value => return self.create(column.expr.*),
+            .call => |call| if (call.is_merged_column) return self.create(column.expr.*),
             else => {},
         }
         const count = self.parameters.count;
@@ -390,7 +417,11 @@ pub const Binder = struct {
 
     fn bindFromItem(self: *Binder, item: ast.FromItem) Error!*Source {
         const alias = item.alias orelse item.name;
-        if (item.select) |select| return self.querySource(try self.compileSelect(select), alias);
+        if (item.select) |select| {
+            const source = try self.querySource(try self.compileSelect(select), alias);
+            source.is_group = item.is_group and item.alias == null;
+            return source;
+        }
 
         var current = if (item.is_qualified) null else self.ctes;
         while (current) |ctes| : (current = ctes.parent) {
@@ -508,34 +539,39 @@ pub const Binder = struct {
         return query;
     }
 
-    fn joinUsing(self: *Binder, scope: *Scope, position: usize, item: ast.FromItem) Error!?*Expr {
+    fn joinUsing(self: *Binder, scope: *Scope, position: usize, item: ast.FromItem, has_right_join: bool) Error!?*Expr {
         const right = scope.sources[position];
         var names: std.ArrayList([]const u8) = .empty;
         if (item.is_natural) {
             for (right.columns) |column| {
+                if (column.is_hidden) continue;
                 for (scope.sources[0..position]) |left| {
-                    if (findColumn(left, column.name, false) == null) continue;
-                    try names.append(self.arena, column.name);
-                    break;
+                    if (findVisibleColumn(left, column.name) != null) break try names.append(self.arena, column.name);
                 }
             }
         } else try names.appendSlice(self.arena, item.using);
 
         var condition: ?*Expr = null;
         for (names.items) |name| {
-            const right_index = findColumn(right, name, false);
-            const left_position = for (scope.sources[0..position], 0..) |left, i| {
-                if (findColumn(left, name, false) != null) break i;
-            } else null;
-            if (right_index == null or left_position == null)
+            const right_index = findVisibleColumn(right, name);
+            var found: ?Found = null;
+            for (scope.sources[0..position], 0..) |source, i| {
+                const index = findVisibleColumn(source, name) orelse continue;
+                if (found == null) {
+                    found = .{ .source_position = i, .index = index };
+                } else if (has_right_join) return self.ctx.fail("ambiguous reference to {s} in USING()", .{name});
+            }
+            if (right_index == null or found == null)
                 return self.ctx.fail("cannot join using column {s} - column not present in both tables", .{name});
-            const left = scope.sources[left_position.?];
+            const left = scope.sources[found.?.source_position];
+            const left_index = found.?.index;
             right.columns[right_index.?].is_hidden = true;
             const equal = try self.create(.{ .binary = .{
                 .op = .equal,
-                .left = try self.create(.{ .column = .{ .source = left, .index = findColumn(left, name, false).? } }),
-                .right = try self.create(.{ .column = .{ .source = right, .index = right_index.? } }),
+                .left = try self.visibleColumn(left, left_index),
+                .right = try self.columnExpr(right, right_index.?),
             } });
+            if (item.join.keepsRight()) try left.columns[left_index].merged.append(self.arena, .{ .source = right, .index = right_index.? });
             condition = if (condition) |known| try self.create(.{ .binary = .{ .op = .@"and", .left = known, .right = equal } }) else equal;
         }
         return condition;
@@ -552,7 +588,6 @@ pub const Binder = struct {
 
     fn setColumns(self: *Binder, query: *Query, columns: []const ColumnInfo) Error!void {
         query.columns = try self.arena.dupe(ColumnInfo, columns);
-        for (query.columns) |*column| column.is_hidden = false;
         query.row = try self.arena.alloc(value_module.Value, columns.len);
         query.collations = try self.arena.alloc(value_module.Collation, columns.len);
         for (columns, query.collations) |column, *collation| collation.* = column.collation;
@@ -659,7 +694,7 @@ pub const Binder = struct {
         scope.result = definition.columns;
         try self.compileFrom(core, scope, definition.from, &filters);
 
-        const result = try self.expandStars(scope, definition.columns);
+        const result = try self.expandStars(scope, definition.columns, definition.is_group);
         scope.result = result;
         const is_aggregate = definition.group_by.len > 0 or anyAggregate(result) or
             (if (definition.having) |having| containsAggregate(having) else false);
@@ -723,20 +758,29 @@ pub const Binder = struct {
         // FROM 句の副問い合わせからは、同じ FROM 句の表が見えない
         for (items, sources[base..]) |item, *source| source.* = try self.bindFromItem(item);
         core.sources = sources;
-        for (items, base..) |item, position| {
-            // ON からは、それより左の表だけが見える
-            scope.sources = sources[0 .. position + 1];
-            const source = sources[position];
-            source.is_left = item.join == .left;
-            if (item.join != .inner) filters.fixed_positions |= @as(u64, 1) << @intCast(position);
-            const implied = if (item.is_natural or item.using.len > 0) try self.joinUsing(scope, position, item) else null;
-            var on_terms: std.ArrayList(planner.Term) = .empty;
-            const target = if (source.is_left) &on_terms else &filters.terms;
-            if (implied) |condition| try self.addConjuncts(scope, condition, target);
-            if (item.on) |condition| try self.addConjuncts(scope, condition, target);
-            if (source.is_left) try filters.on_terms.append(self.arena, .{ .position = position, .terms = on_terms.items });
-        }
         scope.sources = sources;
+        for (items, sources[base..], base..) |item, source, position| {
+            source.is_left = item.join.keepsLeft();
+            source.keeps_unmatched = item.join.keepsRight();
+            if (source.keeps_unmatched) filters.right_join = position;
+            if (item.join != .inner) filters.fixed_positions |= @as(u64, 1) << @intCast(position);
+        }
+        const implied = try self.arena.alloc(?*Expr, items.len);
+        for (items, implied, base..) |item, *condition, position| {
+            condition.* = if (item.is_natural or item.using.len > 0) try self.joinUsing(scope, position, item, filters.right_join > 0) else null;
+        }
+        for (items, implied, base..) |item, implied_condition, position| {
+            if (item.join.keepsRight()) scope.right_join = position;
+            var on_terms: std.ArrayList(planner.Term) = .empty;
+            const target = if (item.join.isOuter()) &on_terms else &filters.terms;
+            const first_term = target.items.len;
+            for ([_]?*Expr{ implied_condition, item.on }) |condition| if (condition) |known| try self.addConjuncts(scope, known, target);
+            if (item.join.isOuter()) try filters.on_terms.append(self.arena, .{ .position = position, .terms = on_terms.items });
+            if (!item.join.isOuter() and filters.right_join == 0) continue;
+            for (target.items[first_term..]) |term| {
+                if (term.mask >> @intCast(position) > 1) return self.ctx.fail("ON clause references tables to its right", .{});
+            }
+        }
     }
 
     /// AND で結合された条件を分解し、それぞれが依存する表を記録する
@@ -747,10 +791,11 @@ pub const Binder = struct {
         }
         scope.used_mask = 0;
         try self.bind(condition);
-        try terms.append(self.arena, .{ .expr = condition, .mask = scope.used_mask });
+        try terms.append(self.arena, .{ .expr = condition, .mask = scope.used_mask, .right_join = scope.right_join });
     }
 
-    pub fn expandStars(self: *Binder, scope: *Scope, columns: []const ast.ResultColumn) Error![]ast.ResultColumn {
+    /// keeps_hidden なら、元の表の名前でしか参照できない列も含める
+    pub fn expandStars(self: *Binder, scope: *Scope, columns: []const ast.ResultColumn, keeps_hidden: bool) Error![]ast.ResultColumn {
         var expanded: std.ArrayList(ast.ResultColumn) = .empty;
         for (columns) |column| {
             if (column.star == .none) {
@@ -760,12 +805,14 @@ pub const Binder = struct {
             var is_found = false;
             for (scope.sources) |source| {
                 const is_named = column.star == .table;
-                if (is_named and !std.ascii.eqlIgnoreCase(source.alias, column.star_table)) continue;
-                is_found = true;
-                for (source.columns, 0..) |info, i| {
-                    if (info.is_hidden and !is_named) continue;
-                    const expr = try self.create(.{ .column = .{ .source = source, .index = @intCast(i) } });
-                    try expanded.append(self.arena, .{ .expr = expr, .text = info.name });
+                for (source.columns, 0..) |*info, i| {
+                    if (is_named and !belongsTo(source, info, column.star_table)) continue;
+                    is_found = true;
+                    const is_merged = !is_named and info.merged.items.len > 0;
+                    if (is_merged) try expanded.append(self.arena, .{ .expr = try self.visibleColumn(source, @intCast(i)), .text = info.name });
+                    const is_hidden = !is_named and (info.is_hidden or is_merged);
+                    if (is_hidden and !keeps_hidden) continue;
+                    try expanded.append(self.arena, .{ .expr = try self.columnExpr(source, @intCast(i)), .text = info.name, .is_hidden = is_hidden });
                 }
             }
             if (is_found) continue;
@@ -776,7 +823,7 @@ pub const Binder = struct {
     }
 
     pub fn describe(self: *Binder, scope: *Scope, column: ast.ResultColumn) ColumnInfo {
-        var info: ColumnInfo = .{ .name = column.alias orelse column.text, .affinity = null };
+        var info: ColumnInfo = .{ .name = column.alias orelse column.text, .affinity = null, .is_hidden = column.is_hidden };
         const reference: Found = switch (column.expr.*) {
             .name => |name| (self.findInSources(scope.sources, name.table, name.column) catch null) orelse return info,
             .column => |bound| .{
@@ -786,9 +833,15 @@ pub const Binder = struct {
             else => return info,
         };
         const source = scope.sources[reference.source_position];
-        const is_rowid = reference.index == rowid_column;
-        if (column.alias == null) info.name = if (is_rowid) "rowid" else source.columns[reference.index].name;
-        info.type_name = if (is_rowid) "INTEGER" else source.columns[reference.index].type_name;
+        if (reference.index == rowid_column) {
+            if (column.alias == null) info.name = "rowid";
+            info.type_name = "INTEGER";
+            return info;
+        }
+        const origin = &source.columns[reference.index];
+        if (column.alias == null) info.name = origin.name;
+        info.type_name = origin.type_name;
+        info.table = if (source.is_group) origin.table else source.alias;
         return info;
     }
 

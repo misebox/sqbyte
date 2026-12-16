@@ -33,7 +33,7 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 | 5. WASM | 完了 |
 | 6. スキーマ機能 | 完了 |
 | 7. 性能と堅牢性 | 完了 |
-| 8. 追加機能 | WAL まで完了 |
+| 8. 追加機能 | `RIGHT` / `FULL JOIN` まで完了 |
 
 ### 1. ストレージ
 
@@ -92,7 +92,7 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 次の順に進める。
 
 1. WAL (完了)
-2. `RIGHT` / `FULL JOIN`
+2. `RIGHT` / `FULL JOIN` (完了)
 3. JSON 関数
 4. ウィンドウ関数
 5. 生成列

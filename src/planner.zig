@@ -13,12 +13,24 @@ const Source = source_module.Source;
 const rowid_column = schema.rowid_column;
 
 /// AND で分解した条件。mask は依存する表の、FROM 句での位置
-pub const Term = struct { expr: *Expr, mask: u64, is_used: bool = false };
+pub const Term = struct {
+    expr: *Expr,
+    mask: u64,
+    /// この条件より前にある最後の RIGHT JOIN の位置。その結合が終わるまで行を除けない。なければ 0
+    right_join: usize,
+    is_used: bool = false,
+
+    fn canRestrict(self: *const Term, position: usize) bool {
+        return self.mask & bit(position) != 0 and (self.right_join == 0 or position > self.right_join);
+    }
+};
 
 pub const Filters = struct {
     terms: std.ArrayList(Term) = .empty,
     on_terms: std.ArrayList(OnTerms) = .empty,
-    /// LEFT JOIN や CROSS JOIN で、順序を入れ替えられない位置
+    /// 最後の RIGHT JOIN の位置。なければ 0
+    right_join: usize = 0,
+    /// 外部結合や CROSS JOIN で、順序を入れ替えられない位置
     fixed_positions: u64 = 0,
 
     const OnTerms = struct { position: usize, terms: []Term };
@@ -502,9 +514,13 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
     for (sources, 0..) |source, position| {
         if (source.is_left) continue;
         for (filters.terms.items) |*term| {
-            if (term.mask & bit(position) != 0) try planner.collect(position, term);
+            if (term.canRestrict(position)) try planner.collect(position, term);
         }
     }
+    if (filters.right_join > 0) for (filters.terms.items) |*term| {
+        const is_constant = term.mask == 0 and term.right_join == filters.right_join;
+        if (!is_constant) term.mask |= bit(term.right_join);
+    };
     for (filters.on_terms.items) |entry| {
         for (entry.terms) |*term| {
             if (term.mask & bit(entry.position) != 0) try planner.collect(entry.position, term);
@@ -522,7 +538,7 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
         const source = sources[position];
         loop.* = source;
         var path = try planner.build(position, placed, choice);
-        if (level == 0) {
+        if (level == 0 and filters.right_join == 0) {
             try satisfyOrder(arena, query, core, source, &path, has_limit);
             if (core.aggregation) |aggregation| if (sources.len == 1 and !has_filters) shortenExtreme(aggregation, core, source, &path);
         }

@@ -85,6 +85,8 @@ pub const Call = struct {
     filter: ?*Expr = null,
     function: ?*const functions.Function = null,
     collation: Collation = .binary,
+    /// RIGHT / FULL JOIN の USING で、左右の列を 1 つにまとめた coalesce か
+    is_merged_column: bool = false,
 };
 
 pub const Subquery = struct {
@@ -104,9 +106,30 @@ pub const ResultColumn = struct {
     first_parameter: u16 = 0,
     star: enum { none, all, table } = .none,
     star_table: []const u8 = "",
+    is_hidden: bool = false,
 };
 
-pub const JoinKind = enum { inner, cross, left };
+pub const JoinKind = enum {
+    inner,
+    cross,
+    left,
+    right,
+    full,
+
+    /// 相手のない左側の行も返すか
+    pub fn keepsLeft(self: JoinKind) bool {
+        return self == .left or self == .full;
+    }
+
+    /// 相手のない右側の行も返すか
+    pub fn keepsRight(self: JoinKind) bool {
+        return self == .right or self == .full;
+    }
+
+    pub fn isOuter(self: JoinKind) bool {
+        return self.keepsLeft() or self.keepsRight();
+    }
+};
 
 pub const FromItem = struct {
     name: []const u8 = "",
@@ -127,6 +150,8 @@ pub const CompoundOp = enum { none, union_all, @"union", intersect, except };
 pub const SelectCore = struct {
     /// 直前の core との結合方法
     op: CompoundOp = .none,
+    /// 括弧で囲んだ結合を表すか
+    is_group: bool = false,
     is_distinct: bool = false,
     columns: []ResultColumn = &.{},
     from: []FromItem = &.{},

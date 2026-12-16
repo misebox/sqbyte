@@ -228,7 +228,7 @@ pub const Mutation = struct {
         defer binder.scope = saved;
         var scope: Scope = .{ .sources = try binder.arena.dupe(*Source, &.{self.current}) };
         binder.scope = &scope;
-        const expanded = try binder.expandStars(&scope, columns);
+        const expanded = try binder.expandStars(&scope, columns, false);
         const exprs = try binder.arena.alloc(*Expr, expanded.len);
         self.columns = try binder.arena.alloc(select_module.ColumnInfo, expanded.len);
         for (expanded, exprs, self.columns) |column, *expr, *info| {
@@ -336,6 +336,8 @@ pub const Mutation = struct {
             const row_mark = self.ctx.temp.mark();
             for (try self.source.?.materialize()) |found| {
                 defer self.ctx.temp.release(row_mark);
+                // UPDATE FROM の RIGHT JOIN では、対象のない行も返る
+                if (!self.is_view and found[0] == .null) continue;
                 // UPDATE FROM で同じ行が何度も一致しても、更新は 1 度だけ
                 if (self.takes_values_from_source and !self.is_view and !try updated.insert(arena_state.allocator(), found[0..1])) continue;
                 if (self.is_view) try self.changeView(found) else if (self.event == .update) try self.updateOne(found) else if (try self.writer.deleteRow(found[0].int, true)) |row| try self.addResult(row);

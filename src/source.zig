@@ -310,6 +310,14 @@ pub const TableScan = struct {
         }
     }
 
+    fn rowidEqualTo(key: Value) ?i64 {
+        return switch (value_module.applyNumericToText(key)) {
+            .int => |int| int,
+            .real => |real| value_module.exactInt(real),
+            else => null,
+        };
+    }
+
     fn advanceToRowid(self: *TableScan) Error!bool {
         while (!self.is_exhausted) {
             if (self.multiple != null) {
@@ -317,11 +325,7 @@ pub const TableScan = struct {
                 self.key[0] = self.candidates[self.next_candidate];
                 self.next_candidate += 1;
             } else self.is_exhausted = true;
-            const rowid = switch (value_module.applyNumericToText(self.key[0])) {
-                .int => |int| int,
-                .real => |real| value_module.exactInt(real) orelse continue,
-                else => continue,
-            };
+            const rowid = rowidEqualTo(self.key[0]) orelse continue;
             if (!try self.cursor.seekRowid(rowid)) continue;
             self.known_rowid = rowid;
             return true;

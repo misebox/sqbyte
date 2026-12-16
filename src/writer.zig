@@ -85,7 +85,7 @@ const IndexWriter = struct {
     }
 
     pub fn insert(self: *IndexWriter, writer: *TableWriter, key: []const Value) Error!void {
-        try record.encode(writer.ctx.gpa, &writer.buffer, key);
+        try record.encode(writer.ctx.gpa, writer.buffer, key);
         try self.cursor.insertKey(key, writer.buffer.items);
     }
 
@@ -130,7 +130,7 @@ pub const TableWriter = struct {
     checked: *Source,
     triggers: program.TriggerSet,
     foreign_keys: foreign_key.Enforcer,
-    buffer: std.ArrayList(u8) = .empty,
+    buffer: *std.ArrayList(u8),
     /// NOT NULL の列。先に通常の列、次に生成列
     not_null: [2][]const usize = .{ &.{}, &.{} },
     /// 全ての列を、並びも値も変えずに保存できるか
@@ -151,6 +151,7 @@ pub const TableWriter = struct {
         self.* = .{
             .ctx = ctx,
             .arena = arena,
+            .buffer = &ctx.db.record_buffer,
             .table = table,
             .cursor = table.openCursor(&ctx.db.pager),
             .indexes = try arena.alloc(IndexWriter, table.indexes.len),
@@ -216,7 +217,6 @@ pub const TableWriter = struct {
     pub fn reset(self: *TableWriter) void {
         self.cursor.reset();
         for (self.indexes) |*index| index.cursor.reset();
-        self.buffer.clearAndFree(self.ctx.gpa);
         self.sequence = null;
     }
 
@@ -360,7 +360,7 @@ pub const TableWriter = struct {
         var cursor = btree.Cursor.init(&self.ctx.db.pager, table.root, .table, &.{});
         defer cursor.reset();
         const values = [_]Value{ .{ .text = self.table.name }, .{ .int = sequence.value } };
-        try record.encode(self.ctx.gpa, &self.buffer, &values);
+        try record.encode(self.ctx.gpa, self.buffer, &values);
         const rowid = sequence.rowid orelse (if (try cursor.last()) try cursor.rowidOfCurrent() else 0) + 1;
         if (try cursor.seekRowid(rowid)) try cursor.replaceRow(rowid, self.buffer.items) else try cursor.insertRow(rowid, self.buffer.items);
     }
@@ -549,11 +549,11 @@ pub const TableWriter = struct {
 
     fn encodeRow(self: *TableWriter, row: Row) Error!void {
         if (self.stores_values_as_given) {
-            const alias = self.table.rowid_alias orelse return record.encode(self.ctx.gpa, &self.buffer, row.values);
+            const alias = self.table.rowid_alias orelse return record.encode(self.ctx.gpa, self.buffer, row.values);
             const rowid = row.values[alias];
             row.values[alias] = .null;
             defer row.values[alias] = rowid;
-            return record.encode(self.ctx.gpa, &self.buffer, row.values);
+            return record.encode(self.ctx.gpa, self.buffer, row.values);
         }
         const stored = try self.ctx.arena().alloc(Value, self.table.stored_columns.len);
         const columns = self.table.columns;
@@ -562,7 +562,7 @@ pub const TableWriter = struct {
             target.* = if (value.* == .real and columns[i].affinity == .real) storedForm(value.*, .real) else value.*;
         }
         if (self.table.rowid_alias) |alias| stored[columns[alias].storage.?] = .null;
-        try record.encode(self.ctx.gpa, &self.buffer, stored);
+        try record.encode(self.ctx.gpa, self.buffer, stored);
     }
 
     /// 同じ行がないことを確かめてから呼ぶ
@@ -713,7 +713,7 @@ pub const TableWriter = struct {
             if (wanted.is_unique and i > 0 and isDuplicate(keys.items[i - 1], key, wanted)) {
                 _ = try self.resolveClash(.{ .identity = .{ .rowid = 0 }, .index = wanted }, .abort, &.{});
             }
-            try record.encode(self.ctx.gpa, &self.buffer, key);
+            try record.encode(self.ctx.gpa, self.buffer, key);
             try writer.cursor.appendKey(self.buffer.items);
         }
     }

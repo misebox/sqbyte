@@ -67,6 +67,8 @@ pub const Database = struct {
     run_count: u64 = 0,
     /// 解放した文の領域。短い文を続けて実行するときに使い回す
     spare_arena: std.heap.ArenaAllocator,
+    /// 書き込むレコードを組み立てる領域。組み立てた直後に B-tree へ渡す
+    record_buffer: std.ArrayList(u8) = .empty,
 
     pub const Options = struct { create: bool = true };
 
@@ -103,6 +105,7 @@ pub const Database = struct {
         self.immediate_checks.arena_state.deinit();
         self.deferred_checks.arena_state.deinit();
         self.spare_arena.deinit();
+        self.record_buffer.deinit(gpa);
         gpa.destroy(self);
     }
 

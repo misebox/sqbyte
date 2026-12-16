@@ -34,6 +34,20 @@ pub const Temp = struct {
         self.offset = position.offset;
     }
 
+    /// 全て解放する。確保済みのチャンクは、合計が limit を超えない分だけ残す
+    pub fn reset(self: *Temp, limit: usize) void {
+        self.release(.{});
+        var kept_size: usize = 0;
+        var kept_count: usize = 0;
+        for (self.chunks.items) |chunk| {
+            if (kept_size + chunk.len > limit) break;
+            kept_size += chunk.len;
+            kept_count += 1;
+        }
+        for (self.chunks.items[kept_count..]) |chunk| self.gpa.free(chunk);
+        self.chunks.shrinkRetainingCapacity(kept_count);
+    }
+
     pub fn allocator(self: *Temp) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }

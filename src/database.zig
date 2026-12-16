@@ -14,6 +14,7 @@ const tokenizer = @import("tokenizer.zig");
 const value_module = @import("value.zig");
 const Binder = @import("binder.zig").Binder;
 const Context = @import("context.zig").Context;
+const Temp = @import("context.zig").Temp;
 const Pager = @import("pager.zig").Pager;
 const CheckpointMode = @import("wal.zig").CheckpointMode;
 const CheckpointResult = @import("wal.zig").CheckpointResult;
@@ -66,9 +67,9 @@ pub const Database = struct {
     active: std.ArrayList(*Statement) = .empty,
     run_count: u64 = 0,
     /// 解放した文の領域。短い文を続けて実行するときに使い回す
-    spare_arena: std.heap.ArenaAllocator,
+    spare_arena: Temp,
     /// 解放した文の一時領域
-    spare_temp: ?@import("context.zig").Temp = null,
+    spare_temp: ?Temp = null,
     /// 書き込むレコードを組み立てる領域。組み立てた直後に B-tree へ渡す
     record_buffer: std.ArrayList(u8) = .empty,
 
@@ -90,7 +91,7 @@ pub const Database = struct {
             .prng = .init(os.randomSeed()),
             .immediate_checks = .{ .arena_state = .init(gpa) },
             .deferred_checks = .{ .arena_state = .init(gpa) },
-            .spare_arena = .init(gpa),
+            .spare_arena = .{ .gpa = gpa },
         };
         return db;
     }
@@ -153,7 +154,7 @@ pub const Database = struct {
         // 長いスクリプトの残り全部を、1 文ごとに複製しない
         const first = sql[0 .. tokenizer.statementEnd(sql) orelse sql.len];
         statement.* = .{ .db = self, .arena_state = self.spare_arena, .ctx = .init(self), .sql = try self.gpa.dupe(u8, first) };
-        self.spare_arena = .init(self.gpa);
+        self.spare_arena = .{ .gpa = self.gpa };
         errdefer statement.release();
         try statement.compile();
         statement.tail = sql[statement.consumed..];
@@ -403,7 +404,7 @@ const Action = union(enum) {
 
 pub const Statement = struct {
     db: *Database,
-    arena_state: std.heap.ArenaAllocator,
+    arena_state: Temp,
     ctx: Context,
     sql: []const u8,
     consumed: usize = 0,
@@ -434,8 +435,8 @@ pub const Statement = struct {
         for (self.bound) |value| freeValue(gpa, value);
         gpa.free(self.bound);
         self.ctx.deinit();
-        _ = self.arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
-        std.mem.swap(std.heap.ArenaAllocator, &self.arena_state, &self.db.spare_arena);
+        self.arena_state.reset(64 * 1024);
+        std.mem.swap(Temp, &self.arena_state, &self.db.spare_arena);
         self.arena_state.deinit();
         if (self.schema) |schema| schema.release();
         gpa.free(self.sql);
@@ -456,7 +457,7 @@ pub const Statement = struct {
         self.ctx.deinit();
         self.ctx = .init(db);
         self.action = .empty;
-        _ = self.arena_state.reset(.retain_capacity);
+        self.arena_state.release(.{});
         const arena = self.arena_state.allocator();
         self.ctx.program_arena = arena;
         self.parameters = .{};

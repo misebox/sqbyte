@@ -483,8 +483,26 @@ fn matches(pattern: []const u8, text: []const u8, wildcards: Wildcards) bool {
         if (from.text >= text.len) return false;
         t = nextCharacter(text, from.text);
         p = from.pattern;
+        // 次が通常の文字なら、その文字が現れる位置まで進める。文字の途中のバイトは、文字の先頭のバイトと一致しない
+        if (literalAt(pattern, p, wildcards)) |wanted| {
+            if (wildcards.ignores_case) {
+                const lowered = std.ascii.toLower(wanted);
+                while (t < text.len and std.ascii.toLower(text[t]) != lowered) t += 1;
+            } else {
+                t = std.mem.findScalarPos(u8, text, t, wanted) orelse text.len;
+            }
+        }
         retry = .{ .pattern = p, .text = t };
     }
+}
+
+/// p の位置が、特別な意味を持たない文字ならその文字
+fn literalAt(pattern: []const u8, p: usize, wildcards: Wildcards) ?u8 {
+    if (p >= pattern.len) return null;
+    const character = pattern[p];
+    const is_special = character == wildcards.many or character == wildcards.one or character == wildcards.escape or
+        (wildcards.has_classes and character == '[');
+    return if (is_special) null else character;
 }
 
 const Position = struct { pattern: usize, text: usize };

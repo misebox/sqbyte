@@ -730,19 +730,22 @@ pub const Cursor = struct {
         return true;
     }
 
-    /// 末尾の葉にいて、rowid が最後の行より後ろに並ぶか
-    fn isPastLastRow(self: *const Cursor, rowid: i64) Error!bool {
-        if (!self.isOnLeaf() or !self.isOnRightEdge()) return false;
-        const page = self.top();
-        return rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true);
-    }
+    const Whereabouts = enum {
+        /// あるとすれば、今いる葉の中
+        within_leaf,
+        /// 木の最後の行より後ろ。今いる葉が末尾の葉
+        past_last_row,
+        elsewhere,
+    };
 
-    /// rowid があるとすれば、今いる葉の中か
-    fn isWithinLeaf(self: *const Cursor, rowid: i64) Error!bool {
-        if (!self.isOnLeaf()) return false;
+    /// 今いる葉から見て、rowid がどこにありうるか
+    fn locate(self: *const Cursor, rowid: i64) Error!Whereabouts {
+        if (!self.isOnLeaf()) return .elsewhere;
         const page = self.top();
-        if (rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true)) return self.isOnRightEdge();
-        return rowid >= try rowidAt(self.pager, page, 0, true);
+        if (rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true)) {
+            return if (self.isOnRightEdge()) .past_last_row else .elsewhere;
+        }
+        return if (rowid >= try rowidAt(self.pager, page, 0, true)) .within_leaf else .elsewhere;
     }
 
     /// 一致する行があれば true。なければ挿入位置を指す
@@ -754,20 +757,23 @@ pub const Cursor = struct {
             self.state = .valid;
             return true;
         }
-        if (try self.isPastLastRow(rowid)) {
-            self.topIndex().* = cellCount(self.top());
-            return false;
+        switch (try self.locate(rowid)) {
+            .past_last_row => {
+                self.topIndex().* = cellCount(self.top());
+                return false;
+            },
+            .within_leaf => {
+                const index = self.topIndex().*;
+                const end = @min(index + 2, cellCount(self.top()));
+                for (index..@max(index, end)) |nearby| {
+                    if (try rowidAt(self.pager, self.top(), nearby, true) != rowid) continue;
+                    self.topIndex().* = nearby;
+                    self.state = .valid;
+                    return true;
+                }
+            },
+            .elsewhere => if (!try self.openRoot()) return false,
         }
-        if (try self.isWithinLeaf(rowid)) {
-            const index = self.topIndex().*;
-            const end = @min(index + 2, cellCount(self.top()));
-            for (index..@max(index, end)) |nearby| {
-                if (try rowidAt(self.pager, self.top(), nearby, true) != rowid) continue;
-                self.topIndex().* = nearby;
-                self.state = .valid;
-                return true;
-            }
-        } else if (!try self.openRoot()) return false;
         while (true) {
             const page = self.top();
             const is_leaf = isLeaf(page);

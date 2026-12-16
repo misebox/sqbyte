@@ -235,11 +235,19 @@ fn countCharacters(text: []const u8) usize {
     return count;
 }
 
+/// 最初の NUL より前の文字数
+fn countUntilNul(text: []const u8) usize {
+    var ascii: usize = 0;
+    while (ascii < text.len and text[ascii] != 0 and text[ascii] < 0x80) ascii += 1;
+    if (ascii == text.len or text[ascii] == 0) return ascii;
+    return ascii + countCharacters(std.mem.sliceTo(text[ascii..], 0));
+}
+
 fn length(env: Environment, args: []const Value) Error!Value {
     return switch (args[0]) {
         .null => .null,
         .blob => |blob| .{ .int = @intCast(blob.len) },
-        .text => |text| .{ .int = @intCast(countCharacters(std.mem.sliceTo(text, 0))) },
+        .text => |text| .{ .int = @intCast(countUntilNul(text)) },
         else => .{ .int = @intCast((try textOf(env, args[0])).len) },
     };
 }

@@ -1,5 +1,7 @@
 const std = @import("std");
 const os = @import("os.zig");
+const wal_module = @import("wal.zig");
+const Wal = wal_module.Wal;
 const Allocator = std.mem.Allocator;
 const Error = os.Error;
 
@@ -62,6 +64,14 @@ const Savepoint = struct {
 /// 値は PRAGMA auto_vacuum の番号
 pub const AutoVacuum = enum(u8) { none, full, incremental };
 
+/// 値は PRAGMA synchronous の番号
+pub const Synchronous = enum(u8) {
+    off,
+    /// WAL では、電源が落ちると直前のコミットを失うことがある。DB は壊れない
+    normal,
+    full,
+};
+
 const LockLevel = enum { none, shared, reserved, exclusive };
 
 pub const Pager = struct {
@@ -69,6 +79,15 @@ pub const Pager = struct {
     file: ?os.File,
     path: [:0]const u8,
     journal_path: [:0]const u8,
+    wal_path: [:0]const u8,
+    shared_path: [:0]const u8,
+    /// WAL モードの DB を一度読むと、閉じるまで開いたままにする。その間は DB ファイルの共有ロックも放さない
+    wal: ?Wal = null,
+    /// キャッシュの内容と一致する WAL の状態
+    cached_header: Wal.Header = .{},
+    /// コミット後の WAL がこのフレーム数以上なら、チェックポイントを行う。0 なら行わない
+    auto_checkpoint: u32 = 1000,
+    needs_checkpoint: bool = false,
     page_size: u32 = default_page_size,
     usable_size: u32 = default_page_size,
     page_count: u32 = 0,
@@ -77,7 +96,7 @@ pub const Pager = struct {
     readers: u32 = 0,
     in_write: bool = false,
     change_counter: u32 = 0,
-    synchronous: bool = true,
+    synchronous: Synchronous = .full,
     busy_timeout_ms: u32 = 0,
     cache_limit: u32 = 2000,
     /// 新しい DB を作るときと VACUUM のときに使う。null なら変更しない
@@ -98,16 +117,26 @@ pub const Pager = struct {
         errdefer gpa.free(owned_path);
         const journal_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-journal" }, 0);
         errdefer gpa.free(journal_path);
+        const wal_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-wal" }, 0);
+        errdefer gpa.free(wal_path);
+        const shared_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-shm" }, 0);
+        errdefer gpa.free(shared_path);
         return .{
             .gpa = gpa,
             .file = if (is_memory) null else try os.File.open(owned_path, create),
             .path = owned_path,
             .journal_path = journal_path,
+            .wal_path = wal_path,
+            .shared_path = shared_path,
         };
     }
 
     pub fn close(self: *Pager) void {
         if (self.in_write) self.rollback();
+        if (self.activeWal()) |wal| {
+            wal.endRead();
+            self.removeWal() catch wal.close();
+        }
         self.dropAllPages();
         self.pages.deinit(self.gpa);
         self.gpa.free(self.buckets);
@@ -116,6 +145,14 @@ pub const Pager = struct {
         if (self.file) |file| file.close();
         self.gpa.free(self.path);
         self.gpa.free(self.journal_path);
+        self.gpa.free(self.wal_path);
+        self.gpa.free(self.shared_path);
+    }
+
+    /// WASM では常に null とわかるので、WAL の処理はバイナリに入らない
+    inline fn activeWal(self: *Pager) ?*Wal {
+        if (os.is_wasm) return null;
+        return if (self.wal) |*wal| wal else null;
     }
 
     // ---- キャッシュ ----
@@ -130,12 +167,20 @@ pub const Pager = struct {
         const page = try self.addPage(number);
         errdefer self.removePage(page);
         if (number <= self.file_page_count) {
-            const file = self.file orelse return error.Corrupt;
-            const n = try file.read(page.data, self.pageOffset(number));
-            @memset(page.data[n..], 0);
+            try self.readCommitted(number, page.data);
         } else @memset(page.data, 0);
         page.pins = 1;
         return page;
+    }
+
+    /// 最後にコミットされた内容を読む。buffer はページより短くてもよい
+    fn readCommitted(self: *Pager, number: u32, buffer: []u8) Error!void {
+        if (self.activeWal()) |wal| {
+            if (try wal.findFrame(number)) |frame| return wal.readFrame(frame, buffer);
+        }
+        const file = self.file orelse return error.Corrupt;
+        const n = try file.read(buffer, self.pageOffset(number));
+        @memset(buffer[n..], 0);
     }
 
     pub fn release(_: *Pager, page: *Page) void {
@@ -246,6 +291,16 @@ pub const Pager = struct {
 
     fn unlockIfIdle(self: *Pager) void {
         if (self.readers != 0 or self.in_write) return;
+        if (self.activeWal()) |wal| {
+            if (self.lock == .reserved) wal.unlockWrite();
+            self.lock = .shared;
+            wal.endRead();
+            if (!self.needs_checkpoint) return;
+            self.needs_checkpoint = false;
+            // 失敗しても WAL に残るので、次の機会にやり直せる
+            _ = wal.checkpoint(.passive, 0, self.synchronous != .off) catch {};
+            return;
+        }
         if (self.file) |file| file.lock(.none, pending_byte, shared_size + 2) catch {};
         self.lock = .none;
     }
@@ -267,14 +322,96 @@ pub const Pager = struct {
     /// 取れなければ全てのロックを放す。持ったまま待つと、他のプロセスのコミットを止めてしまう
     fn enterShared(self: *Pager) Error!void {
         const file = self.file orelse return;
+        if (self.activeWal()) |wal| return self.enterWal(wal);
         try self.tryLockShared();
         self.lock = .shared;
         errdefer self.unlockIfIdle();
         if (os.exists(self.journal_path)) try self.recoverHotJournal(file);
-        try self.loadHeader(file);
+        var header: [100]u8 = undefined;
+        const n = try file.read(&header, 0);
+        if (n < header.len or header[19] != 2) return self.loadHeader(header[0..n], null);
+        if (os.is_wasm) return error.Unsupported;
+        self.wal = try .open(self.gpa, file, self.wal_path, self.shared_path);
+        self.cached_header = .{};
+        if (self.activeWal()) |wal| try self.enterWal(wal);
+    }
+
+    fn enterWal(self: *Pager, wal: *Wal) Error!void {
+        try wal.beginRead();
+        if (wal.header.equals(&self.cached_header)) return;
+        errdefer wal.endRead();
+        self.dropAllPages();
+        self.cached_header = .{};
+        var header: [100]u8 = undefined;
+        try self.readCommitted(1, &header);
+        try self.loadHeader(&header, if (wal.header.page_count != 0) wal.header.page_count else null);
+        if (wal.header.last_frame != 0 and wal.pageSize() != self.page_size) return error.Corrupt;
+        self.cached_header = wal.header;
+    }
+
+    /// 他に開いている接続がなければ、全て書き戻して WAL のファイルを消す。成功すると、DB ファイルの排他ロックを持ったままになる
+    fn removeWal(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        const wal = self.activeWal() orelse return;
+        self.tryLockExclusive() catch |err| {
+            file.lock(.none, pending_byte, 1) catch {};
+            return err;
+        };
+        errdefer {
+            file.lock(.shared, shared_first, shared_size) catch {};
+            file.lock(.none, pending_byte, 1) catch {};
+        }
+        try self.enterWal(wal);
+        wal.endRead();
+        const result = try wal.checkpoint(.passive, 0, self.synchronous != .off);
+        if (result.is_busy or result.backfilled_frames != result.log_frames) return error.Busy;
+        wal.close();
+        self.wal = null;
+        self.lock = .exclusive;
+        os.delete(self.shared_path) catch {};
+        os.delete(self.wal_path) catch {};
+    }
+
+    /// 続けて setFormatVersion と commit を呼ぶ。それまで他の接続は DB を開けない
+    pub fn leaveWal(self: *Pager) Error!void {
+        try self.retryWhileBusy(removeWal);
+        self.in_write = true;
+        errdefer self.rollback();
+        // 残っていると、次に開いた SQLite が古い内容を書き戻す
+        if (os.exists(self.wal_path)) return error.Io;
+    }
+
+    /// 2 なら WAL、1 ならロールバックジャーナルを使う DB になる
+    pub fn setFormatVersion(self: *Pager, version: u8) Error!void {
+        const page = try self.get(1);
+        defer self.release(page);
+        try self.write(page);
+        @memset(page.data[18..20], version);
+    }
+
+    /// 読み取りも書き込みもしていないときだけ呼べる
+    pub fn usesWal(self: *Pager) Error!bool {
+        try self.beginRead();
+        defer self.endRead();
+        return self.activeWal() != null;
+    }
+
+    /// 読み取りも書き込みもしていないときだけ呼べる
+    pub fn checkpoint(self: *Pager, mode: wal_module.CheckpointMode) Error!wal_module.CheckpointResult {
+        _ = try self.usesWal();
+        const wal = self.activeWal() orelse return .{ .is_busy = false };
+        return wal.checkpoint(mode, self.busy_timeout_ms, self.synchronous != .off);
     }
 
     fn enterReserved(self: *Pager) Error!void {
+        if (self.activeWal()) |wal| {
+            if (self.file.?.read_only) return error.ReadOnly;
+            // 先に書き込みロックを取れば、読み取った内容が古くなることはない
+            try wal.lockWrite();
+            self.lock = .reserved;
+            errdefer self.unlockIfIdle();
+            return self.enterShared();
+        }
         try self.enterShared();
         errdefer self.unlockIfIdle();
         try self.tryLockReserved();
@@ -287,25 +424,23 @@ pub const Pager = struct {
         try file.lock(.shared, shared_first, shared_size);
     }
 
-    fn loadHeader(self: *Pager, file: os.File) Error!void {
-        var header: [100]u8 = undefined;
-        const n = try file.read(&header, 0);
-        if (n == 0) {
+    /// known_page_count が null なら、ファイルの大きさからページ数を求める
+    fn loadHeader(self: *Pager, header: []const u8, known_page_count: ?u32) Error!void {
+        if (header.len == 0) {
             if (self.page_count != 0) self.dropAllPages();
             self.page_count = 0;
             self.file_page_count = 0;
             return;
         }
-        if (n < 100 or !std.mem.eql(u8, header[0..16], header_magic)) return error.NotADatabase;
+        if (header.len < 100 or !std.mem.eql(u8, header[0..16], header_magic)) return error.NotADatabase;
         const counter = std.mem.readInt(u32, header[24..28], .big);
         const raw_page_size = std.mem.readInt(u16, header[16..18], .big);
         const page_size: u32 = if (raw_page_size == 1) 65536 else raw_page_size;
         if (page_size < 512 or !std.math.isPowerOfTwo(page_size)) return error.NotADatabase;
-        const uses_wal = header[18] == 2 or header[19] == 2;
         const encoding = std.mem.readInt(u32, header[56..60], .big);
-        if (uses_wal or encoding > 1) return error.Unsupported;
+        if (header[18] > 2 or header[19] > 2 or encoding > 1) return error.Unsupported;
 
-        const file_pages: u32 = @intCast(try file.size() / page_size);
+        const file_pages: u32 = known_page_count orelse @intCast(try self.file.?.size() / page_size);
         const header_pages = std.mem.readInt(u32, header[28..32], .big);
         const is_header_count_valid = header_pages != 0 and counter == std.mem.readInt(u32, header[92..96], .big);
         const page_count = if (is_header_count_valid) header_pages else file_pages;
@@ -336,7 +471,7 @@ pub const Pager = struct {
     fn tryLockReserved(self: *Pager) Error!void {
         const file = self.file orelse return;
         if (file.read_only) return error.ReadOnly;
-        try file.lock(.exclusive, reserved_byte, 1);
+        if (self.activeWal()) |wal| try wal.upgradeToWrite() else try file.lock(.exclusive, reserved_byte, 1);
         self.lock = .reserved;
     }
 
@@ -431,8 +566,17 @@ pub const Pager = struct {
     pub fn commit(self: *Pager) Error!void {
         if (!self.in_write) return;
         if (self.dirty_pages.items.len != 0) {
-            try self.stampHeader();
-            if (self.file) |file| try self.commitToFile(file);
+            if (self.activeWal()) |wal| {
+                // 他の接続は WAL の状態で変更に気づくので、ページ 1 を毎回書く必要はない
+                const is_first_dirty = if (self.lookup(1)) |first| first.dirty else false;
+                const needs_stamp = is_first_dirty or self.page_count != self.file_page_count;
+                if (needs_stamp) try self.stampHeader();
+                try self.commitToWal(wal);
+                if (needs_stamp) self.change_counter +%= 1;
+            } else {
+                try self.stampHeader();
+                if (self.file) |file| try self.commitToFile(file);
+            }
         }
         for (self.dirty_pages.items) |page| page.dirty = false;
         self.dirty_pages.clearRetainingCapacity();
@@ -451,12 +595,29 @@ pub const Pager = struct {
         page.writeInt(u32, @intFromEnum(HeaderField.sqlite_version), sqlite_version_number);
     }
 
-    fn commitToFile(self: *Pager, file: os.File) Error!void {
+    fn sortDirtyPages(self: *Pager) void {
         std.mem.sortUnstable(*Page, self.dirty_pages.items, {}, struct {
             fn lessThan(_: void, a: *Page, b: *Page) bool {
                 return a.number < b.number;
             }
         }.lessThan);
+    }
+
+    fn commitToWal(self: *Pager, wal: *Wal) Error!void {
+        self.sortDirtyPages();
+        var pages: []const *Page = self.dirty_pages.items;
+        while (pages.len > 0 and pages[pages.len - 1].number > self.page_count) pages.len -= 1;
+        if (pages.len == 0) return;
+        try wal.append(pages, self.page_count, .{
+            .syncs_header = self.synchronous != .off,
+            .syncs_commit = self.synchronous == .full,
+        });
+        self.cached_header = wal.header;
+        self.needs_checkpoint = self.auto_checkpoint != 0 and wal.header.last_frame >= self.auto_checkpoint;
+    }
+
+    fn commitToFile(self: *Pager, file: os.File) Error!void {
+        self.sortDirtyPages();
         try self.writeJournal(file);
         self.retryWhileBusy(tryLockExclusive) catch |err| {
             file.lock(.none, pending_byte, 1) catch {};
@@ -472,9 +633,9 @@ pub const Pager = struct {
             if (page.number <= self.page_count) try file.write(page.data, self.pageOffset(page.number));
         }
         if (self.page_count < self.file_page_count) try file.truncate(self.pageOffset(self.page_count + 1));
-        if (self.synchronous) try file.sync();
+        if (self.synchronous != .off) try file.sync();
         try os.delete(self.journal_path);
-        if (self.synchronous) os.syncParentDirectory(self.path);
+        if (self.synchronous != .off) os.syncParentDirectory(self.path);
         self.change_counter +%= 1;
     }
 
@@ -518,7 +679,7 @@ pub const Pager = struct {
         std.mem.writeInt(u32, header[20..24], journal_sector_size, .big);
         std.mem.writeInt(u32, header[24..28], self.page_size, .big);
         try journal.write(&header, 0);
-        if (self.synchronous) {
+        if (self.synchronous != .off) {
             try journal.sync();
             os.syncParentDirectory(self.path);
         }
@@ -541,7 +702,7 @@ pub const Pager = struct {
     }
 
     fn recoverHotJournal(self: *Pager, file: os.File) Error!void {
-        if (try file.isLocked(reserved_byte, 1)) return;
+        if (try file.heldLock(reserved_byte, 1) != .none) return;
         if (file.read_only) return error.ReadOnly;
         try self.tryLockExclusive();
         defer {
@@ -609,9 +770,7 @@ pub const Pager = struct {
 
     fn discard(self: *Pager, page: *Page) void {
         if (page.pins == 0) return self.removePage(page);
-        const file = self.file orelse return;
-        const n = file.read(page.data, self.pageOffset(page.number)) catch 0;
-        @memset(page.data[n..], 0);
+        self.readCommitted(page.number, page.data) catch @memset(page.data, 0);
     }
 
     fn finishWrite(self: *Pager) void {
@@ -621,7 +780,12 @@ pub const Pager = struct {
         }
         self.in_write = false;
         if (self.file) |file| {
-            if (self.readers > 0) {
+            if (self.activeWal()) |wal| {
+                if (self.readers > 0) {
+                    wal.unlockWrite();
+                    self.lock = .shared;
+                }
+            } else if (self.readers > 0) {
                 file.lock(.shared, shared_first, shared_size) catch {};
                 file.lock(.none, pending_byte, 2) catch {};
                 self.lock = .shared;
@@ -733,6 +897,7 @@ pub const Pager = struct {
     /// 書き込みトランザクションの中で、全てのページを other の内容に置き換える
     pub fn replaceContent(self: *Pager, other: *Pager) Error!void {
         self.tree_version += 1;
+        const format_version: u8 = if (self.activeWal() != null) 2 else 1;
         while (self.page_count < other.page_count) self.release(try self.allocateAtEnd());
         for (1..other.page_count + 1) |number| {
             const source = try other.get(@intCast(number));
@@ -744,6 +909,7 @@ pub const Pager = struct {
             page.is_verified = false;
         }
         self.page_count = other.page_count;
+        try self.setFormatVersion(format_version);
     }
 
     // ---- バイト列との変換 ----

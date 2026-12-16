@@ -11,6 +11,7 @@ const Context = @import("context.zig").Context;
 const Pager = pager_module.Pager;
 const Parameters = @import("parser.zig").Parameters;
 const TableWriter = @import("writer.zig").TableWriter;
+const CheckpointMode = @import("wal.zig").CheckpointMode;
 const foreign_key = @import("foreign_key.zig");
 const Allocator = std.mem.Allocator;
 const Error = os.Error;
@@ -41,6 +42,8 @@ const Kind = enum {
     table_info,
     table_list,
     user_version,
+    wal_autocheckpoint,
+    wal_checkpoint,
 };
 
 fn kindOf(name: []const u8) ?Kind {
@@ -76,13 +79,16 @@ pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
         .schema_version => &.{"schema_version"},
         .synchronous => if (has_argument) &.{} else &.{"synchronous"},
         .user_version => if (has_argument) &.{} else &.{"user_version"},
+        .wal_autocheckpoint => &.{"wal_autocheckpoint"},
+        .wal_checkpoint => &.{ "busy", "log", "checkpointed" },
     };
 }
 
-/// 接続の設定だけを扱い、DB を読まない PRAGMA か
+/// 読み取りを始めずに実行する PRAGMA か。WAL の操作は、必要なロックを自分で取る
 pub fn isSetting(name: []const u8) bool {
     return switch (kindOf(name) orelse return true) {
         .busy_timeout, .synchronous, .foreign_keys, .defer_foreign_keys => true,
+        .journal_mode, .wal_autocheckpoint, .wal_checkpoint => true,
         else => false,
     };
 }
@@ -107,6 +113,21 @@ fn toAutoVacuum(text: []const u8) pager_module.AutoVacuum {
 fn toFlag(text: []const u8) bool {
     for ([_][]const u8{ "on", "yes", "true" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return true;
     return (std.fmt.parseInt(i64, text, 10) catch 0) != 0;
+}
+
+fn toSynchronous(text: []const u8) pager_module.Synchronous {
+    for ([_][]const u8{ "off", "no", "false", "0" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return .off;
+    for ([_][]const u8{ "normal", "on", "yes", "true", "1" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return .normal;
+    return .full;
+}
+
+fn isJournalMode(text: []const u8) bool {
+    for ([_][]const u8{ "wal", "delete", "truncate", "persist", "memory", "off" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return true;
+    return false;
+}
+
+fn flag(value: bool) Value {
+    return .{ .int = @intFromBool(value) };
 }
 
 /// 行は次の文の実行まで有効
@@ -150,8 +171,8 @@ pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const
             pager.cache_limit = @max(10, std.math.lossyCast(u32, pages));
         } else try report.addInt(pager.cache_limit),
         .synchronous => if (is_set) {
-            pager.synchronous = !std.ascii.eqlIgnoreCase(argument.?, "off") and !std.mem.eql(u8, argument.?, "0");
-        } else try report.addInt(if (pager.synchronous) 2 else 0),
+            pager.synchronous = toSynchronous(argument.?);
+        } else try report.addInt(@intFromEnum(pager.synchronous)),
         .foreign_keys => if (!is_set) {
             try report.addInt(@intFromBool(db.enforces_foreign_keys));
         } else if (!db.in_transaction) {
@@ -163,7 +184,20 @@ pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const
             db.defers_foreign_keys = toFlag(argument.?);
         } else try report.addInt(@intFromBool(db.defers_foreign_keys)),
         .encoding => if (!is_set) try report.add(&.{.{ .text = "UTF-8" }}),
-        .journal_mode => try report.add(&.{.{ .text = if (pager.file == null) "memory" else "delete" }}),
+        .journal_mode => {
+            if (argument) |text| if (isJournalMode(text)) try db.setWal(std.ascii.eqlIgnoreCase(text, "wal"));
+            const mode = if (pager.file == null) "memory" else if (try pager.usesWal()) "wal" else "delete";
+            try report.add(&.{.{ .text = mode }});
+        },
+        .wal_autocheckpoint => {
+            if (is_set) pager.auto_checkpoint = std.math.lossyCast(u32, number);
+            try report.addInt(pager.auto_checkpoint);
+        },
+        .wal_checkpoint => {
+            const mode = std.meta.stringToEnum(CheckpointMode, try std.ascii.allocLowerString(report.arena, argument orelse "passive"));
+            const result = try db.checkpoint(mode orelse .passive);
+            try report.add(&.{ flag(result.is_busy), .{ .int = result.log_frames }, .{ .int = result.backfilled_frames } });
+        },
         .database_list => try report.add(&.{ .{ .int = 0 }, .{ .text = "main" }, .{ .text = if (pager.file == null) "" else pager.path } }),
         .table_list => try report.tableList(),
         .table_info => if (argument) |table| try report.tableInfo(table),
@@ -189,10 +223,6 @@ const Report = struct {
 
     fn addInt(self: *Report, number: i64) Error!void {
         try self.add(&.{.{ .int = number }});
-    }
-
-    fn flag(value: bool) Value {
-        return .{ .int = @intFromBool(value) };
     }
 
     fn tableList(self: *Report) Error!void {

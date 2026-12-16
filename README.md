@@ -71,10 +71,12 @@ const bytes = db.serialize();
 - `INNER` / `LEFT` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約
 - UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
 - 文字列・数値・日付関数
-- ロールバックジャーナルによる復旧、複数プロセスからの利用 (ロックも SQLite と互換)
+- ロールバックジャーナルと WAL による復旧、複数プロセスからの利用 (ロックも SQLite と互換)
 - `VACUUM`、`auto_vacuum` (`NONE` / `FULL` / `INCREMENTAL`)、`incremental_vacuum`
 
 `auto_vacuum` の既定値は `NONE`。最初の表を作る前に `PRAGMA auto_vacuum = FULL` を実行すると有効になる。既存の DB では、続けて `VACUUM` を実行する。
+
+`PRAGMA journal_mode = WAL` を実行すると、書き込み中も他の接続が読み取れる。この設定は DB ファイルに残る。`PRAGMA synchronous = NORMAL` と組み合わせるとコミットが速くなるが、電源が落ちたときに直前のコミットを失うことがある。WAL モードの DB は、同じマシンのプロセスだけで共有できる。
 
 未対応の機能は [`docs/milestones.md`](docs/milestones.md) にまとめている。
 
@@ -84,8 +86,8 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 
 | | sqbyte | SQLite |
 | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 371 KB | 911 KB |
-| WASM | 364 KB (gzip 後 147 KB) | - |
-| ソースコード | 約 14,000 行 | 約 128,000 行 |
+| 動的ライブラリ (サイズ優先) | 374 KB | 911 KB |
+| WASM | 367 KB (gzip 後 148 KB) | - |
+| ソースコード | 約 15,000 行 | 約 128,000 行 |
 
 18 種類のクエリの合計時間は SQLite (`-O2`) の 1.0〜1.15 倍。`GROUP BY`、並べ替え、大量の削除は SQLite より速く、全件の `UPDATE` は 3〜4 倍、単純な結合や挿入は 1.5〜2.5 倍かかる。

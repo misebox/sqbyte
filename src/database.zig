@@ -15,6 +15,8 @@ const value_module = @import("value.zig");
 const Binder = @import("binder.zig").Binder;
 const Context = @import("context.zig").Context;
 const Pager = @import("pager.zig").Pager;
+const CheckpointMode = @import("wal.zig").CheckpointMode;
+const CheckpointResult = @import("wal.zig").CheckpointResult;
 const Allocator = std.mem.Allocator;
 const Schema = schema_module.Schema;
 
@@ -275,6 +277,29 @@ pub const Database = struct {
         defer self.deferred_checks.clear();
         try self.verify(ctx, &self.deferred_checks);
         try self.commitPages();
+    }
+
+    // ---- WAL ----
+
+    fn isBusyReading(self: *const Database) bool {
+        return self.in_transaction or self.pager.readers != 0;
+    }
+
+    pub fn setWal(self: *Database, enabled: bool) Error!void {
+        // SQLite と同じく、書き込みの途中なら何もしない
+        if (self.pager.file == null or self.pager.in_write or try self.pager.usesWal() == enabled) return;
+        if (self.isBusyReading()) {
+            return self.fail(error.Sql, "cannot change {s} wal mode from within a transaction", .{if (enabled) "into" else "out of"});
+        }
+        if (enabled) try self.beginWrite() else try self.pager.leaveWal();
+        errdefer self.pager.rollback();
+        try self.pager.setFormatVersion(if (enabled) 2 else 1);
+        try self.pager.commit();
+    }
+
+    pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
+        if (self.isBusyReading()) return self.fail(error.Busy, "database table is locked", .{});
+        return self.pager.checkpoint(mode);
     }
 
     // ---- セーブポイント ----

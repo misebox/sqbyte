@@ -189,6 +189,34 @@ test "ファイルの VACUUM と auto_vacuum" {
     }
 }
 
+test "WAL では読み取り中も別の接続が書き込める" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try temporaryPath(&directory, &buffer);
+    const writer = try Database.open(testing.allocator, path, .{});
+    defer writer.close();
+    const reader = try Database.open(testing.allocator, path, .{});
+    defer reader.close();
+
+    try expectSql(writer, "PRAGMA journal_mode = wal; CREATE TABLE t(a UNIQUE, b); INSERT INTO t VALUES(1, 'x')", "wal");
+    try expectSql(reader, "BEGIN; SELECT * FROM t", "1|x");
+    try writer.exec(
+        \\PRAGMA wal_autocheckpoint = 0;
+        \\WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO t SELECT i, zeroblob(4000) FROM n;
+    );
+    try expectSql(reader, "SELECT * FROM t", "1|x");
+    // 古い内容を見たままの接続は書き込めず、チェックポイントも最後までは進まない
+    try expectSql(reader, "DELETE FROM t", "error: database is locked");
+    const partial = try writer.checkpoint(.full);
+    try testing.expect(partial.is_busy and partial.backfilled_frames < partial.log_frames);
+    try expectSql(reader, "COMMIT; SELECT count(*), sum(length(b)) FROM t; PRAGMA integrity_check", "5000|19996001\nok");
+
+    try expectSql(writer, "PRAGMA wal_checkpoint(truncate); DELETE FROM t WHERE a > 3; VACUUM", "0|0|0");
+    try expectSql(reader, "SELECT a, length(b) FROM t", "1|1\n2|4000\n3|4000");
+    try expectSql(reader, "PRAGMA journal_mode = delete", "error: database is locked");
+}
+
 test "縮めた後でもセーブポイントまで戻せる" {
     try expectFresh(
         \\PRAGMA auto_vacuum = incremental; CREATE TABLE t(a UNIQUE, b);

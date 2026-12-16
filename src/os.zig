@@ -43,12 +43,13 @@ const NoFile = struct {
     }
     pub fn sync(_: NoFile) Error!void {}
     pub fn lock(_: NoFile, _: LockKind, _: u64, _: u64) Error!void {}
-    pub fn isLocked(_: NoFile, _: u64, _: u64) Error!bool {
-        return false;
+    pub fn heldLock(_: NoFile, _: u64, _: u64) Error!LockKind {
+        return .none;
     }
 };
 
 pub const LockKind = enum { none, shared, exclusive };
+pub const MappedBytes = []align(std.heap.page_size_min) u8;
 
 const PosixFile = struct {
     fd: c_int,
@@ -124,10 +125,24 @@ const PosixFile = struct {
         }
     }
 
-    pub fn isLocked(file: PosixFile, start: u64, len: u64) Error!bool {
+    /// 他の接続が取っているロック
+    pub fn heldLock(file: PosixFile, start: u64, len: u64) Error!LockKind {
         var request = flockRequest(.exclusive, start, len);
         if (c.fcntl(file.fd, ofd_getlk, &request) != 0) return error.Io;
-        return request.type != c.F.UNLCK;
+        if (request.type == c.F.UNLCK) return .none;
+        return if (request.type == c.F.RDLCK) .shared else .exclusive;
+    }
+
+    /// 他のプロセスと共有するメモリとして割り当てる
+    pub fn map(file: PosixFile, offset: u64, len: usize) Error!MappedBytes {
+        const memory = c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, file.fd, @intCast(offset));
+        if (memory == c.MAP_FAILED) return error.CantOpen;
+        const bytes: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(memory));
+        return bytes[0..len];
+    }
+
+    pub fn unmap(bytes: MappedBytes) void {
+        _ = c.munmap(bytes.ptr, bytes.len);
     }
 
     fn flockRequest(kind: LockKind, start: u64, len: u64) c.Flock {

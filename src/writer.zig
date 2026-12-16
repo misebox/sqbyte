@@ -130,7 +130,7 @@ pub const TableWriter = struct {
             .defaults = try arena.alloc(?*Expr, table.columns.len),
             .checked = checked,
             .triggers = try .init(binder, table, triggers),
-            .foreign_keys = .{ .ctx = ctx, .arena = arena, .table = table },
+            .foreign_keys = .init(ctx, arena, table),
         };
         for (table.indexes, self.indexes) |index, *writer| {
             writer.* = .{

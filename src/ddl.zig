@@ -6,6 +6,7 @@ const os = @import("os.zig");
 const parser_module = @import("parser.zig");
 const program = @import("program.zig");
 const record = @import("record.zig");
+const foreign_key = @import("foreign_key.zig");
 const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
 const value_module = @import("value.zig");
@@ -299,11 +300,14 @@ const Editor = struct {
             return self.ctx.fail("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped", .{});
         if (kind == .table) {
             if (std.ascii.startsWithIgnoreCase(target, "sqlite_")) return self.ctx.fail("table {s} may not be dropped", .{target});
-            if (self.db.enforces_foreign_keys) {
+            const table = known.findTable(target).?;
+            if (self.db.enforces_foreign_keys and foreign_key.isReferenced(known, table)) {
+                self.db.dropping_table = table;
+                defer self.db.dropping_table = null;
                 const sql = try std.fmt.allocPrint(self.arena, "DELETE FROM {s}", .{try quoteName(self.arena, target)});
                 try program.runNested(self.ctx, sql, &.{});
             }
-            if (known.findTable(target).?.is_autoincrement) {
+            if (table.is_autoincrement) {
                 try program.runNested(self.ctx, "DELETE FROM sqlite_sequence WHERE name=?1", &.{.{ .text = target }});
             }
         }
@@ -447,10 +451,13 @@ const Editor = struct {
         const default = if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
         if (has_rows and default == null) return self.ctx.fail("Cannot add a column with non-constant default", .{});
         if (has_rows and column.is_not_null and column.generated == null and default.? == .null) return self.ctx.fail("Cannot add a NOT NULL column with default value NULL", .{});
+        const key_count = table.foreign_keys.len;
         const check_count = table.checks.len;
         const end = (try self.reparse(table)).columns_end;
         try self.replaceTableText(table, try std.mem.concat(self.arena, u8, &.{ table.text[0..end], ", ", text, table.text[end..] }));
         const changed = self.db.schema.findTable(name) orelse return error.Corrupt;
+        if (self.db.enforces_foreign_keys and has_rows and changed.foreign_keys.len > key_count and default.? != .null)
+            return self.ctx.fail("Cannot add a REFERENCES column with non-NULL default value", .{});
         const is_checked = changed.checks.len > check_count or changed.is_strict or (column.generated != null and column.is_not_null);
         if (!is_checked) return;
         const writer = try self.openWriter(changed);

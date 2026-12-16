@@ -87,7 +87,7 @@ pub const Mutation = struct {
         const table: *const schema.Table = if (binder.schema.findTable(name)) |table| table: {
             if (table.root == schema.schema_root) return ctx.fail("table {s} may not be modified", .{name});
             if (table.is_read_only) return ctx.fail("table {s} uses unsupported features and is read-only", .{name});
-            definitions = table.triggers;
+            definitions = if (table == ctx.db.dropping_table) &.{} else table.triggers;
             break :table table;
         } else if (binder.schema.findView(name)) |view| view: {
             is_view = true;
@@ -168,7 +168,7 @@ pub const Mutation = struct {
             const reads_target = for (binder.read_tables.items[reads_before..]) |read| {
                 if (read == table) break true;
             } else false;
-            const has_side_effects = self.writer.triggers.items.len > 0 or ctx.db.enforces_foreign_keys;
+            const has_side_effects = self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active;
             self.streams_source = !reads_target and !has_side_effects;
             const is_single_row = select.cores.len == 1 and select.cores[0].values.len == 1;
             self.needs_savepoint = has_side_effects or !is_single_row or self.canReplace() or definition.upserts.len > 0;
@@ -309,7 +309,7 @@ pub const Mutation = struct {
         try self.finishTargetQuery(binder, &target, definition.where, &.{});
         binder.scope = saved;
         try self.compileReturning(binder, definition.returning);
-        const has_side_effects = self.writer.triggers.items.len > 0 or self.ctx.db.enforces_foreign_keys;
+        const has_side_effects = self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active;
         self.clears_table = definition.where == null and !has_side_effects and definition.returning.len == 0;
         return self;
     }

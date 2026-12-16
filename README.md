@@ -77,6 +77,8 @@ const bytes = db.serialize();
 - ロールバックジャーナルと WAL による復旧、複数プロセスからの利用 (ロックも SQLite と互換)
 - `VACUUM`、`auto_vacuum` (`NONE` / `FULL` / `INCREMENTAL`)、`incremental_vacuum`
 
+外部キーの検査は、SQLite と違って既定で有効になる。`PRAGMA foreign_keys = OFF` で、接続ごとに無効にできる。既存の違反は `PRAGMA foreign_key_check` で調べられる。
+
 `auto_vacuum` の既定値は `NONE`。最初の表を作る前に `PRAGMA auto_vacuum = FULL` を実行すると有効になる。既存の DB では、続けて `VACUUM` を実行する。
 
 `PRAGMA journal_mode = WAL` を実行すると、書き込み中も他の接続が読み取れる。この設定は DB ファイルに残る。`PRAGMA synchronous = NORMAL` と組み合わせるとコミットが速くなるが、電源が落ちたときに直前のコミットを失うことがある。WAL モードの DB は、同じマシンのプロセスだけで共有できる。

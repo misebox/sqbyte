@@ -162,11 +162,14 @@ test "ビュー・トリガー・外部キー" {
         \\INSERT INTO t VALUES(1), (2); INSERT INTO v VALUES(10); SELECT sum(d) FROM v; SELECT * FROM log;
     , "16\n+2\n+5");
     const setup =
-        \\PRAGMA foreign_keys = ON; CREATE TABLE p(id INTEGER PRIMARY KEY); INSERT INTO p VALUES(1), (2);
+        \\CREATE TABLE p(id INTEGER PRIMARY KEY); INSERT INTO p VALUES(1), (2);
         \\CREATE TABLE c(p REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL); INSERT INTO c VALUES(1), (2);
     ;
     try expectFresh(setup ++ "DELETE FROM p WHERE id = 1; UPDATE p SET id = 5; SELECT * FROM c", "NULL");
     try expectFresh(setup ++ "INSERT INTO c VALUES(9)", "error: FOREIGN KEY constraint failed");
+    try expectFresh(setup ++ "PRAGMA foreign_keys = OFF; INSERT INTO c VALUES(9); PRAGMA foreign_key_check", "c|3|p|0");
+    try expectFresh(setup ++ "CREATE TRIGGER r AFTER DELETE ON p BEGIN SELECT RAISE(ABORT, 'fired'); END; DROP TABLE p; SELECT count(*) FROM c", "0");
+    try expectFresh(setup ++ "ALTER TABLE c ADD COLUMN q REFERENCES p DEFAULT 9", "error: Cannot add a REFERENCES column with non-NULL default value");
 }
 
 test "ALTER TABLE と AUTOINCREMENT" {

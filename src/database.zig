@@ -48,7 +48,9 @@ pub const Database = struct {
     changes: i64 = 0,
     total_changes: i64 = 0,
     last_insert_rowid: i64 = 0,
-    enforces_foreign_keys: bool = false,
+    enforces_foreign_keys: bool = true,
+    /// DROP TABLE のために行を消している表。DELETE トリガーを起動しない
+    dropping_table: ?*const schema_module.Table = null,
     /// 次のコミットまで、全ての外部キーを遅延制約として扱う
     defers_foreign_keys: bool = false,
     message: std.ArrayList(u8) = .empty,

@@ -126,14 +126,29 @@ pub fn holds(ctx: *Context, check: PendingCheck) Error!bool {
     return !try exists(ctx, child.name, key.columns, check.values);
 }
 
+/// 外部キーの親として参照されているか
+pub fn isReferenced(known: *const schema.Schema, table: *const schema.Table) bool {
+    for (known.tables.items) |child| {
+        for (child.foreign_keys) |key| if (std.ascii.eqlIgnoreCase(key.parent, table.name)) return true;
+    }
+    return false;
+}
+
 /// 1 つのテーブルへの変更に伴う、外部キーの検査と連動
 pub const Enforcer = struct {
     ctx: *Context,
     arena: Allocator,
     table: *const schema.Table,
+    /// 検査が有効で、この表が外部キーの親か子か
+    is_active: bool,
+
+    pub fn init(ctx: *Context, arena: Allocator, table: *const schema.Table) Enforcer {
+        const is_related = table.foreign_keys.len > 0 or isReferenced(ctx.db.schema, table);
+        return .{ .ctx = ctx, .arena = arena, .table = table, .is_active = ctx.db.enforces_foreign_keys and is_related };
+    }
 
     pub fn afterChange(self: *Enforcer, old: ?Row, new: ?Row) Error!void {
-        if (!self.ctx.db.enforces_foreign_keys) return;
+        if (!self.is_active) return;
         if (new) |row| try self.checkParents(old, row);
         if (old) |row| try self.updateChildren(row, new);
     }

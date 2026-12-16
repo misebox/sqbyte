@@ -775,6 +775,12 @@ pub const Cursor = struct {
         try self.insertPayload(header[0..len], bytes);
     }
 
+    /// 既にある全ての行より大きい rowid だけを渡す
+    pub fn appendRow(self: *Cursor, rowid: i64, bytes: []const u8) Error!void {
+        if (!try self.moveToEnd()) return error.Corrupt;
+        try self.insertRow(rowid, bytes);
+    }
+
     pub fn insertKey(self: *Cursor, key: []const Value, bytes: []const u8) Error!void {
         try self.seekBoundary(key, .before_equal);
         try self.insertKeyHere(bytes);
@@ -793,6 +799,11 @@ pub const Cursor = struct {
     }
 
     fn insertPayload(self: *Cursor, header: []const u8, bytes: []const u8) Error!void {
+        return self.writePayload(header, bytes, 0);
+    }
+
+    /// 現在位置から replaced 個の要素を、新しい 1 つの要素で置き換える
+    fn writePayload(self: *Cursor, header: []const u8, bytes: []const u8, replaced: usize) Error!void {
         const gpa = self.pager.gpa;
         const local = localPayloadSize(self.pager.usable_size, self.kind, bytes.len);
         const has_overflow = local < bytes.len;
@@ -807,7 +818,7 @@ pub const Cursor = struct {
             std.mem.writeInt(u32, cell[header.len + local ..][0..4], overflow, .big);
         }
         const level = self.depth - 1;
-        try self.applyEdit(level, .{ .start = self.indexes[level], .insert = &.{cell} });
+        try self.applyEdit(level, .{ .start = self.indexes[level], .remove = replaced, .insert = &.{cell} });
         if (self.isOnLeaf()) self.state = .unpositioned else self.reset();
     }
 
@@ -821,9 +832,11 @@ pub const Cursor = struct {
             @memcpy(@constCast(current.local), bytes);
             return;
         }
-        try self.deleteCurrent();
-        _ = try self.seekRowid(rowid);
-        try self.insertRow(rowid, bytes);
+        if (old.overflow != 0) try freeOverflow(self.pager, old.overflow);
+        var header: [18]u8 = undefined;
+        var len = record.writeVarint(&header, bytes.len);
+        len += record.writeVarint(header[len..], @bitCast(rowid));
+        try self.writePayload(header[0..len], bytes, 1);
     }
 
     pub fn deleteCurrent(self: *Cursor) Error!void {

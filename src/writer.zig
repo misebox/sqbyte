@@ -132,6 +132,8 @@ pub const TableWriter = struct {
     foreign_keys: foreign_key.Enforcer,
     buffer: std.ArrayList(u8) = .empty,
     sequence: ?Sequence = null,
+    /// 末尾の次として割り当てた rowid。同じ rowid の行はないとわかっている
+    fresh_rowid: ?i64 = null,
 
     const Check = struct { name: []const u8, expr: *Expr };
     const Generated = struct { position: usize, expr: *Expr };
@@ -299,9 +301,13 @@ pub const TableWriter = struct {
             const sequence = try self.loadSequence();
             const previous = @max(largest, sequence.value);
             if (previous == std.math.maxInt(i64)) return self.ctx.fail("database or disk is full", .{});
+            self.fresh_rowid = previous + 1;
             return previous + 1;
         }
-        if (largest < std.math.maxInt(i64)) return largest + 1;
+        if (largest < std.math.maxInt(i64)) {
+            self.fresh_rowid = largest + 1;
+            return largest + 1;
+        }
         const attempts = 100;
         for (0..attempts) |_| {
             const candidate = self.ctx.db.prng.random().intRangeAtMost(i64, 1, std.math.maxInt(i64) / 2);
@@ -422,7 +428,7 @@ pub const TableWriter = struct {
         const own = try self.identityOf(row);
         if (try self.findUpsert(own, keys, upserts)) |outcome| return outcome;
         for ([_]bool{ false, true }) |is_replacing| {
-            if (own == .rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own)) {
+            if (own == .rowid and own.rowid != self.fresh_rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own)) {
                 const action = conflict orelse self.table.rowid_conflict orelse .abort;
                 if ((action == .replace) == is_replacing) {
                     const outcome = try self.resolveClash(.{ .identity = own, .index = null }, action, upserts);
@@ -532,6 +538,7 @@ pub const TableWriter = struct {
         try self.encodeRow(row);
         switch (identity) {
             .rowid => |rowid| {
+                if (rowid == self.fresh_rowid) return self.cursor.appendRow(rowid, self.buffer.items);
                 if (try self.cursor.seekRowid(rowid)) return error.Corrupt;
                 try self.cursor.insertRow(rowid, self.buffer.items);
             },
@@ -543,6 +550,8 @@ pub const TableWriter = struct {
     pub fn insertRow(self: *TableWriter, values: []Value, explicit_rowid: ?Value, conflict: ?ast.ConflictAction, upserts: []const ast.Upsert) Error!struct { Outcome, Row } {
         const requested = if (self.table.rowid_alias) |alias| values[alias] else explicit_rowid orelse .null;
         var row: Row = .{ .rowid = -1, .values = values };
+        self.fresh_rowid = null;
+        defer self.fresh_rowid = null;
         const numeric = try value_module.applyAffinity(requested, .integer, self.ctx.arena());
         if (numeric != .null and numeric != .int) return self.ctx.db.fail(error.Constraint, "datatype mismatch", .{});
         if (numeric == .int) row.rowid = numeric.int;

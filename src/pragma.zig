@@ -1,0 +1,374 @@
+const std = @import("std");
+const ast = @import("ast.zig");
+const btree = @import("btree.zig");
+const auto_vacuum = @import("auto_vacuum.zig");
+const os = @import("os.zig");
+const pager_module = @import("pager.zig");
+const schema = @import("schema.zig");
+const value_module = @import("value.zig");
+const Binder = @import("binder.zig").Binder;
+const Context = @import("context.zig").Context;
+const Pager = pager_module.Pager;
+const Parameters = @import("parser.zig").Parameters;
+const TableWriter = @import("writer.zig").TableWriter;
+const foreign_key = @import("foreign_key.zig");
+const Allocator = std.mem.Allocator;
+const Error = os.Error;
+const Value = value_module.Value;
+
+const Kind = enum {
+    application_id,
+    auto_vacuum,
+    busy_timeout,
+    cache_size,
+    database_list,
+    defer_foreign_keys,
+    encoding,
+    foreign_key_check,
+    foreign_key_list,
+    foreign_keys,
+    freelist_count,
+    incremental_vacuum,
+    index_info,
+    index_list,
+    integrity_check,
+    journal_mode,
+    page_count,
+    page_size,
+    quick_check,
+    schema_version,
+    synchronous,
+    table_info,
+    table_list,
+    user_version,
+};
+
+fn kindOf(name: []const u8) ?Kind {
+    for (std.enums.values(Kind)) |kind| if (std.ascii.eqlIgnoreCase(@tagName(kind), name)) return kind;
+    return null;
+}
+
+/// 知らない PRAGMA と、設定するだけの PRAGMA は行を返さない
+pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
+    const kind = kindOf(name) orelse return &.{};
+    return switch (kind) {
+        .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
+        .table_list => &.{ "schema", "name", "type", "ncol", "wr", "strict" },
+        .index_list => &.{ "seq", "name", "unique", "origin", "partial" },
+        .index_info => &.{ "seqno", "cid", "name" },
+        .foreign_key_check => &.{ "table", "rowid", "parent", "fkid" },
+        .foreign_key_list => &.{ "id", "seq", "table", "from", "to", "on_update", "on_delete", "match" },
+        .database_list => &.{ "seq", "name", "file" },
+        .busy_timeout => &.{"timeout"},
+        .integrity_check => &.{"integrity_check"},
+        .quick_check => &.{"quick_check"},
+        .journal_mode => &.{"journal_mode"},
+        .encoding => if (has_argument) &.{} else &.{"encoding"},
+        .application_id => if (has_argument) &.{} else &.{"application_id"},
+        .auto_vacuum => if (has_argument) &.{} else &.{"auto_vacuum"},
+        .incremental_vacuum => &.{},
+        .cache_size => if (has_argument) &.{} else &.{"cache_size"},
+        .defer_foreign_keys => if (has_argument) &.{} else &.{"defer_foreign_keys"},
+        .foreign_keys => if (has_argument) &.{} else &.{"foreign_keys"},
+        .freelist_count => &.{"freelist_count"},
+        .page_count => &.{"page_count"},
+        .page_size => if (has_argument) &.{} else &.{"page_size"},
+        .schema_version => &.{"schema_version"},
+        .synchronous => if (has_argument) &.{} else &.{"synchronous"},
+        .user_version => if (has_argument) &.{} else &.{"user_version"},
+    };
+}
+
+/// 接続の設定だけを扱い、DB を読まない PRAGMA か
+pub fn isSetting(name: []const u8) bool {
+    return switch (kindOf(name) orelse return true) {
+        .busy_timeout, .synchronous, .foreign_keys, .defer_foreign_keys => true,
+        else => false,
+    };
+}
+
+pub fn isWrite(name: []const u8, has_argument: bool) bool {
+    const kind = kindOf(name) orelse return false;
+    return kind == .incremental_vacuum or has_argument and (kind == .user_version or kind == .application_id);
+}
+
+/// ポインタマップのある DB だけは、VACUUM を待たずに full と incremental を切り替えられる
+pub fn changesAutoVacuum(pager: *Pager, name: []const u8, has_argument: bool) Error!bool {
+    return kindOf(name) == .auto_vacuum and has_argument and try pager.hasPointerMap();
+}
+
+fn toAutoVacuum(text: []const u8) pager_module.AutoVacuum {
+    for (std.enums.values(pager_module.AutoVacuum), [_][]const u8{ "0", "1", "2" }) |mode, number| {
+        if (std.ascii.eqlIgnoreCase(text, @tagName(mode)) or std.mem.eql(u8, text, number)) return mode;
+    }
+    return .none;
+}
+
+fn toFlag(text: []const u8) bool {
+    for ([_][]const u8{ "on", "yes", "true" }) |word| if (std.ascii.eqlIgnoreCase(text, word)) return true;
+    return (std.fmt.parseInt(i64, text, 10) catch 0) != 0;
+}
+
+/// 行は次の文の実行まで有効
+pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const []const Value {
+    var report: Report = .{ .ctx = ctx, .arena = ctx.arena() };
+    const kind = kindOf(name) orelse return &.{};
+    const db = ctx.db;
+    const pager = &db.pager;
+    const number: i64 = if (argument) |text| std.fmt.parseInt(i64, text, 10) catch 0 else 0;
+    const is_set = argument != null;
+    switch (kind) {
+        .application_id, .user_version => {
+            const field: pager_module.HeaderField =if (kind == .user_version) .user_version else .application_id;
+            if (is_set) {
+                try pager.setHeaderField(field, @bitCast(@as(i32, @truncate(number))));
+            } else try report.addInt(@as(i32, @bitCast(try pager.headerField(field))));
+        },
+        .auto_vacuum => if (argument) |text| {
+            const mode = toAutoVacuum(text);
+            pager.requested_auto_vacuum = mode;
+            if (mode != .none and try pager.hasPointerMap()) try pager.setHeaderField(.is_incremental, @intFromBool(mode == .incremental));
+        } else {
+            const mode = if (pager.page_count == 0) pager.requested_auto_vacuum orelse .none else try pager.autoVacuum();
+            try report.addInt(@intFromEnum(mode));
+        },
+        .incremental_vacuum => try auto_vacuum.compactPartly(pager, if (number > 0) @intCast(number) else null),
+        .schema_version => try report.addInt(try pager.headerField(.schema_cookie)),
+        .freelist_count => try report.addInt(try pager.headerField(.freelist_count)),
+        .page_count => try report.addInt(pager.page_count),
+        .page_size => if (is_set) {
+            const is_valid = number >= 512 and number <= 65536 and std.math.isPowerOfTwo(@as(u64, @intCast(number)));
+            if (is_valid and pager.page_count == 0) pager.setPageSize(@intCast(number));
+        } else try report.addInt(pager.page_size),
+        .busy_timeout => {
+            if (is_set) pager.busy_timeout_ms = std.math.lossyCast(u32, number);
+            try report.addInt(pager.busy_timeout_ms);
+        },
+        .cache_size => if (is_set) {
+            // 負の値は KiB 単位
+            const pages = if (number < 0) @divTrunc((0 -| number) *| 1024, pager.page_size) else number;
+            pager.cache_limit = @max(10, std.math.lossyCast(u32, pages));
+        } else try report.addInt(pager.cache_limit),
+        .synchronous => if (is_set) {
+            pager.synchronous = !std.ascii.eqlIgnoreCase(argument.?, "off") and !std.mem.eql(u8, argument.?, "0");
+        } else try report.addInt(if (pager.synchronous) 2 else 0),
+        .foreign_keys => if (!is_set) {
+            try report.addInt(@intFromBool(db.enforces_foreign_keys));
+        } else if (!db.in_transaction) {
+            // 有効かどうかで更新処理の計画が変わるので、準備済みの文を作り直させる
+            db.enforces_foreign_keys = toFlag(argument.?);
+            db.schema.is_stale = true;
+        },
+        .defer_foreign_keys => if (is_set) {
+            db.defers_foreign_keys = toFlag(argument.?);
+        } else try report.addInt(@intFromBool(db.defers_foreign_keys)),
+        .encoding => if (!is_set) try report.add(&.{.{ .text = "UTF-8" }}),
+        .journal_mode => try report.add(&.{.{ .text = if (pager.file == null) "memory" else "delete" }}),
+        .database_list => try report.add(&.{ .{ .int = 0 }, .{ .text = "main" }, .{ .text = if (pager.file == null) "" else pager.path } }),
+        .table_list => try report.tableList(),
+        .table_info => if (argument) |table| try report.tableInfo(table),
+        .index_list => if (argument) |table| try report.indexList(table),
+        .index_info => if (argument) |index| try report.indexInfo(index),
+        .foreign_key_check => if (argument) |table| {
+            try report.checkForeignKeys(db.schema.findTable(table) orelse return ctx.fail("no such table: {s}", .{table}));
+        } else for (db.schema.tables.items) |table| try report.checkForeignKeys(table),
+        .foreign_key_list => if (argument) |table| try report.foreignKeys(table),
+        .integrity_check, .quick_check => try report.checkIntegrity(),
+    }
+    return report.rows.items;
+}
+
+const Report = struct {
+    ctx: *Context,
+    arena: Allocator,
+    rows: std.ArrayList([]const Value) = .empty,
+
+    fn add(self: *Report, row: []const Value) Error!void {
+        try self.rows.append(self.arena, try self.arena.dupe(Value, row));
+    }
+
+    fn addInt(self: *Report, number: i64) Error!void {
+        try self.add(&.{.{ .int = number }});
+    }
+
+    fn flag(value: bool) Value {
+        return .{ .int = @intFromBool(value) };
+    }
+
+    fn tableList(self: *Report) Error!void {
+        for (self.ctx.db.schema.tables.items) |table| {
+            const name = if (table.root == schema.schema_root) "sqlite_schema" else table.name;
+            try self.add(&.{ .{ .text = "main" }, .{ .text = name }, .{ .text = "table" }, .{ .int = @intCast(table.columns.len) }, flag(false), flag(table.is_strict) });
+        }
+        for (self.ctx.db.schema.views.items) |view| {
+            try self.add(&.{ .{ .text = "main" }, .{ .text = view.name }, .{ .text = "view" }, .{ .int = @intCast(view.columns.len) }, flag(false), flag(false) });
+        }
+    }
+
+    fn tableInfo(self: *Report, name: []const u8) Error!void {
+        if (self.ctx.db.schema.findView(name)) |view| return self.viewInfo(view);
+        const table = self.ctx.db.schema.findTable(name) orelse return;
+        for (table.columns, 0..) |column, i| {
+            const key_position = for (table.primary_key, 1..) |key, position| {
+                if (std.ascii.eqlIgnoreCase(key.name, column.name)) break position;
+            } else 0;
+            try self.add(&.{
+                .{ .int = @intCast(i) },
+                .{ .text = column.name },
+                .{ .text = column.type_name },
+                flag(column.is_not_null),
+                if (column.default_text) |text| .{ .text = text } else .null,
+                .{ .int = @intCast(key_position) },
+            });
+        }
+    }
+
+    fn viewInfo(self: *Report, view: *schema.View) Error!void {
+        var parameters: Parameters = .{};
+        var binder: Binder = .{ .ctx = self.ctx, .arena = self.ctx.program_arena, .schema = self.ctx.db.schema, .parameters = &parameters };
+        const query = try binder.compileView(view);
+        for (query.columns, 0..) |column, i| {
+            try self.add(&.{ .{ .int = @intCast(i) }, .{ .text = column.name }, .{ .text = column.type_name }, flag(false), .null, flag(false) });
+        }
+    }
+
+    fn indexList(self: *Report, name: []const u8) Error!void {
+        const table = self.ctx.db.schema.findTable(name) orelse return;
+        var i = table.indexes.len;
+        while (i > 0) {
+            i -= 1;
+            const index = table.indexes[i];
+            const origin = if (!index.is_implicit) "c" else if (isPrimaryKey(table, index)) "pk" else "u";
+            try self.add(&.{
+                .{ .int = @intCast(table.indexes.len - 1 - i) },
+                .{ .text = index.name },
+                flag(index.is_unique),
+                .{ .text = origin },
+                flag(index.where_text != null),
+            });
+        }
+    }
+
+    fn isPrimaryKey(table: *const schema.Table, index: *const schema.Index) bool {
+        if (table.primary_key.len != index.columns.len) return false;
+        for (table.primary_key, index.columns) |key, column| {
+            if (table.findColumn(key.name) != column.column) return false;
+        }
+        return true;
+    }
+
+    fn indexInfo(self: *Report, name: []const u8) Error!void {
+        const index = self.ctx.db.schema.findIndex(name) orelse return;
+        for (index.columns, 0..) |column, i| {
+            const position: i64 = if (column.column) |known| (if (known == schema.rowid_column) -1 else known) else -2;
+            const column_name: Value = if (position >= 0) .{ .text = index.table.columns[@intCast(position)].name } else .null;
+            try self.add(&.{ .{ .int = @intCast(i) }, .{ .int = position }, column_name });
+        }
+    }
+
+    fn actionName(action: ast.ForeignKeyAction) []const u8 {
+        return switch (action) {
+            .no_action => "NO ACTION",
+            .restrict => "RESTRICT",
+            .set_null => "SET NULL",
+            .set_default => "SET DEFAULT",
+            .cascade => "CASCADE",
+        };
+    }
+
+    fn foreignKeys(self: *Report, name: []const u8) Error!void {
+        const table = self.ctx.db.schema.findTable(name) orelse return;
+        var i = table.foreign_keys.len;
+        while (i > 0) {
+            i -= 1;
+            const key = table.foreign_keys[i];
+            for (key.columns, 0..) |column, position| {
+                try self.add(&.{
+                    .{ .int = @intCast(table.foreign_keys.len - 1 - i) },
+                    .{ .int = @intCast(position) },
+                    .{ .text = key.parent },
+                    .{ .text = column },
+                    if (position < key.parent_columns.len) .{ .text = key.parent_columns[position] } else .null,
+                    .{ .text = actionName(key.on_update) },
+                    .{ .text = actionName(key.on_delete) },
+                    .{ .text = "NONE" },
+                });
+            }
+        }
+    }
+
+    // ---- 整合性の検査 ----
+
+    fn problem(self: *Report, comptime format: []const u8, args: anytype) Error!void {
+        // 行の一時領域は検査の途中で解放されるので、文の領域に置く
+        const text = try std.fmt.allocPrint(self.ctx.program_arena, format, args);
+        const row = try self.ctx.program_arena.dupe(Value, &.{.{ .text = text }});
+        try self.rows.append(self.ctx.program_arena, row);
+    }
+
+    /// 各行のインデックスの項目があり、インデックスに余分な項目がないことを確かめる
+    fn checkIntegrity(self: *Report) Error!void {
+        for (self.ctx.db.schema.tables.items) |table| {
+            self.checkTable(table) catch |err| switch (err) {
+                error.Corrupt => try self.problem("malformed page in table {s}", .{table.name}),
+                else => return err,
+            };
+        }
+        if (self.rows.items.len == 0) try self.problem("ok", .{});
+    }
+
+    fn openTable(self: *Report, table: *const schema.Table) Error!*TableWriter {
+        var parameters: Parameters = .{};
+        var binder: Binder = .{ .ctx = self.ctx, .arena = self.ctx.program_arena, .schema = self.ctx.db.schema, .parameters = &parameters };
+        return TableWriter.init(&binder, table, &.{});
+    }
+
+    /// 親の行がない子の行を報告する
+    fn checkForeignKeys(self: *Report, table: *const schema.Table) Error!void {
+        const keys = table.foreign_keys;
+        if (keys.len == 0) return;
+        const writer = try self.openTable(table);
+        defer writer.reset();
+        const mark = self.ctx.temp.mark();
+        var is_present = try writer.cursor.first();
+        while (is_present) : (is_present = try writer.cursor.next()) {
+            defer self.ctx.temp.release(mark);
+            const rowid = try writer.cursor.rowidOfCurrent();
+            const values = try writer.decodeCurrent(rowid);
+            for (0..keys.len) |id| {
+                const key = &keys[keys.len - 1 - id];
+                if (!try foreign_key.isOrphan(self.ctx, table, key, .{ .rowid = rowid, .values = values })) continue;
+                const row = [_]Value{ .{ .text = table.name }, .{ .int = rowid }, .{ .text = key.parent }, .{ .int = @intCast(id) } };
+                try self.rows.append(self.ctx.program_arena, try self.ctx.program_arena.dupe(Value, &row));
+            }
+        }
+    }
+
+    fn checkTable(self: *Report, table: *const schema.Table) Error!void {
+        const writer = try self.openTable(table);
+        defer writer.reset();
+        const expected = try self.ctx.program_arena.alloc(u64, table.indexes.len);
+        @memset(expected, 0);
+        const mark = self.ctx.temp.mark();
+        var previous: ?i64 = null;
+        var is_present = try writer.cursor.first();
+        while (is_present) : (is_present = try writer.cursor.next()) {
+            defer self.ctx.temp.release(mark);
+            const rowid = try writer.cursor.rowidOfCurrent();
+            if (previous) |known| if (known >= rowid) try self.problem("rowid {d} out of order in {s}", .{ rowid, table.name });
+            previous = rowid;
+            const values = try writer.decodeCurrent(rowid);
+            for (table.columns, values, 0..) |column, value, i| {
+                if (column.is_not_null and value == .null and i != table.rowid_alias) try self.problem("NULL value in {s}.{s}", .{ table.name, column.name });
+            }
+            for (writer.indexes, expected) |*index, *count| {
+                const key = try index.keyOf(writer, .{ .rowid = rowid, .values = values }) orelse continue;
+                count.* += 1;
+                if (!try index.contains(key)) try self.problem("row {d} missing from index {s}", .{ rowid, index.index.name });
+            }
+        }
+        for (table.indexes, expected) |index, count| {
+            if (try btree.countEntries(&self.ctx.db.pager, index.root, 0) != count) try self.problem("wrong # of entries in index {s}", .{index.name});
+        }
+    }
+};

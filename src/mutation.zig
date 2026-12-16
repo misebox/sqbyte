@@ -1,0 +1,455 @@
+const std = @import("std");
+const ast = @import("ast.zig");
+const btree = @import("btree.zig");
+const eval = @import("eval.zig");
+const os = @import("os.zig");
+const planner = @import("planner.zig");
+const rowmap = @import("rowmap.zig");
+const schema = @import("schema.zig");
+const select_module = @import("select.zig");
+const value_module = @import("value.zig");
+const writer_module = @import("writer.zig");
+const Binder = @import("binder.zig").Binder;
+const Scope = @import("binder.zig").Scope;
+const Context = @import("context.zig").Context;
+const Error = os.Error;
+const Expr = ast.Expr;
+const Query = select_module.Query;
+const Row = writer_module.Row;
+const Source = select_module.Source;
+const TableWriter = writer_module.TableWriter;
+const Value = value_module.Value;
+const rowid_column = schema.rowid_column;
+
+/// 代入先の列と、新しい値を求める式
+const Assignment = struct {
+    /// rowid への代入なら null
+    position: ?usize,
+    expr: *Expr,
+};
+
+const Upsert = struct {
+    definition: *const ast.Upsert,
+    assignments: []Assignment,
+    where: ?*Expr,
+};
+
+/// INSERT / UPDATE / DELETE の実行計画
+pub const Mutation = struct {
+    ctx: *Context,
+    event: ast.TriggerEvent,
+    writer: *TableWriter,
+    is_view: bool,
+    /// INSERT なら挿入する行、UPDATE / DELETE なら対象の rowid を返す
+    source: ?*Query = null,
+    /// INSERT で、source の各列を入れる位置。rowid なら null
+    targets: []const ?usize = &.{},
+    streams_source: bool = false,
+    conflict: ?ast.ConflictAction = null,
+    definitions: []const ast.Upsert = &.{},
+    upserts: []Upsert = &.{},
+    assignments: []Assignment = &.{},
+    /// UPDATE FROM のように、新しい値も source が返すか
+    takes_values_from_source: bool = false,
+    /// WHERE のない DELETE で、木を丸ごと空にできるか
+    clears_table: bool = false,
+    /// 式が参照する行。UPDATE では更新前、RETURNING では更新後の値
+    current: *Source,
+    excluded: ?*Source = null,
+    returning: []const *Expr = &.{},
+    columns: []select_module.ColumnInfo = &.{},
+    /// 途中で失敗しうる変更が 2 つ以上あるか
+    needs_savepoint: bool = true,
+
+    results: std.ArrayList([]const Value) = .empty,
+    result_storage: std.heap.ArenaAllocator.State = .init,
+
+    // ---- コンパイル ----
+
+    pub fn compile(binder: *Binder, statement: *ast.Statement) Error!*Mutation {
+        const with = switch (statement.*) {
+            inline .insert, .update, .delete => |definition| definition.with,
+            else => unreachable,
+        };
+        const saved = try binder.enterWith(with);
+        defer binder.leaveWith(saved);
+        return switch (statement.*) {
+            .insert => |*definition| compileInsert(binder, definition),
+            .update => |*definition| compileUpdate(binder, definition),
+            .delete => |*definition| compileDelete(binder, definition),
+            else => unreachable,
+        };
+    }
+
+    fn create(binder: *Binder, event: ast.TriggerEvent, name: []const u8, alias: ?[]const u8, changed_columns: []const ast.Assignment) Error!*Mutation {
+        const ctx = binder.ctx;
+        var is_view = false;
+        var definitions: []const *schema.Trigger = undefined;
+        const table: *const schema.Table = if (binder.schema.findTable(name)) |table| table: {
+            if (table.root == schema.schema_root) return ctx.fail("table {s} may not be modified", .{name});
+            if (table.is_read_only) return ctx.fail("table {s} uses unsupported features and is read-only", .{name});
+            definitions = table.triggers;
+            break :table table;
+        } else if (binder.schema.findView(name)) |view| view: {
+            is_view = true;
+            definitions = view.triggers;
+            break :view try tableOfView(binder, view);
+        } else return ctx.fail("no such table: {s}", .{name});
+
+        var triggers: std.ArrayList(*schema.Trigger) = .empty;
+        for (definitions) |trigger| {
+            if (trigger.event == event and watches(trigger, changed_columns)) try triggers.append(binder.arena, trigger);
+        }
+        if (is_view and triggers.items.len == 0) return ctx.fail("cannot modify {s} because it is a view", .{name});
+        const mutation = try binder.arena.create(Mutation);
+        mutation.* = .{
+            .ctx = ctx,
+            .event = event,
+            .writer = try .init(binder, table, triggers.items),
+            .is_view = is_view,
+            .current = try binder.rowSource(table, alias orelse table.name),
+        };
+        return mutation;
+    }
+
+    /// UPDATE OF で列を絞ったトリガーが、この代入で起動するか
+    fn watches(trigger: *const schema.Trigger, assignments: []const ast.Assignment) bool {
+        if (trigger.update_columns.len == 0) return true;
+        for (trigger.update_columns) |watched| {
+            for (assignments) |assignment| {
+                for (assignment.columns) |column| if (std.ascii.eqlIgnoreCase(column, watched)) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn tableOfView(binder: *Binder, view: *schema.View) Error!*schema.Table {
+        const query = try binder.compileView(view);
+        const columns = try binder.arena.alloc(schema.Column, query.columns.len);
+        for (query.columns, columns) |info, *column| column.* = .{ .name = info.name, .type_name = info.type_name, .affinity = .blob, .collation = info.collation };
+        const table = try binder.arena.create(schema.Table);
+        table.* = .{ .name = view.name, .root = 0, .columns = columns };
+        return table;
+    }
+
+    fn compileInsert(binder: *Binder, definition: *ast.Insert) Error!*Mutation {
+        const self = try create(binder, .insert, definition.table, definition.alias, &.{});
+        const ctx = binder.ctx;
+        const table = self.writer.table;
+        self.conflict = definition.on_conflict;
+        self.definitions = definition.upserts;
+
+        if (definition.columns.len > 0) {
+            const targets = try binder.arena.alloc(?usize, definition.columns.len);
+            for (definition.columns, targets) |name, *target| {
+                target.* = table.columnPosition(name);
+                if (target.* == null and (!schema.isRowidName(name) or self.is_view))
+                    return ctx.fail("table {s} has no column named {s}", .{ table.name, name });
+            }
+            self.targets = targets;
+        } else {
+            const targets = try binder.arena.alloc(?usize, table.columns.len);
+            for (targets, 0..) |*target, i| target.* = i;
+            self.targets = targets;
+        }
+        if (definition.select) |select| {
+            const reads_before = binder.read_tables.items.len;
+            const query = try binder.compileSelect(select);
+            const width = query.columns.len;
+            if (definition.columns.len > 0 and width != definition.columns.len)
+                return ctx.fail("{d} values for {d} columns", .{ width, definition.columns.len });
+            if (definition.columns.len == 0 and width != table.columns.len)
+                return ctx.fail("table {s} has {d} columns but {d} values were supplied", .{ table.name, table.columns.len, width });
+            self.source = query;
+            const reads_target = for (binder.read_tables.items[reads_before..]) |read| {
+                if (read == table) break true;
+            } else false;
+            const has_side_effects = self.writer.triggers.items.len > 0 or ctx.db.enforces_foreign_keys;
+            self.streams_source = !reads_target and !has_side_effects;
+            const is_single_row = select.cores.len == 1 and select.cores[0].values.len == 1;
+            self.needs_savepoint = has_side_effects or !is_single_row or self.canReplace() or definition.upserts.len > 0;
+        }
+        try self.compileUpserts(binder, definition);
+        try self.compileReturning(binder, definition.returning);
+        return self;
+    }
+
+    /// 重複した行を削除してから挿入することがあるか
+    fn canReplace(self: *const Mutation) bool {
+        if (self.conflict == .replace or self.writer.table.rowid_conflict == .replace) return true;
+        for (self.writer.table.indexes) |index| if (index.conflict == .replace) return true;
+        return false;
+    }
+
+    fn compileUpserts(self: *Mutation, binder: *Binder, definition: *ast.Insert) Error!void {
+        if (definition.upserts.len == 0) return;
+        if (self.is_view) return self.ctx.fail("cannot UPSERT a view", .{});
+        const excluded = try binder.rowSource(self.writer.table, "excluded");
+        self.excluded = excluded;
+        // 修飾のない列名は、既存の行を指す
+        for (excluded.columns) |*column| column.is_hidden = true;
+        const saved = binder.scope;
+        defer binder.scope = saved;
+        var scope: Scope = .{ .parent = saved, .sources = try binder.arena.dupe(*Source, &.{ self.current, excluded }) };
+        binder.scope = &scope;
+        self.upserts = try binder.arena.alloc(Upsert, definition.upserts.len);
+        for (definition.upserts, self.upserts) |*item, *upsert| {
+            try self.writer.checkUpsertTarget(item);
+            upsert.* = .{
+                .definition = item,
+                .assignments = if (item.assignments) |assignments| try self.compileAssignments(binder, assignments) else &.{},
+                .where = item.where,
+            };
+            if (item.where) |where| try binder.bind(where);
+        }
+    }
+
+    fn compileAssignments(self: *Mutation, binder: *Binder, definitions: []ast.Assignment) Error![]Assignment {
+        const table = self.writer.table;
+        var assignments: std.ArrayList(Assignment) = .empty;
+        for (definitions) |definition| {
+            try binder.bind(definition.expr);
+            if (definition.columns.len > 1 and definition.expr.* != .row)
+                return self.ctx.fail("assigning a subquery to multiple columns is not supported", .{});
+            const exprs: []const *Expr = if (definition.expr.* == .row) definition.expr.row else &.{definition.expr};
+            if (exprs.len != definition.columns.len) return self.ctx.fail("{d} columns assigned {d} values", .{ definition.columns.len, exprs.len });
+            for (definition.columns, exprs) |name, expr| {
+                const position = table.columnPosition(name);
+                if (position == null and (!schema.isRowidName(name) or self.is_view)) return self.ctx.fail("no such column: {s}", .{name});
+                try assignments.append(binder.arena, .{ .position = position, .expr = expr });
+            }
+        }
+        return assignments.items;
+    }
+
+    fn compileReturning(self: *Mutation, binder: *Binder, columns: []ast.ResultColumn) Error!void {
+        if (columns.len == 0) return;
+        const saved = binder.scope;
+        defer binder.scope = saved;
+        var scope: Scope = .{ .sources = try binder.arena.dupe(*Source, &.{self.current}) };
+        binder.scope = &scope;
+        const expanded = try binder.expandStars(&scope, columns);
+        const exprs = try binder.arena.alloc(*Expr, expanded.len);
+        self.columns = try binder.arena.alloc(select_module.ColumnInfo, expanded.len);
+        for (expanded, exprs, self.columns) |column, *expr, *info| {
+            info.* = binder.describe(&scope, column);
+            try binder.bind(column.expr);
+            expr.* = column.expr;
+        }
+        self.returning = exprs;
+    }
+
+    const TargetQuery = struct { query: *Query, core: *select_module.Core, scope: *Scope, filters: planner.Filters = .{} };
+
+    /// 対象の行を探す問い合わせを作る
+    fn openTargetQuery(self: *Mutation, binder: *Binder, alias: ?[]const u8, from: []const ast.FromItem) Error!TargetQuery {
+        const table = self.writer.table;
+        const name = alias orelse table.name;
+        const query = try binder.createQuery();
+        query.cores = try binder.arena.alloc(select_module.Core, 1);
+        query.cores[0] = .{};
+        const scope = try binder.arena.create(Scope);
+        scope.* = .{ .parent = binder.scope, .query = query };
+        const source = if (self.is_view)
+            try binder.querySource(try binder.compileView(binder.schema.findView(table.name).?), name)
+        else
+            try binder.tableSource(table, name);
+        scope.sources = try binder.arena.dupe(*Source, &.{source});
+        var target: TargetQuery = .{ .query = query, .core = &query.cores[0], .scope = scope };
+        binder.scope = scope;
+        try binder.compileFrom(target.core, scope, from, &target.filters);
+        return target;
+    }
+
+    fn finishTargetQuery(self: *Mutation, binder: *Binder, target: *TargetQuery, where: ?*Expr, values: []const Assignment) Error!void {
+        if (where) |condition| try binder.addConjuncts(target.scope, condition, &target.filters.terms);
+        const source = target.scope.sources[0];
+        var columns: std.ArrayList(*Expr) = .empty;
+        if (self.is_view) {
+            for (0..source.columns.len) |i| try columns.append(binder.arena, try binder.columnExpr(source, @intCast(i)));
+        } else try columns.append(binder.arena, try binder.columnExpr(source, rowid_column));
+        for (values) |assignment| try columns.append(binder.arena, assignment.expr);
+        target.core.columns = columns.items;
+        target.query.row = try binder.arena.alloc(Value, columns.items.len);
+        try planner.plan(binder.arena, target.query, target.core, &target.filters, false);
+        self.source = target.query;
+    }
+
+    fn compileUpdate(binder: *Binder, definition: *ast.Update) Error!*Mutation {
+        const self = try create(binder, .update, definition.table, definition.alias, definition.assignments);
+        self.conflict = definition.on_conflict;
+        self.takes_values_from_source = definition.from.len > 0 or self.is_view;
+        const saved = binder.scope;
+        defer binder.scope = saved;
+        var target = try self.openTargetQuery(binder, definition.alias, definition.from);
+        if (self.takes_values_from_source) {
+            self.assignments = try self.compileAssignments(binder, definition.assignments);
+        } else {
+            var scope: Scope = .{ .parent = saved, .sources = try binder.arena.dupe(*Source, &.{self.current}) };
+            binder.scope = &scope;
+            self.assignments = try self.compileAssignments(binder, definition.assignments);
+            binder.scope = target.scope;
+        }
+        try self.finishTargetQuery(binder, &target, definition.where, if (self.takes_values_from_source) self.assignments else &.{});
+        binder.scope = saved;
+        try self.compileReturning(binder, definition.returning);
+        return self;
+    }
+
+    fn compileDelete(binder: *Binder, definition: *ast.Delete) Error!*Mutation {
+        const self = try create(binder, .delete, definition.table, definition.alias, &.{});
+        const saved = binder.scope;
+        defer binder.scope = saved;
+        var target = try self.openTargetQuery(binder, definition.alias, &.{});
+        try self.finishTargetQuery(binder, &target, definition.where, &.{});
+        binder.scope = saved;
+        try self.compileReturning(binder, definition.returning);
+        const has_side_effects = self.writer.triggers.items.len > 0 or self.ctx.db.enforces_foreign_keys;
+        self.clears_table = definition.where == null and !has_side_effects and definition.returning.len == 0;
+        return self;
+    }
+
+    // ---- 実行 ----
+
+    pub fn closeCursors(self: *Mutation) void {
+        if (self.source) |source| source.reset();
+        self.writer.reset();
+    }
+
+    pub fn reset(self: *Mutation) void {
+        self.closeCursors();
+        self.result_storage.promote(self.ctx.gpa).deinit();
+        self.result_storage = .init;
+        self.results = .empty;
+    }
+
+    pub fn run(self: *Mutation) Error!void {
+        if (self.clears_table) return self.clearTable();
+        const mark = self.ctx.temp.mark();
+        defer self.ctx.temp.release(mark);
+        if (self.event == .insert) {
+            try self.runInsert();
+        } else {
+            var updated: rowmap.RowMap = .init(&.{});
+            var arena_state: std.heap.ArenaAllocator = .init(self.ctx.gpa);
+            defer arena_state.deinit();
+            const row_mark = self.ctx.temp.mark();
+            for (try self.source.?.materialize()) |found| {
+                defer self.ctx.temp.release(row_mark);
+                // UPDATE FROM で同じ行が何度も一致しても、更新は 1 度だけ
+                if (self.takes_values_from_source and !self.is_view and !try updated.insert(arena_state.allocator(), found[0..1])) continue;
+                if (self.is_view) try self.changeView(found) else if (self.event == .update) try self.updateOne(found) else if (try self.writer.deleteRow(found[0].int, true)) |row| try self.addResult(row);
+            }
+        }
+        try self.writer.flushSequence();
+    }
+
+    fn clearTable(self: *Mutation) Error!void {
+        const pager = &self.ctx.db.pager;
+        const table = self.writer.table;
+        const count = try btree.countEntries(pager, table.root, 0);
+        try btree.clearTree(pager, table.root);
+        for (table.indexes) |index| try btree.clearTree(pager, index.root);
+        self.ctx.db.changes += @intCast(count);
+        self.ctx.db.total_changes += @intCast(count);
+    }
+
+    fn runInsert(self: *Mutation) Error!void {
+        const source = self.source orelse return self.insertOne(null);
+        const mark = self.ctx.temp.mark();
+        if (self.streams_source) {
+            try source.open();
+            const row_mark = self.ctx.temp.mark();
+            while (try source.next()) {
+                try self.insertOne(source.row);
+                // 表を走査しているときは、次の行へ進むときに Source が解放する
+                const is_scanning = source.buffered == null and source.cores.len > 0 and source.cores[source.core_position].loops.len > 0;
+                if (!is_scanning) self.ctx.temp.release(row_mark);
+            }
+            source.reset();
+        } else for (try source.materialize()) |row| {
+            try self.insertOne(row);
+            self.ctx.temp.release(mark);
+        }
+    }
+
+    fn insertOne(self: *Mutation, supplied: ?[]const Value) Error!void {
+        const table = self.writer.table;
+        const values = try self.ctx.arena().alloc(Value, table.columns.len);
+        var explicit_rowid: ?Value = null;
+        for (values, 0..) |*value, i| {
+            const is_supplied = supplied != null and std.mem.findScalar(?usize, self.targets, i) != null;
+            value.* = if (is_supplied or self.is_view) .null else try self.writer.defaultValue(i);
+        }
+        if (supplied) |row| for (self.targets, row) |target, value| {
+            if (target) |position| values[position] = value else explicit_rowid = value;
+        };
+        if (self.is_view) {
+            _ = try self.writer.triggers.fire(.instead_of, null, .{ .rowid = -1, .values = values });
+            self.ctx.db.countChange();
+            return self.addResult(.{ .rowid = -1, .values = values });
+        }
+        const outcome, const row = try self.writer.insertRow(values, explicit_rowid, self.conflict, self.definitions);
+        switch (outcome) {
+            .written => try self.addResult(row),
+            .ignored => {},
+            .conflict => |conflict| try self.resolveConflict(conflict.rowid, conflict.upsert, row),
+        }
+    }
+
+    fn resolveConflict(self: *Mutation, rowid: i64, definition: *const ast.Upsert, proposed: Row) Error!void {
+        const upsert = for (self.upserts) |*candidate| {
+            if (candidate.definition == definition) break candidate;
+        } else return;
+        if (definition.assignments == null) return;
+        const old = try self.writer.load(rowid) orelse return error.Corrupt;
+        show(self.current, old);
+        show(self.excluded.?, proposed);
+        if (upsert.where) |where| if (!try eval.isTrue(self.ctx, where)) return;
+        try self.assign(old, upsert.assignments, null, null);
+    }
+
+    fn show(source: *Source, row: Row) void {
+        source.scan.row.values = row.values;
+        source.scan.row.rowid = row.rowid;
+    }
+
+    fn updateOne(self: *Mutation, found: []const Value) Error!void {
+        const old = try self.writer.load(found[0].int) orelse return;
+        show(self.current, old);
+        try self.assign(old, self.assignments, if (self.takes_values_from_source) found[1..] else null, self.conflict);
+    }
+
+    fn assign(self: *Mutation, old: Row, assignments: []const Assignment, supplied: ?[]const Value, conflict: ?ast.ConflictAction) Error!void {
+        const values = try self.ctx.arena().dupe(Value, old.values);
+        var explicit_rowid: ?Value = null;
+        for (assignments, 0..) |assignment, i| {
+            const value = if (supplied) |row| row[i] else try eval.eval(self.ctx, assignment.expr);
+            if (assignment.position) |position| values[position] = value else explicit_rowid = value;
+        }
+        const outcome, const row = try self.writer.updateRow(old, values, explicit_rowid, conflict);
+        if (outcome == .written) try self.addResult(row);
+    }
+
+    fn changeView(self: *Mutation, found: []const Value) Error!void {
+        const width = self.writer.table.columns.len;
+        const old: Row = .{ .rowid = -1, .values = try self.ctx.arena().dupe(Value, found[0..width]) };
+        var new: ?Row = null;
+        if (self.event == .update) {
+            new = .{ .rowid = -1, .values = try self.ctx.arena().dupe(Value, old.values) };
+            for (self.assignments, found[width..]) |assignment, value| new.?.values[assignment.position.?] = value;
+        }
+        _ = try self.writer.triggers.fire(.instead_of, old, new);
+        self.ctx.db.countChange();
+        try self.addResult(new orelse old);
+    }
+
+    fn addResult(self: *Mutation, row: Row) Error!void {
+        if (self.returning.len == 0) return;
+        var storage = self.result_storage.promote(self.ctx.gpa);
+        defer self.result_storage = storage.state;
+        const arena = storage.allocator();
+        show(self.current, row);
+        try self.results.append(arena, try rowmap.dupeRow(arena, try eval.evalRow(self.ctx, self.returning)));
+    }
+};

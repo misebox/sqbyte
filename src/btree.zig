@@ -1,0 +1,1014 @@
+const std = @import("std");
+const auto_vacuum = @import("auto_vacuum.zig");
+const os = @import("os.zig");
+const record = @import("record.zig");
+const pager_module = @import("pager.zig");
+const Pager = pager_module.Pager;
+const Page = pager_module.Page;
+const Value = @import("value.zig").Value;
+const Allocator = std.mem.Allocator;
+const Error = os.Error;
+
+pub const TreeKind = enum { table, index };
+
+const interior_index = 2;
+const interior_table = 5;
+const leaf_index = 10;
+const leaf_table = 13;
+
+const max_depth = 20;
+const min_cell_size = 4;
+
+/// ページ 1 だけは先頭に DB ヘッダーがある
+fn headerOffset(page: *const Page) usize {
+    return if (page.number == 1) 100 else 0;
+}
+
+fn pageType(page: *const Page) u8 {
+    return page.data[headerOffset(page)];
+}
+
+pub fn isLeaf(page: *const Page) bool {
+    return pageType(page) & 8 != 0;
+}
+
+pub fn cellCount(page: *const Page) u16 {
+    return page.readInt(u16, headerOffset(page) + 3);
+}
+
+fn setCellCount(page: *Page, count: usize) void {
+    page.writeInt(u16, headerOffset(page) + 3, @intCast(count));
+}
+
+fn pointerArray(page: *const Page) usize {
+    return headerOffset(page) + @as(usize, if (isLeaf(page)) 8 else 12);
+}
+
+pub fn cellOffset(page: *const Page, index: usize) usize {
+    return page.readInt(u16, pointerArray(page) + 2 * index);
+}
+
+fn contentStart(page: *const Page) usize {
+    const start = page.readInt(u16, headerOffset(page) + 5);
+    return if (start == 0) 65536 else start;
+}
+
+fn setContentStart(page: *Page, start: usize) void {
+    page.writeInt(u16, headerOffset(page) + 5, @truncate(start));
+}
+
+fn freeSpace(page: *const Page) usize {
+    return contentStart(page) - (pointerArray(page) + 2 * @as(usize, cellCount(page)));
+}
+
+pub fn childOfCell(page: *const Page, index: usize) u32 {
+    if (index == cellCount(page)) return page.readInt(u32, headerOffset(page) + 8);
+    return page.readInt(u32, cellOffset(page, index));
+}
+
+pub fn setChild(page: *Page, index: usize, child: u32) void {
+    const offset = if (index == cellCount(page)) headerOffset(page) + 8 else cellOffset(page, index);
+    page.writeInt(u32, offset, child);
+}
+
+pub const Payload = struct {
+    local: []const u8,
+    total: usize,
+    overflow: u32,
+};
+
+const Cell = struct {
+    rowid: i64 = 0,
+    payload: Payload = .{ .local = &.{}, .total = 0, .overflow = 0 },
+    size: usize,
+};
+
+fn localPayloadSize(usable: usize, kind: TreeKind, total: usize) usize {
+    const max_local = if (kind == .table) usable - 35 else (usable - 12) * 64 / 255 - 23;
+    if (total <= max_local) return total;
+    const min_local = (usable - 12) * 32 / 255 - 23;
+    const candidate = min_local + (total - min_local) % (usable - 4);
+    return if (candidate <= max_local) candidate else min_local;
+}
+
+fn parseCell(pager: *const Pager, page_type: u8, bytes: []const u8) Error!Cell {
+    var position: usize = if (page_type & 8 == 0) 4 else 0;
+    if (bytes.len <= position) return error.Corrupt;
+    if (page_type == interior_table) {
+        const rowid = record.readVarint(bytes[position..]) orelse return error.Corrupt;
+        return .{ .rowid = @bitCast(rowid.value), .size = position + rowid.len };
+    }
+    const stored_total = record.readVarint(bytes[position..]) orelse return error.Corrupt;
+    position += stored_total.len;
+    if (stored_total.value > std.math.maxInt(i32)) return error.Corrupt;
+    const total: usize = @intCast(stored_total.value);
+    var cell: Cell = .{ .size = 0 };
+    const kind: TreeKind = if (page_type == leaf_table) .table else .index;
+    if (kind == .table) {
+        const rowid = record.readVarint(bytes[position..]) orelse return error.Corrupt;
+        cell.rowid = @bitCast(rowid.value);
+        position += rowid.len;
+    }
+    const local = localPayloadSize(pager.usable_size, kind, total);
+    const has_overflow = local < total;
+    const end = position + local + @as(usize, if (has_overflow) 4 else 0);
+    if (end > bytes.len) return error.Corrupt;
+    cell.payload = .{
+        .local = bytes[position..][0..local],
+        .total = total,
+        .overflow = if (has_overflow) std.mem.readInt(u32, bytes[position + local ..][0..4], .big) else 0,
+    };
+    cell.size = @max(end, min_cell_size);
+    return cell;
+}
+
+pub fn cellAt(pager: *const Pager, page: *const Page, index: usize) Error!Cell {
+    const offset = cellOffset(page, index);
+    if (offset >= pager.usable_size) return error.Corrupt;
+    return parseCell(pager, pageType(page), page.data[offset..pager.usable_size]);
+}
+
+fn cellBytes(pager: *const Pager, page: *const Page, index: usize) Error![]const u8 {
+    const cell = try cellAt(pager, page, index);
+    const offset = cellOffset(page, index);
+    if (offset + cell.size > pager.usable_size) return error.Corrupt;
+    return page.data[offset..][0..cell.size];
+}
+
+pub fn getTreePage(pager: *Pager, number: u32) Error!*Page {
+    const page = try pager.get(number);
+    errdefer pager.release(page);
+    const is_known_type = switch (pageType(page)) {
+        interior_index, interior_table, leaf_index, leaf_table => true,
+        else => false,
+    };
+    if (!is_known_type) return error.Corrupt;
+    if (!page.is_verified) try verifyPointers(pager, page);
+    return page;
+}
+
+fn verifyPointers(pager: *const Pager, page: *Page) Error!void {
+    const pointers_end = pointerArray(page) + 2 * @as(usize, cellCount(page));
+    if (pointers_end > pager.usable_size) return error.Corrupt;
+    for (0..cellCount(page)) |i| {
+        const offset = cellOffset(page, i);
+        if (offset < pointers_end or offset + min_cell_size > pager.usable_size) return error.Corrupt;
+    }
+    page.is_verified = true;
+}
+
+fn initPage(pager: *const Pager, page: *Page, page_type: u8) void {
+    const header = headerOffset(page);
+    @memset(page.data[header..], 0);
+    page.data[header] = page_type;
+    setContentStart(page, pager.usable_size);
+}
+
+// ---- ページ内の編集 ----
+// 書き込むページには空きブロックと断片を作らず、空き領域を常に 1 か所にまとめる。
+
+fn makeWritable(pager: *Pager, page: *Page) Error!void {
+    try pager.write(page);
+    const header = headerOffset(page);
+    const has_holes = page.readInt(u16, header + 1) != 0 or page.data[header + 7] != 0;
+    if (has_holes or contentStart(page) > pager.usable_size) try defragment(pager, page);
+    if (contentStart(page) < pointerArray(page) + 2 * @as(usize, cellCount(page))) return error.Corrupt;
+}
+
+fn defragment(pager: *Pager, page: *Page) Error!void {
+    const copy = try pager.gpa.dupe(u8, page.data);
+    defer pager.gpa.free(copy);
+    const original: Page = .{ .data = copy, .number = page.number };
+    var start: usize = pager.usable_size;
+    const floor = pointerArray(page) + 2 * @as(usize, cellCount(page));
+    for (0..cellCount(page)) |i| {
+        const bytes = try cellBytes(pager, &original, i);
+        if (start < floor + bytes.len) return error.Corrupt;
+        start -= bytes.len;
+        @memcpy(page.data[start..][0..bytes.len], bytes);
+        page.writeInt(u16, pointerArray(page) + 2 * i, @intCast(start));
+    }
+    const header = headerOffset(page);
+    page.writeInt(u16, header + 1, 0);
+    page.data[header + 7] = 0;
+    setContentStart(page, start);
+}
+
+fn insertInPage(page: *Page, index: usize, bytes: []const u8) void {
+    const size = @max(bytes.len, min_cell_size);
+    const start = contentStart(page) - size;
+    @memcpy(page.data[start..][0..bytes.len], bytes);
+    @memset(page.data[start + bytes.len ..][0 .. size - bytes.len], 0);
+    setContentStart(page, start);
+    const count: usize = cellCount(page);
+    const pointers = page.data[pointerArray(page)..];
+    @memmove(pointers[2 * index + 2 ..][0 .. 2 * (count - index)], pointers[2 * index ..][0 .. 2 * (count - index)]);
+    std.mem.writeInt(u16, pointers[2 * index ..][0..2], @intCast(start), .big);
+    setCellCount(page, count + 1);
+}
+
+fn removeFromPage(pager: *Pager, page: *Page, index: usize) Error!void {
+    const offset = cellOffset(page, index);
+    const size = (try cellBytes(pager, page, index)).len;
+    const start = contentStart(page);
+    if (offset < start) return error.Corrupt;
+    @memmove(page.data[start + size ..][0 .. offset - start], page.data[start..][0 .. offset - start]);
+    setContentStart(page, start + size);
+    const count: usize = cellCount(page);
+    const pointers = page.data[pointerArray(page)..];
+    @memmove(pointers[2 * index ..][0 .. 2 * (count - index - 1)], pointers[2 * index + 2 ..][0 .. 2 * (count - index - 1)]);
+    setCellCount(page, count - 1);
+    for (0..count - 1) |i| {
+        const pointer = pointers[2 * i ..][0..2];
+        const value = std.mem.readInt(u16, pointer, .big);
+        if (value < offset) std.mem.writeInt(u16, pointer, @intCast(value + size), .big);
+    }
+}
+
+// ---- フリーリスト ----
+
+pub fn allocatePage(pager: *Pager) Error!*Page {
+    const trunk_number = try pager.headerField(.freelist_trunk);
+    if (trunk_number == 0) return pager.allocateAtEnd();
+    const trunk = try pager.get(trunk_number);
+    errdefer pager.release(trunk);
+    try pager.write(trunk);
+    try pager.setHeaderField(.freelist_count, try pager.headerField(.freelist_count) -| 1);
+    const leaf_count = trunk.readInt(u32, 4);
+    if (leaf_count == 0) {
+        try pager.setHeaderField(.freelist_trunk, trunk.readInt(u32, 0));
+        return trunk;
+    }
+    if (leaf_count > pager.usable_size / 4 - 2) return error.Corrupt;
+    const page = try pager.get(trunk.readInt(u32, 4 + 4 * leaf_count));
+    errdefer pager.release(page);
+    try pager.write(page);
+    trunk.writeInt(u32, 4, leaf_count - 1);
+    pager.release(trunk);
+    return page;
+}
+
+pub fn freePage(pager: *Pager, number: u32) Error!void {
+    pager.tree_version += 1;
+    try auto_vacuum.setPointer(pager, number, .free, 0);
+    const trunk_number = try pager.headerField(.freelist_trunk);
+    try pager.setHeaderField(.freelist_count, try pager.headerField(.freelist_count) + 1);
+    if (trunk_number != 0) {
+        const trunk = try pager.get(trunk_number);
+        defer pager.release(trunk);
+        const leaf_count = trunk.readInt(u32, 4);
+        if (leaf_count < pager.usable_size / 4 - 8) {
+            try pager.write(trunk);
+            trunk.writeInt(u32, 8 + 4 * leaf_count, number);
+            trunk.writeInt(u32, 4, leaf_count + 1);
+            return;
+        }
+    }
+    const page = try pager.get(number);
+    defer pager.release(page);
+    try pager.write(page);
+    page.writeInt(u32, 0, trunk_number);
+    page.writeInt(u32, 4, 0);
+    try pager.setHeaderField(.freelist_trunk, number);
+}
+
+// ---- オーバーフロー ----
+
+fn writeOverflow(pager: *Pager, bytes: []const u8) Error!u32 {
+    const capacity = pager.usable_size - 4;
+    var rest = bytes;
+    var first: u32 = 0;
+    var previous: ?*Page = null;
+    defer if (previous) |page| pager.release(page);
+    while (rest.len > 0) {
+        const page = try allocatePage(pager);
+        if (previous) |linked| {
+            linked.writeInt(u32, 0, page.number);
+            try auto_vacuum.setPointer(pager, page.number, .overflow, linked.number);
+            pager.release(linked);
+        } else first = page.number;
+        previous = page;
+        const n = @min(capacity, rest.len);
+        page.writeInt(u32, 0, 0);
+        @memcpy(page.data[4..][0..n], rest[0..n]);
+        rest = rest[n..];
+    }
+    return first;
+}
+
+fn freeOverflow(pager: *Pager, first: u32) Error!void {
+    var number = first;
+    var budget = pager.page_count;
+    while (number != 0) : (budget -= 1) {
+        if (budget == 0) return error.Corrupt;
+        const page = try pager.get(number);
+        const next = page.readInt(u32, 0);
+        pager.release(page);
+        try freePage(pager, number);
+        number = next;
+    }
+}
+
+pub fn readPayload(pager: *Pager, payload: Payload, buffer: []u8) Error!void {
+    @memcpy(buffer[0..payload.local.len], payload.local);
+    var rest = buffer[payload.local.len..];
+    var number = payload.overflow;
+    while (rest.len > 0) {
+        const page = try pager.get(number);
+        defer pager.release(page);
+        const n = @min(pager.usable_size - 4, rest.len);
+        @memcpy(rest[0..n], page.data[4..][0..n]);
+        rest = rest[n..];
+        number = page.readInt(u32, 0);
+    }
+}
+
+// ---- 木全体の操作 ----
+
+pub fn createTree(pager: *Pager, kind: TreeKind) Error!u32 {
+    const page = if (try pager.hasPointerMap()) try auto_vacuum.allocateRoot(pager) else try allocatePage(pager);
+    defer pager.release(page);
+    initPage(pager, page, if (kind == .table) leaf_table else leaf_index);
+    return page.number;
+}
+
+pub fn initSchemaTree(pager: *Pager) Error!void {
+    const page = try pager.get(1);
+    defer pager.release(page);
+    if (pageType(page) != 0) return;
+    try pager.write(page);
+    initPage(pager, page, leaf_table);
+}
+
+/// 空いた位置へ別の木の根を移したら、その移動前の番号を返す
+pub fn dropTree(pager: *Pager, root: u32) Error!?u32 {
+    try freeSubtree(pager, root, 0);
+    if (try pager.hasPointerMap()) return auto_vacuum.releaseRoot(pager, root);
+    try freePage(pager, root);
+    return null;
+}
+
+pub fn clearTree(pager: *Pager, root: u32) Error!void {
+    try freeSubtree(pager, root, 0);
+    const page = try pager.get(root);
+    defer pager.release(page);
+    try pager.write(page);
+    initPage(pager, page, pageType(page) | 8);
+}
+
+/// root 自身は解放しない
+fn freeSubtree(pager: *Pager, root: u32, depth: usize) Error!void {
+    if (depth > max_depth) return error.Corrupt;
+    const page = try getTreePage(pager, root);
+    defer pager.release(page);
+    for (0..cellCount(page)) |i| {
+        const cell = try cellAt(pager, page, i);
+        if (cell.payload.overflow != 0) try freeOverflow(pager, cell.payload.overflow);
+    }
+    if (isLeaf(page)) return;
+    for (0..@as(usize, cellCount(page)) + 1) |i| {
+        const child = childOfCell(page, i);
+        try freeSubtree(pager, child, depth + 1);
+        try freePage(pager, child);
+    }
+}
+
+pub fn countEntries(pager: *Pager, root: u32, depth: usize) Error!u64 {
+    if (pager.page_count == 0) return 0;
+    if (depth > max_depth) return error.Corrupt;
+    const page = try getTreePage(pager, root);
+    defer pager.release(page);
+    if (isLeaf(page)) return cellCount(page);
+    var total: u64 = if (pageType(page) == interior_index) cellCount(page) else 0;
+    for (0..@as(usize, cellCount(page)) + 1) |i| total += try countEntries(pager, childOfCell(page, i), depth + 1);
+    return total;
+}
+
+const Edit = struct {
+    start: usize = 0,
+    remove: usize = 0,
+    insert: []const []const u8 = &.{},
+
+    fn appliesInPlace(edit: Edit, pager: *Pager, page: *const Page) Error!bool {
+        var space = freeSpace(page);
+        for (edit.start..edit.start + edit.remove) |i| space += 2 + (try cellBytes(pager, page, i)).len;
+        for (edit.insert) |cell| {
+            const needed = 2 + @max(cell.len, min_cell_size);
+            if (needed > space) return false;
+            space -= needed;
+        }
+        return true;
+    }
+
+    fn apply(edit: Edit, pager: *Pager, page: *Page) Error!void {
+        for (0..edit.remove) |_| try removeFromPage(pager, page, edit.start);
+        for (edit.insert, edit.start..) |cell, i| insertInPage(page, i, cell);
+    }
+};
+
+/// バランス調整中に 1 ページへ入れるセルの範囲
+const CellRange = struct {
+    start: usize,
+    end: usize,
+    used: usize,
+};
+
+pub const SeekBias = enum { before_equal, after_equal };
+
+pub const Cursor = struct {
+    pager: *Pager,
+    root: u32,
+    kind: TreeKind,
+    keys: []const record.KeyPart = &.{},
+    depth: usize = 0,
+    pages: [max_depth]*Page = undefined,
+    indexes: [max_depth]usize = undefined,
+    state: enum { unpositioned, valid, end } = .unpositioned,
+    /// pages をたどったときの Pager.tree_version
+    tree_version: u64 = 0,
+
+    pub fn init(pager: *Pager, root: u32, kind: TreeKind, keys: []const record.KeyPart) Cursor {
+        return .{ .pager = pager, .root = root, .kind = kind, .keys = keys };
+    }
+
+    /// ページのピンを全て外す
+    pub fn reset(self: *Cursor) void {
+        while (self.depth > 0) self.popPage();
+        self.state = .unpositioned;
+    }
+
+    fn pushPage(self: *Cursor, number: u32) Error!void {
+        if (self.depth == max_depth) return error.Corrupt;
+        const page = try getTreePage(self.pager, number);
+        const expects_table = self.kind == .table;
+        if ((pageType(page) == interior_table or pageType(page) == leaf_table) != expects_table) {
+            self.pager.release(page);
+            return error.Corrupt;
+        }
+        self.pages[self.depth] = page;
+        self.indexes[self.depth] = 0;
+        self.depth += 1;
+    }
+
+    fn popPage(self: *Cursor) void {
+        self.depth -= 1;
+        self.pager.release(self.pages[self.depth]);
+    }
+
+    fn top(self: *const Cursor) *Page {
+        return self.pages[self.depth - 1];
+    }
+
+    fn topIndex(self: *Cursor) *usize {
+        return &self.indexes[self.depth - 1];
+    }
+
+    fn descendToFirst(self: *Cursor) Error!void {
+        while (!isLeaf(self.top())) try self.pushPage(childOfCell(self.top(), self.topIndex().*));
+    }
+
+    fn descendToLast(self: *Cursor) Error!void {
+        while (true) {
+            const page = self.top();
+            self.topIndex().* = cellCount(page);
+            if (isLeaf(page)) break;
+            try self.pushPage(childOfCell(page, cellCount(page)));
+        }
+    }
+
+    /// まだ 1 ページもない DB なら false
+    fn openRoot(self: *Cursor) Error!bool {
+        self.reset();
+        self.tree_version = self.pager.tree_version;
+        if (self.pager.page_count == 0) {
+            self.state = .end;
+            return false;
+        }
+        try self.pushPage(self.root);
+        return true;
+    }
+
+    pub fn first(self: *Cursor) Error!bool {
+        if (!try self.openRoot()) return false;
+        try self.descendToFirst();
+        return self.settleForward();
+    }
+
+    pub fn last(self: *Cursor) Error!bool {
+        if (self.isOnLeaf() and self.isOnRightEdge()) {
+            self.topIndex().* = cellCount(self.top());
+            return self.stepBackward();
+        }
+        if (!try self.openRoot()) return false;
+        try self.descendToLast();
+        return self.stepBackward();
+    }
+
+    /// 現在位置がページの末尾を越えていれば、次の要素まで進める
+    fn settleForward(self: *Cursor) Error!bool {
+        while (self.topIndex().* >= cellCount(self.top())) {
+            if (self.depth == 1) {
+                self.state = .end;
+                return false;
+            }
+            self.popPage();
+            if (self.topIndex().* >= cellCount(self.top())) continue;
+            if (self.kind == .index) break;
+            self.topIndex().* += 1;
+            try self.descendToFirst();
+        }
+        self.state = .valid;
+        return true;
+    }
+
+    fn stepBackward(self: *Cursor) Error!bool {
+        while (self.topIndex().* == 0) {
+            if (self.depth == 1) {
+                self.state = .end;
+                return false;
+            }
+            self.popPage();
+            if (self.topIndex().* == 0) continue;
+            if (self.kind == .index) break;
+            self.topIndex().* -= 1;
+            try self.pushPage(childOfCell(self.top(), self.topIndex().*));
+            try self.descendToLast();
+        }
+        self.topIndex().* -= 1;
+        self.state = .valid;
+        return true;
+    }
+
+    pub fn next(self: *Cursor) Error!bool {
+        if (self.state != .valid) return false;
+        self.topIndex().* += 1;
+        if (!isLeaf(self.top())) try self.descendToFirst();
+        return self.settleForward();
+    }
+
+    pub fn previous(self: *Cursor) Error!bool {
+        if (self.state != .valid) return false;
+        if (!isLeaf(self.top())) {
+            try self.pushPage(childOfCell(self.top(), self.topIndex().*));
+            try self.descendToLast();
+        }
+        return self.stepBackward();
+    }
+
+    // ---- 検索 ----
+
+    /// 前回たどった葉に今もいるか
+    fn isOnLeaf(self: *const Cursor) bool {
+        return self.depth > 0 and self.tree_version == self.pager.tree_version and isLeaf(self.top()) and cellCount(self.top()) > 0;
+    }
+
+    fn isOnRightEdge(self: *const Cursor) bool {
+        for (self.pages[0 .. self.depth - 1], self.indexes[0 .. self.depth - 1]) |page, index| {
+            if (index != cellCount(page)) return false;
+        }
+        return true;
+    }
+
+    /// rowid があるとすれば、今いる葉の中か
+    fn isWithinLeaf(self: *const Cursor, rowid: i64) Error!bool {
+        if (!self.isOnLeaf()) return false;
+        const page = self.top();
+        if (rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true)) return self.isOnRightEdge();
+        return rowid >= try rowidAt(self.pager, page, 0, true);
+    }
+
+    /// 一致する行があれば true。なければ挿入位置を指す
+    pub fn seekRowid(self: *Cursor, rowid: i64) Error!bool {
+        if (try self.isWithinLeaf(rowid)) {
+            const index = self.topIndex().*;
+            const end = @min(index + 2, cellCount(self.top()));
+            for (index..@max(index, end)) |nearby| {
+                if (try rowidAt(self.pager, self.top(), nearby, true) != rowid) continue;
+                self.topIndex().* = nearby;
+                self.state = .valid;
+                return true;
+            }
+        } else if (!try self.openRoot()) return false;
+        while (true) {
+            const page = self.top();
+            const is_leaf = isLeaf(page);
+            var low: usize = 0;
+            var high: usize = cellCount(page);
+            // 末尾への追加を速くする
+            if (high > 0 and rowid > try rowidAt(self.pager, page, high - 1, is_leaf)) low = high;
+            while (low < high) {
+                const middle = (low + high) / 2;
+                const key = try rowidAt(self.pager, page, middle, is_leaf);
+                if (key == rowid) {
+                    low = middle;
+                    if (is_leaf) {
+                        self.topIndex().* = middle;
+                        self.state = .valid;
+                        return true;
+                    }
+                    break;
+                }
+                if (key < rowid) low = middle + 1 else high = middle;
+            }
+            self.topIndex().* = low;
+            if (is_leaf) return false;
+            try self.pushPage(childOfCell(page, low));
+        }
+    }
+
+    fn rowidAt(pager: *const Pager, page: *const Page, index: usize, is_leaf: bool) Error!i64 {
+        const offset = cellOffset(page, index);
+        var bytes: []const u8 = page.data[offset..pager.usable_size];
+        if (is_leaf) {
+            const payload_size = record.readVarint(bytes) orelse return error.Corrupt;
+            bytes = bytes[payload_size.len..];
+        } else bytes = bytes[4..];
+        const rowid = record.readVarint(bytes) orelse return error.Corrupt;
+        return @bitCast(rowid.value);
+    }
+
+    /// rowid 以上の最初の行へ移動する
+    pub fn seekRowidForward(self: *Cursor, rowid: i64) Error!bool {
+        if (try self.seekRowid(rowid)) return true;
+        return self.depth > 0 and try self.settleForward();
+    }
+
+    /// rowid 以下の最後の行へ移動する
+    pub fn seekRowidBackward(self: *Cursor, rowid: i64) Error!bool {
+        if (try self.seekRowid(rowid)) return true;
+        return self.depth > 0 and try self.stepBackward();
+    }
+
+    /// key の前方一致で、等しい要素の直前または直後の境界へ移動する
+    fn seekBoundary(self: *Cursor, key: []const Value, bias: SeekBias) Error!void {
+        self.reset();
+        try self.pushPage(self.root);
+        while (true) {
+            const page = self.top();
+            var low: usize = 0;
+            var high: usize = cellCount(page);
+            while (low < high) {
+                const middle = (low + high) / 2;
+                const cell = try cellAt(self.pager, page, middle);
+                const is_before = switch (try self.compareCell(cell.payload, key)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => bias == .after_equal,
+                };
+                if (is_before) low = middle + 1 else high = middle;
+            }
+            self.topIndex().* = low;
+            if (isLeaf(page)) return;
+            try self.pushPage(childOfCell(page, low));
+        }
+    }
+
+    fn compareCell(self: *Cursor, cell_payload: Payload, key: []const Value) Error!std.math.Order {
+        if (cell_payload.overflow == 0) return record.compare(cell_payload.local, key, self.keys);
+        const full = try self.pager.gpa.alloc(u8, cell_payload.total);
+        defer self.pager.gpa.free(full);
+        try readPayload(self.pager, cell_payload, full);
+        return record.compare(full, key, self.keys);
+    }
+
+    pub fn seekKeyForward(self: *Cursor, key: []const Value, bias: SeekBias) Error!bool {
+        try self.seekBoundary(key, bias);
+        return self.settleForward();
+    }
+
+    pub fn seekKeyBackward(self: *Cursor, key: []const Value, bias: SeekBias) Error!bool {
+        try self.seekBoundary(key, bias);
+        return self.stepBackward();
+    }
+
+    /// 現在の要素が key の前方一致で等しいか
+    pub fn matchesKey(self: *Cursor, key: []const Value) Error!bool {
+        return try self.compareCurrent(key) == .eq;
+    }
+
+    pub fn compareCurrent(self: *Cursor, key: []const Value) Error!std.math.Order {
+        return self.compareCell(try self.payload(), key);
+    }
+
+    // ---- 現在の要素 ----
+
+    pub fn rowidOfCurrent(self: *Cursor) Error!i64 {
+        return rowidAt(self.pager, self.top(), self.topIndex().*, true);
+    }
+
+    pub fn payload(self: *Cursor) Error!Payload {
+        if (self.state != .valid) return error.Corrupt;
+        return (try cellAt(self.pager, self.top(), self.topIndex().*)).payload;
+    }
+
+    // ---- 変更 ----
+
+    /// 直前の seekRowid が false を返した位置に挿入する
+    pub fn insertRow(self: *Cursor, rowid: i64, bytes: []const u8) Error!void {
+        var header: [18]u8 = undefined;
+        var len = record.writeVarint(&header, bytes.len);
+        len += record.writeVarint(header[len..], @bitCast(rowid));
+        try self.insertPayload(header[0..len], bytes);
+    }
+
+    pub fn insertKey(self: *Cursor, key: []const Value, bytes: []const u8) Error!void {
+        try self.seekBoundary(key, .before_equal);
+        try self.insertKeyHere(bytes);
+    }
+
+    /// 既にある全ての要素より後ろに並ぶ key だけを渡す
+    pub fn appendKey(self: *Cursor, bytes: []const u8) Error!void {
+        if (!try self.openRoot()) return error.Corrupt;
+        try self.descendToLast();
+        try self.insertKeyHere(bytes);
+    }
+
+    fn insertKeyHere(self: *Cursor, bytes: []const u8) Error!void {
+        var header: [9]u8 = undefined;
+        const len = record.writeVarint(&header, bytes.len);
+        try self.insertPayload(header[0..len], bytes);
+    }
+
+    fn insertPayload(self: *Cursor, header: []const u8, bytes: []const u8) Error!void {
+        const gpa = self.pager.gpa;
+        const local = localPayloadSize(self.pager.usable_size, self.kind, bytes.len);
+        const has_overflow = local < bytes.len;
+        const size = header.len + local + @as(usize, if (has_overflow) 4 else 0);
+        var stack_buffer: [1024]u8 = undefined;
+        const cell = if (size <= stack_buffer.len) stack_buffer[0..size] else try gpa.alloc(u8, size);
+        defer if (size > stack_buffer.len) gpa.free(cell);
+        @memcpy(cell[0..header.len], header);
+        @memcpy(cell[header.len..][0..local], bytes[0..local]);
+        if (has_overflow) {
+            const overflow = try writeOverflow(self.pager, bytes[local..]);
+            std.mem.writeInt(u32, cell[header.len + local ..][0..4], overflow, .big);
+        }
+        const level = self.depth - 1;
+        try self.applyEdit(level, .{ .start = self.indexes[level], .insert = &.{cell} });
+        if (self.kind == .table and self.isOnLeaf()) self.state = .unpositioned else self.reset();
+    }
+
+    /// 現在の行の内容を同じ rowid のまま置き換える
+    pub fn replaceRow(self: *Cursor, rowid: i64, bytes: []const u8) Error!void {
+        const page = self.top();
+        const old = (try cellAt(self.pager, page, self.topIndex().*)).payload;
+        if (old.overflow == 0 and old.total == bytes.len) {
+            try makeWritable(self.pager, page);
+            const current = (try cellAt(self.pager, page, self.topIndex().*)).payload;
+            @memcpy(@constCast(current.local), bytes);
+            return;
+        }
+        try self.deleteCurrent();
+        _ = try self.seekRowid(rowid);
+        try self.insertRow(rowid, bytes);
+    }
+
+    pub fn deleteCurrent(self: *Cursor) Error!void {
+        const level = self.depth - 1;
+        const page = self.pages[level];
+        const index = self.indexes[level];
+        const cell = try cellAt(self.pager, page, index);
+        if (cell.payload.overflow != 0) try freeOverflow(self.pager, cell.payload.overflow);
+        if (isLeaf(page)) {
+            try self.applyEdit(level, .{ .start = index, .remove = 1 });
+        } else try self.replaceWithPredecessor(level);
+        self.reset();
+    }
+
+    /// 内部ページの要素は、左の部分木の最大要素で置き換えてから、葉の側を削除する
+    fn replaceWithPredecessor(self: *Cursor, level: usize) Error!void {
+        const gpa = self.pager.gpa;
+        const index = self.indexes[level];
+        const left_child = childOfCell(self.pages[level], index);
+        try self.pushPage(left_child);
+        try self.descendToLast();
+        if (cellCount(self.top()) == 0) return error.Corrupt;
+        const leaf_bytes = try cellBytes(self.pager, self.top(), cellCount(self.top()) - 1);
+
+        const promoted = try gpa.alloc(u8, leaf_bytes.len + 4);
+        defer gpa.free(promoted);
+        std.mem.writeInt(u32, promoted[0..4], left_child, .big);
+        @memcpy(promoted[4..], leaf_bytes);
+
+        const predecessor = try cellAt(self.pager, self.top(), cellCount(self.top()) - 1);
+        const key_bytes = try gpa.alloc(u8, predecessor.payload.total);
+        defer gpa.free(key_bytes);
+        try readPayload(self.pager, predecessor.payload, key_bytes);
+        var key: std.ArrayList(Value) = .empty;
+        defer key.deinit(gpa);
+        try record.decodeAll(gpa, key_bytes, &key);
+
+        while (self.depth - 1 > level) self.popPage();
+        try self.applyEdit(level, .{ .start = index, .remove = 1, .insert = &.{promoted} });
+
+        try self.seekBoundary(key.items, .before_equal);
+        const leaf_level = self.depth - 1;
+        try self.applyEdit(leaf_level, .{ .start = self.indexes[leaf_level], .remove = 1 });
+    }
+
+    fn applyEdit(self: *Cursor, level: usize, edit: Edit) Error!void {
+        const page = self.pages[level];
+        try makeWritable(self.pager, page);
+        if (!try edit.appliesInPlace(self.pager, page)) return self.balance(level, edit);
+        try edit.apply(self.pager, page);
+        try auto_vacuum.recordCells(self.pager, page, edit.start, edit.insert.len);
+        if (level == 0) return self.collapseRoot();
+        const is_underfull = freeSpace(page) > self.pager.usable_size * 2 / 3;
+        if (edit.remove > edit.insert.len and is_underfull) try self.balance(level, .{});
+    }
+
+    /// 子が 1 つだけになった根に、その子の内容を移して木を低くする
+    fn collapseRoot(self: *Cursor) Error!void {
+        const root = self.pages[0];
+        while (!isLeaf(root) and cellCount(root) == 0) {
+            const child = try getTreePage(self.pager, childOfCell(root, 0));
+            defer self.pager.release(child);
+            const copy = try self.pager.gpa.dupe(u8, child.data);
+            defer self.pager.gpa.free(copy);
+            const source: Page = .{ .data = copy, .number = child.number };
+            var needed = pointerArray(&source) + headerOffset(root);
+            for (0..cellCount(&source)) |i| needed += 2 + (try cellBytes(self.pager, &source, i)).len;
+            if (needed > self.pager.usable_size) return;
+            try self.copyPage(&source, root);
+            try auto_vacuum.recordPage(self.pager, root);
+            try freePage(self.pager, child.number);
+        }
+    }
+
+    fn copyPage(self: *Cursor, source: *const Page, target: *Page) Error!void {
+        initPage(self.pager, target, pageType(source));
+        for (0..cellCount(source)) |i| insertInPage(target, i, try cellBytes(self.pager, source, i));
+        if (!isLeaf(source)) setChild(target, cellCount(target), childOfCell(source, cellCount(source)));
+    }
+
+    /// 根の内容を新しい子へ移し、スタックに子の段を挟む
+    fn deepenRoot(self: *Cursor) Error!void {
+        if (self.depth == max_depth) return error.Corrupt;
+        const root = self.pages[0];
+        const child = try allocatePage(self.pager);
+        errdefer self.pager.release(child);
+        try self.copyPage(root, child);
+        // 内部ページには移動済みの区切りが残っているので、balance が書き直した後に記録する
+        if (isLeaf(child)) try auto_vacuum.recordPage(self.pager, child);
+        initPage(self.pager, root, pageType(root) & ~@as(u8, 8));
+        setChild(root, 0, child.number);
+        try auto_vacuum.recordPage(self.pager, root);
+        std.mem.copyBackwards(*Page, self.pages[1 .. self.depth + 1], self.pages[0..self.depth]);
+        std.mem.copyBackwards(usize, self.indexes[1 .. self.depth + 1], self.indexes[0..self.depth]);
+        self.pages[1] = child;
+        self.indexes[0] = 0;
+        self.depth += 1;
+    }
+
+    /// level のページに edit を適用した結果を、隣接ページを含めて詰め直す
+    fn balance(self: *Cursor, requested_level: usize, edit: Edit) Error!void {
+        self.pager.tree_version += 1;
+        var level = requested_level;
+        if (level == 0) {
+            try self.deepenRoot();
+            level = 1;
+        }
+        const page = self.pages[level];
+        const parent = self.pages[level - 1];
+        const position = self.indexes[level - 1];
+        try makeWritable(self.pager, parent);
+
+        const is_append = edit.remove == 0 and edit.insert.len == 1 and edit.start == cellCount(page) and
+            position == cellCount(parent) and pageType(page) == leaf_table and edit.start > 0;
+        if (is_append) return self.appendPage(level, edit.insert[0]);
+
+        var arena_state: std.heap.ArenaAllocator = .init(self.pager.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const first_sibling = if (position == cellCount(parent)) position -| 2 else position -| 1;
+        const last_sibling = @min(first_sibling + 2, cellCount(parent));
+        const is_leaf = isLeaf(page);
+        const keeps_dividers = pageType(page) != leaf_table;
+        const page_type = pageType(page);
+
+        var cells: std.ArrayList([]const u8) = .empty;
+        var siblings: std.ArrayList(*Page) = .empty;
+        defer for (siblings.items) |sibling| self.pager.release(sibling);
+        var right_child: u32 = 0;
+        for (first_sibling..last_sibling + 1) |i| {
+            const sibling = try getTreePage(self.pager, childOfCell(parent, i));
+            try siblings.append(arena, sibling);
+            if (pageType(sibling) != page_type) return error.Corrupt;
+            const source: Page = .{ .data = try arena.dupe(u8, sibling.data), .number = sibling.number };
+            const sibling_edit: Edit = if (i == position) edit else .{};
+            const count: usize = cellCount(&source);
+            for (0..sibling_edit.start) |j| try cells.append(arena, try cellBytes(self.pager, &source, j));
+            try cells.appendSlice(arena, sibling_edit.insert);
+            for (sibling_edit.start + sibling_edit.remove..count) |j| try cells.append(arena, try cellBytes(self.pager, &source, j));
+            if (!is_leaf) right_child = childOfCell(&source, count);
+            if (i == last_sibling or !keeps_dividers) continue;
+            const divider = try arena.dupe(u8, try cellBytes(self.pager, parent, i));
+            if (is_leaf) {
+                try cells.append(arena, divider[4..]);
+            } else {
+                std.mem.writeInt(u32, divider[0..4], right_child, .big);
+                try cells.append(arena, divider);
+            }
+        }
+
+        const ranges = try self.distribute(arena, cells.items, is_leaf, keeps_dividers);
+        while (siblings.items.len < ranges.len) {
+            const added = try allocatePage(self.pager);
+            try siblings.append(arena, added);
+        }
+        const dividers = try arena.alloc([]const u8, ranges.len - 1);
+        for (ranges, 0..) |range, i| {
+            const target = siblings.items[i];
+            try self.pager.write(target);
+            initPage(self.pager, target, page_type);
+            for (cells.items[range.start..range.end], 0..) |cell, j| insertInPage(target, j, cell);
+            const is_last = i + 1 == ranges.len;
+            if (!is_leaf) {
+                const child = if (is_last) right_child else std.mem.readInt(u32, cells.items[range.end][0..4], .big);
+                setChild(target, cellCount(target), child);
+            }
+            try auto_vacuum.recordPage(self.pager, target);
+            if (!is_last) dividers[i] = try makeDivider(self.pager, arena, target, cells.items, range.end, is_leaf, keeps_dividers);
+        }
+        const last_child = siblings.items[ranges.len - 1].number;
+        setChild(parent, last_sibling, last_child);
+        try auto_vacuum.setPointer(self.pager, last_child, .tree, parent.number);
+        for (siblings.items[ranges.len..]) |surplus| try freePage(self.pager, surplus.number);
+        self.indexes[level - 1] = first_sibling;
+        try self.applyEdit(level - 1, .{ .start = first_sibling, .remove = last_sibling - first_sibling, .insert = dividers });
+    }
+
+    fn makeDivider(pager: *const Pager, arena: Allocator, page: *const Page, cells: []const []const u8, end: usize, is_leaf: bool, keeps_dividers: bool) Error![]u8 {
+        if (!keeps_dividers) {
+            const last_cell = try parseCell(pager, leaf_table, cells[end - 1]);
+            const divider = try arena.alloc(u8, 13);
+            std.mem.writeInt(u32, divider[0..4], page.number, .big);
+            return divider[0 .. 4 + record.writeVarint(divider[4..], @bitCast(last_cell.rowid))];
+        }
+        const content = if (is_leaf) cells[end] else cells[end][4..];
+        const divider = try arena.alloc(u8, content.len + 4);
+        std.mem.writeInt(u32, divider[0..4], page.number, .big);
+        @memcpy(divider[4..], content);
+        return divider;
+    }
+
+    /// セルを必要最小限のページ数に分け、末尾のページが空きすぎないように右へ移す
+    fn distribute(self: *Cursor, arena: Allocator, cells: []const []const u8, is_leaf: bool, keeps_dividers: bool) Error![]CellRange {
+        const capacity = self.pager.usable_size - @as(usize, if (is_leaf) 8 else 12);
+        const divider_count: usize = if (keeps_dividers) 1 else 0;
+        var ranges: std.ArrayList(CellRange) = .empty;
+        var current: CellRange = .{ .start = 0, .end = 0, .used = 0 };
+        for (cells, 0..) |cell, i| {
+            const size = spaceFor(cell);
+            if (current.used + size > capacity) {
+                current.end = i;
+                try ranges.append(arena, current);
+                current = .{ .start = i + divider_count, .end = 0, .used = if (keeps_dividers) 0 else size };
+            } else current.used += size;
+        }
+        current.end = cells.len;
+        try ranges.append(arena, current);
+
+        var i = ranges.items.len - 1;
+        while (i > 0) : (i -= 1) {
+            const right = &ranges.items[i];
+            const left = &ranges.items[i - 1];
+            while (left.end > left.start + 1) {
+                const leaving = spaceFor(cells[left.end - 1]);
+                const arriving = if (keeps_dividers) spaceFor(cells[left.end]) else leaving;
+                const is_right_empty = right.end == right.start;
+                if (right.used + arriving > capacity) break;
+                if (!is_right_empty and right.used + arriving > left.used - leaving) break;
+                right.start -= 1;
+                right.used += arriving;
+                left.end -= 1;
+                left.used -= leaving;
+            }
+        }
+        return ranges.items;
+    }
+
+    fn spaceFor(cell: []const u8) usize {
+        return 2 + @max(cell.len, min_cell_size);
+    }
+
+    /// 昇順の挿入では既存ページを詰めたまま残し、新しい行だけを次のページに置く
+    fn appendPage(self: *Cursor, level: usize, cell: []const u8) Error!void {
+        const page = self.pages[level];
+        const parent = self.pages[level - 1];
+        const added = try allocatePage(self.pager);
+        defer self.pager.release(added);
+        initPage(self.pager, added, leaf_table);
+        insertInPage(added, 0, cell);
+        try auto_vacuum.recordPage(self.pager, added);
+        try auto_vacuum.setPointer(self.pager, added.number, .tree, parent.number);
+        var divider: [13]u8 = undefined;
+        std.mem.writeInt(u32, divider[0..4], page.number, .big);
+        const last_rowid = try rowidAt(self.pager, page, cellCount(page) - 1, true);
+        const len = 4 + record.writeVarint(divider[4..], @bitCast(last_rowid));
+        const position = cellCount(parent);
+        setChild(parent, position, added.number);
+        try self.applyEdit(level - 1, .{ .start = position, .insert = &.{divider[0..len]} });
+    }
+};

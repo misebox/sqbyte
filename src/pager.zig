@@ -1,0 +1,786 @@
+const std = @import("std");
+const os = @import("os.zig");
+const Allocator = std.mem.Allocator;
+const Error = os.Error;
+
+pub const header_magic = "SQLite format 3\x00";
+const journal_magic = [8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 };
+const journal_sector_size = 512;
+const default_page_size = 4096;
+const sqlite_version_number = 3055000;
+
+const pending_byte = 0x40000000;
+const reserved_byte = pending_byte + 1;
+const shared_first = pending_byte + 2;
+const shared_size = 510;
+
+pub const HeaderField = enum(usize) {
+    change_counter = 24,
+    page_count = 28,
+    freelist_trunk = 32,
+    freelist_count = 36,
+    schema_cookie = 40,
+    schema_format = 44,
+    largest_root = 52,
+    text_encoding = 56,
+    user_version = 60,
+    is_incremental = 64,
+    application_id = 68,
+    version_valid_for = 92,
+    sqlite_version = 96,
+};
+
+pub const Page = struct {
+    data: []u8,
+    number: u32,
+    pins: u32 = 0,
+    dirty: bool = false,
+    recently_used: bool = true,
+    /// B-tree ページとしてセルの位置を検査済みか
+    is_verified: bool = false,
+    /// このページの内容を退避済みの最新セーブポイント
+    saved_in: u64 = 0,
+    hash_next: ?*Page = null,
+
+    pub fn readInt(page: *const Page, comptime T: type, offset: usize) T {
+        return std.mem.readInt(T, page.data[offset..][0..@sizeOf(T)], .big);
+    }
+
+    pub fn writeInt(page: *Page, comptime T: type, offset: usize, value: T) void {
+        std.mem.writeInt(T, page.data[offset..][0..@sizeOf(T)], value, .big);
+    }
+};
+
+const Savepoint = struct {
+    id: u64,
+    page_count: u32,
+    /// 外側も含め、取り消しで元に戻す必要がある最後のページ。途中で DB が縮むと page_count より大きい
+    last_needed: u32,
+    originals: std.AutoHashMapUnmanaged(u32, []u8) = .empty,
+};
+
+/// 値は PRAGMA auto_vacuum の番号
+pub const AutoVacuum = enum(u8) { none, full, incremental };
+
+const LockLevel = enum { none, shared, reserved, exclusive };
+
+pub const Pager = struct {
+    gpa: Allocator,
+    file: ?os.File,
+    path: [:0]const u8,
+    journal_path: [:0]const u8,
+    page_size: u32 = default_page_size,
+    usable_size: u32 = default_page_size,
+    page_count: u32 = 0,
+    file_page_count: u32 = 0,
+    lock: LockLevel = .none,
+    readers: u32 = 0,
+    in_write: bool = false,
+    change_counter: u32 = 0,
+    synchronous: bool = true,
+    busy_timeout_ms: u32 = 0,
+    cache_limit: u32 = 2000,
+    /// 新しい DB を作るときと VACUUM のときに使う。null なら変更しない
+    requested_auto_vacuum: ?AutoVacuum = null,
+    /// ページの親子関係が変わるたびに増える。カーソルが位置を使い回せるかの判定に使う
+    tree_version: u64 = 0,
+
+    buckets: []?*Page = &.{},
+    pages: std.ArrayList(*Page) = .empty,
+    clock_hand: usize = 0,
+    dirty_pages: std.ArrayList(*Page) = .empty,
+    savepoints: std.ArrayList(Savepoint) = .empty,
+    next_savepoint_id: u64 = 1,
+
+    pub fn open(gpa: Allocator, path: []const u8, create: bool) Error!Pager {
+        const is_memory = path.len == 0 or std.mem.eql(u8, path, ":memory:");
+        const owned_path = try gpa.dupeSentinel(u8, path, 0);
+        errdefer gpa.free(owned_path);
+        const journal_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-journal" }, 0);
+        errdefer gpa.free(journal_path);
+        return .{
+            .gpa = gpa,
+            .file = if (is_memory) null else try os.File.open(owned_path, create),
+            .path = owned_path,
+            .journal_path = journal_path,
+        };
+    }
+
+    pub fn close(self: *Pager) void {
+        if (self.in_write) self.rollback();
+        self.dropAllPages();
+        self.pages.deinit(self.gpa);
+        self.gpa.free(self.buckets);
+        self.dirty_pages.deinit(self.gpa);
+        self.savepoints.deinit(self.gpa);
+        if (self.file) |file| file.close();
+        self.gpa.free(self.path);
+        self.gpa.free(self.journal_path);
+    }
+
+    // ---- キャッシュ ----
+
+    pub fn get(self: *Pager, number: u32) Error!*Page {
+        if (self.lookup(number)) |page| {
+            page.pins += 1;
+            page.recently_used = true;
+            return page;
+        }
+        if (number == 0 or number > self.page_count) return error.Corrupt;
+        const page = try self.addPage(number);
+        errdefer self.removePage(page);
+        if (number <= self.file_page_count) {
+            const file = self.file orelse return error.Corrupt;
+            const n = try file.read(page.data, self.pageOffset(number));
+            @memset(page.data[n..], 0);
+        } else @memset(page.data, 0);
+        page.pins = 1;
+        return page;
+    }
+
+    pub fn release(_: *Pager, page: *Page) void {
+        page.pins -= 1;
+    }
+
+    fn pageOffset(self: *const Pager, number: u32) u64 {
+        return @as(u64, number - 1) * self.page_size;
+    }
+
+    fn lookup(self: *const Pager, number: u32) ?*Page {
+        if (self.buckets.len == 0) return null;
+        var candidate = self.buckets[number & (self.buckets.len - 1)];
+        while (candidate) |page| : (candidate = page.hash_next) {
+            if (page.number == number) return page;
+        }
+        return null;
+    }
+
+    fn addPage(self: *Pager, number: u32) Error!*Page {
+        if (self.file != null and self.pages.items.len >= self.cache_limit) {
+            self.evictOne();
+            self.evictOne();
+        }
+        if (self.pages.items.len >= self.buckets.len) try self.growBuckets();
+        try self.pages.ensureUnusedCapacity(self.gpa, 1);
+        const page = try self.gpa.create(Page);
+        errdefer self.gpa.destroy(page);
+        page.* = .{ .number = number, .data = try self.gpa.alloc(u8, self.page_size) };
+        self.pages.appendAssumeCapacity(page);
+        self.linkPage(page);
+        return page;
+    }
+
+    fn linkPage(self: *Pager, page: *Page) void {
+        const bucket = &self.buckets[page.number & (self.buckets.len - 1)];
+        page.hash_next = bucket.*;
+        bucket.* = page;
+    }
+
+    fn growBuckets(self: *Pager) Error!void {
+        const grown = try self.gpa.alloc(?*Page, @max(64, self.buckets.len * 2));
+        @memset(grown, null);
+        self.gpa.free(self.buckets);
+        self.buckets = grown;
+        for (self.pages.items) |page| self.linkPage(page);
+    }
+
+    fn evictOne(self: *Pager) void {
+        const max_steps = 64;
+        for (0..max_steps) |_| {
+            if (self.pages.items.len == 0) return;
+            if (self.clock_hand >= self.pages.items.len) self.clock_hand = 0;
+            const page = self.pages.items[self.clock_hand];
+            if (page.pins == 0 and !page.dirty) {
+                if (!page.recently_used) return self.removePageAt(self.clock_hand);
+                page.recently_used = false;
+            }
+            self.clock_hand += 1;
+        }
+    }
+
+    fn removePage(self: *Pager, page: *Page) void {
+        self.removePageAt(std.mem.findScalar(*Page, self.pages.items, page).?);
+    }
+
+    fn removePageAt(self: *Pager, index: usize) void {
+        const page = self.pages.swapRemove(index);
+        var link = &self.buckets[page.number & (self.buckets.len - 1)];
+        while (link.*) |candidate| : (link = &candidate.hash_next) {
+            if (candidate == page) {
+                link.* = page.hash_next;
+                break;
+            }
+        }
+        self.gpa.free(page.data);
+        self.gpa.destroy(page);
+    }
+
+    fn dropAllPages(self: *Pager) void {
+        self.tree_version += 1;
+        for (self.pages.items) |page| {
+            self.gpa.free(page.data);
+            self.gpa.destroy(page);
+        }
+        self.pages.clearRetainingCapacity();
+        self.dirty_pages.clearRetainingCapacity();
+        @memset(self.buckets, null);
+    }
+
+    // ---- 読み取りトランザクション ----
+
+    pub fn beginRead(self: *Pager) Error!void {
+        if (self.readers == 0 and !self.in_write) try self.retryWhileBusy(enterShared);
+        self.readers += 1;
+    }
+
+    /// 続けて beginWrite を呼ぶときに使う。読み取りを始める前なら、書き込みの権利が空くまで待てる
+    pub fn beginReadForWrite(self: *Pager) Error!void {
+        if (self.readers == 0 and !self.in_write) try self.retryWhileBusy(enterReserved);
+        self.readers += 1;
+    }
+
+    pub fn endRead(self: *Pager) void {
+        self.readers -= 1;
+        self.unlockIfIdle();
+    }
+
+    fn unlockIfIdle(self: *Pager) void {
+        if (self.readers != 0 or self.in_write) return;
+        if (self.file) |file| file.lock(.none, pending_byte, shared_size + 2) catch {};
+        self.lock = .none;
+    }
+
+    fn retryWhileBusy(self: *Pager, comptime attempt: fn (*Pager) Error!void) Error!void {
+        const interval_ms = 5;
+        var waited_ms: u32 = 0;
+        while (true) {
+            attempt(self) catch |err| {
+                if (err != error.Busy or waited_ms >= self.busy_timeout_ms) return err;
+                os.sleepMs(interval_ms);
+                waited_ms += interval_ms;
+                continue;
+            };
+            return;
+        }
+    }
+
+    /// 取れなければ全てのロックを放す。持ったまま待つと、他のプロセスのコミットを止めてしまう
+    fn enterShared(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        try self.tryLockShared();
+        self.lock = .shared;
+        errdefer self.unlockIfIdle();
+        if (os.exists(self.journal_path)) try self.recoverHotJournal(file);
+        try self.loadHeader(file);
+    }
+
+    fn enterReserved(self: *Pager) Error!void {
+        try self.enterShared();
+        errdefer self.unlockIfIdle();
+        try self.tryLockReserved();
+    }
+
+    fn tryLockShared(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        try file.lock(.shared, pending_byte, 1);
+        defer file.lock(.none, pending_byte, 1) catch {};
+        try file.lock(.shared, shared_first, shared_size);
+    }
+
+    fn loadHeader(self: *Pager, file: os.File) Error!void {
+        var header: [100]u8 = undefined;
+        const n = try file.read(&header, 0);
+        if (n == 0) {
+            if (self.page_count != 0) self.dropAllPages();
+            self.page_count = 0;
+            self.file_page_count = 0;
+            return;
+        }
+        if (n < 100 or !std.mem.eql(u8, header[0..16], header_magic)) return error.NotADatabase;
+        const counter = std.mem.readInt(u32, header[24..28], .big);
+        const raw_page_size = std.mem.readInt(u16, header[16..18], .big);
+        const page_size: u32 = if (raw_page_size == 1) 65536 else raw_page_size;
+        if (page_size < 512 or !std.math.isPowerOfTwo(page_size)) return error.NotADatabase;
+        const uses_wal = header[18] == 2 or header[19] == 2;
+        const encoding = std.mem.readInt(u32, header[56..60], .big);
+        if (uses_wal or encoding > 1) return error.Unsupported;
+
+        const file_pages: u32 = @intCast(try file.size() / page_size);
+        const header_pages = std.mem.readInt(u32, header[28..32], .big);
+        const is_header_count_valid = header_pages != 0 and counter == std.mem.readInt(u32, header[92..96], .big);
+        const page_count = if (is_header_count_valid) header_pages else file_pages;
+        if (page_count > file_pages) return error.Corrupt;
+
+        if (counter != self.change_counter or page_size != self.page_size or page_count != self.page_count) {
+            self.dropAllPages();
+        }
+        self.change_counter = counter;
+        self.page_size = page_size;
+        self.usable_size = page_size - header[20];
+        if (self.usable_size < 480) return error.Corrupt;
+        self.page_count = page_count;
+        self.file_page_count = page_count;
+    }
+
+    // ---- 書き込みトランザクション ----
+
+    pub fn beginWrite(self: *Pager) Error!void {
+        if (self.in_write) return;
+        if (self.readers == 0) try self.retryWhileBusy(enterReserved) else if (self.lock == .shared) try self.tryLockReserved();
+        self.in_write = true;
+        errdefer self.rollback();
+        if (self.file == null) _ = try self.pushSavepoint();
+        if (self.page_count == 0) try self.initializeDatabase();
+    }
+
+    fn tryLockReserved(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        if (file.read_only) return error.ReadOnly;
+        try file.lock(.exclusive, reserved_byte, 1);
+        self.lock = .reserved;
+    }
+
+    fn tryLockExclusive(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        try file.lock(.exclusive, pending_byte, 1);
+        try file.lock(.exclusive, shared_first, shared_size);
+    }
+
+    fn initializeDatabase(self: *Pager) Error!void {
+        const page = try self.allocateAtEnd();
+        defer self.release(page);
+        const header = page.data[0..100];
+        @memcpy(header[0..16], header_magic);
+        page.writeInt(u16, 16, if (self.page_size == 65536) 1 else @intCast(self.page_size));
+        @memcpy(header[18..24], &[_]u8{ 1, 1, 0, 64, 32, 32 });
+        page.writeInt(u32, @intFromEnum(HeaderField.schema_format), 4);
+        page.writeInt(u32, @intFromEnum(HeaderField.text_encoding), 1);
+        const mode = self.requested_auto_vacuum orelse .none;
+        page.writeInt(u32, @intFromEnum(HeaderField.largest_root), @intFromBool(mode != .none));
+        page.writeInt(u32, @intFromEnum(HeaderField.is_incremental), @intFromBool(mode == .incremental));
+        self.usable_size = self.page_size;
+    }
+
+    pub fn allocateAtEnd(self: *Pager) Error!*Page {
+        const has_map = try self.hasPointerMap();
+        while (true) {
+            self.page_count += 1;
+            if (self.page_count == self.lockPage()) self.page_count += 1;
+            const page = try self.get(self.page_count);
+            errdefer self.release(page);
+            try self.write(page);
+            @memset(page.data, 0);
+            page.is_verified = false;
+            if (!has_map or self.mapPageOf(page.number) != page.number) return page;
+            self.release(page);
+        }
+    }
+
+    // ---- ポインタマップの配置 ----
+
+    pub fn autoVacuum(self: *Pager) Error!AutoVacuum {
+        if (!try self.hasPointerMap()) return .none;
+        return if (try self.headerField(.is_incremental) != 0) .incremental else .full;
+    }
+
+    pub fn hasPointerMap(self: *Pager) Error!bool {
+        return try self.headerField(.largest_root) != 0;
+    }
+
+    /// ロックに使うバイトがあり、データを置けないページ
+    pub fn lockPage(self: *const Pager) u32 {
+        return pending_byte / self.page_size + 1;
+    }
+
+    /// number の親を記録するページ。ページ 1 には親がないので 0
+    pub fn mapPageOf(self: *const Pager, number: u32) u32 {
+        if (number < 2) return 0;
+        const pages_per_map = self.usable_size / 5 + 1;
+        const map = (number - 2) / pages_per_map * pages_per_map + 2;
+        return if (map == self.lockPage()) map + 1 else map;
+    }
+
+    /// auto_vacuum が有効な DB で、木やオーバーフローに使えないページか
+    pub fn isReserved(self: *const Pager, number: u32) bool {
+        return number == self.lockPage() or (number >= 2 and self.mapPageOf(number) == number);
+    }
+
+    /// ページを変更する前に必ず呼ぶ。セーブポイント用に元の内容を退避する
+    pub fn write(self: *Pager, page: *Page) Error!void {
+        if (self.savepoints.lastPtr()) |savepoint| {
+            if (page.saved_in < savepoint.id) {
+                if (page.number <= savepoint.last_needed) {
+                    const entry = try savepoint.originals.getOrPut(self.gpa, page.number);
+                    if (!entry.found_existing) {
+                        errdefer savepoint.originals.removeByPtr(entry.key_ptr);
+                        entry.value_ptr.* = try self.gpa.dupe(u8, page.data);
+                    }
+                }
+                page.saved_in = savepoint.id;
+            }
+        }
+        try self.markDirty(page);
+    }
+
+    fn markDirty(self: *Pager, page: *Page) Error!void {
+        if (page.dirty) return;
+        try self.dirty_pages.append(self.gpa, page);
+        page.dirty = true;
+    }
+
+    pub fn commit(self: *Pager) Error!void {
+        if (!self.in_write) return;
+        if (self.dirty_pages.items.len != 0) {
+            try self.stampHeader();
+            if (self.file) |file| try self.commitToFile(file);
+        }
+        for (self.dirty_pages.items) |page| page.dirty = false;
+        self.dirty_pages.clearRetainingCapacity();
+        self.file_page_count = self.page_count;
+        self.finishWrite();
+    }
+
+    fn stampHeader(self: *Pager) Error!void {
+        const page = try self.get(1);
+        defer self.release(page);
+        try self.write(page);
+        const counter = self.change_counter +% 1;
+        page.writeInt(u32, @intFromEnum(HeaderField.change_counter), counter);
+        page.writeInt(u32, @intFromEnum(HeaderField.page_count), self.page_count);
+        page.writeInt(u32, @intFromEnum(HeaderField.version_valid_for), counter);
+        page.writeInt(u32, @intFromEnum(HeaderField.sqlite_version), sqlite_version_number);
+    }
+
+    fn commitToFile(self: *Pager, file: os.File) Error!void {
+        std.mem.sortUnstable(*Page, self.dirty_pages.items, {}, struct {
+            fn lessThan(_: void, a: *Page, b: *Page) bool {
+                return a.number < b.number;
+            }
+        }.lessThan);
+        try self.writeJournal(file);
+        self.retryWhileBusy(tryLockExclusive) catch |err| {
+            file.lock(.none, pending_byte, 1) catch {};
+            os.delete(self.journal_path) catch {};
+            return err;
+        };
+        self.lock = .exclusive;
+        errdefer {
+            // ジャーナルから戻せなければファイルに残し、次に開いたときに復旧する
+            self.playJournal(file) catch {};
+        }
+        for (self.dirty_pages.items) |page| {
+            if (page.number <= self.page_count) try file.write(page.data, self.pageOffset(page.number));
+        }
+        if (self.page_count < self.file_page_count) try file.truncate(self.pageOffset(self.page_count + 1));
+        if (self.synchronous) try file.sync();
+        try os.delete(self.journal_path);
+        if (self.synchronous) os.syncParentDirectory(self.path);
+        self.change_counter +%= 1;
+    }
+
+    fn writeJournal(self: *Pager, file: os.File) Error!void {
+        const journal = try os.File.open(self.journal_path, true);
+        defer journal.close();
+        if (journal.read_only) return error.CantOpen;
+        const nonce: u32 = @truncate(os.randomSeed());
+
+        var buffer: std.ArrayList(u8) = .empty;
+        defer buffer.deinit(self.gpa);
+        try buffer.resize(self.gpa, journal_sector_size);
+        @memset(buffer.items, 0);
+
+        var offset: u64 = 0;
+        var record_count: u32 = 0;
+        const flush_threshold = 256 * 1024;
+        var lowest_kept: u32 = self.page_count + 1;
+        for (self.dirty_pages.items) |page| {
+            if (page.number > self.file_page_count) break;
+            try self.appendJournalRecord(file, &buffer, page.number, nonce);
+            record_count += 1;
+            if (buffer.items.len >= flush_threshold) {
+                try journal.write(buffer.items, offset);
+                offset += buffer.items.len;
+                buffer.clearRetainingCapacity();
+            }
+        }
+        while (lowest_kept <= self.file_page_count) : (lowest_kept += 1) {
+            if (self.lookup(lowest_kept)) |page| if (page.dirty) continue;
+            try self.appendJournalRecord(file, &buffer, lowest_kept, nonce);
+            record_count += 1;
+        }
+        try journal.write(buffer.items, offset);
+
+        var header: [28]u8 = undefined;
+        @memcpy(header[0..8], &journal_magic);
+        std.mem.writeInt(u32, header[8..12], record_count, .big);
+        std.mem.writeInt(u32, header[12..16], nonce, .big);
+        std.mem.writeInt(u32, header[16..20], self.file_page_count, .big);
+        std.mem.writeInt(u32, header[20..24], journal_sector_size, .big);
+        std.mem.writeInt(u32, header[24..28], self.page_size, .big);
+        try journal.write(&header, 0);
+        if (self.synchronous) {
+            try journal.sync();
+            os.syncParentDirectory(self.path);
+        }
+    }
+
+    fn appendJournalRecord(self: *Pager, file: os.File, buffer: *std.ArrayList(u8), number: u32, nonce: u32) Error!void {
+        const record = try buffer.addManyAsSlice(self.gpa, self.page_size + 8);
+        std.mem.writeInt(u32, record[0..4], number, .big);
+        const content = record[4..][0..self.page_size];
+        const n = try file.read(content, self.pageOffset(number));
+        @memset(content[n..], 0);
+        std.mem.writeInt(u32, record[4 + self.page_size ..][0..4], journalChecksum(content, nonce), .big);
+    }
+
+    fn journalChecksum(content: []const u8, nonce: u32) u32 {
+        var sum = nonce;
+        var i = content.len - 200;
+        while (i > 0) : (i -|= 200) sum +%= content[i];
+        return sum;
+    }
+
+    fn recoverHotJournal(self: *Pager, file: os.File) Error!void {
+        if (try file.isLocked(reserved_byte, 1)) return;
+        if (file.read_only) return error.ReadOnly;
+        try self.tryLockExclusive();
+        defer {
+            file.lock(.shared, shared_first, shared_size) catch {};
+            file.lock(.none, pending_byte, 1) catch {};
+        }
+        if (os.exists(self.journal_path)) try self.playJournal(file);
+    }
+
+    fn playJournal(self: *Pager, file: os.File) Error!void {
+        const journal = try os.File.open(self.journal_path, false);
+        defer journal.close();
+        const journal_size = try journal.size();
+        var position: u64 = 0;
+        var is_first_segment = true;
+        while (position + 28 <= journal_size) {
+            var header: [28]u8 = undefined;
+            if (try journal.read(&header, position) != 28) break;
+            if (!std.mem.eql(u8, header[0..8], &journal_magic)) break;
+            const record_count = std.mem.readInt(u32, header[8..12], .big);
+            const nonce = std.mem.readInt(u32, header[12..16], .big);
+            const sector_size = std.mem.readInt(u32, header[20..24], .big);
+            const page_size = std.mem.readInt(u32, header[24..28], .big);
+            if (page_size < 512 or page_size > 65536 or !std.math.isPowerOfTwo(page_size) or sector_size < 28) break;
+            if (is_first_segment) try file.truncate(@as(u64, std.mem.readInt(u32, header[16..20], .big)) * page_size);
+            is_first_segment = false;
+            position += sector_size;
+
+            const record = try self.gpa.alloc(u8, page_size + 8);
+            defer self.gpa.free(record);
+            const is_count_unknown = record_count == 0xffffffff;
+            var remaining = record_count;
+            while (is_count_unknown or remaining > 0) : (remaining -%= 1) {
+                if (try journal.read(record, position) != record.len) break;
+                const number = std.mem.readInt(u32, record[0..4], .big);
+                const content = record[4..][0..page_size];
+                const checksum = std.mem.readInt(u32, record[4 + page_size ..][0..4], .big);
+                if (number == 0 or checksum != journalChecksum(content, nonce)) break;
+                try file.write(content, @as(u64, number - 1) * page_size);
+                position += record.len;
+            }
+            position = std.mem.alignForward(u64, position, sector_size);
+        }
+        try file.sync();
+        try os.delete(self.journal_path);
+        os.syncParentDirectory(self.path);
+    }
+
+    pub fn rollback(self: *Pager) void {
+        if (!self.in_write) return;
+        self.tree_version += 1;
+        if (self.file == null) {
+            self.rollbackToSavepoint(0);
+            for (self.dirty_pages.items) |page| page.dirty = false;
+            self.dirty_pages.clearRetainingCapacity();
+        } else {
+            while (self.dirty_pages.pop()) |page| {
+                page.dirty = false;
+                self.discard(page);
+            }
+            self.page_count = self.file_page_count;
+        }
+        self.finishWrite();
+    }
+
+    fn discard(self: *Pager, page: *Page) void {
+        if (page.pins == 0) return self.removePage(page);
+        const file = self.file orelse return;
+        const n = file.read(page.data, self.pageOffset(page.number)) catch 0;
+        @memset(page.data[n..], 0);
+    }
+
+    fn finishWrite(self: *Pager) void {
+        while (self.savepoints.pop()) |popped| {
+            var savepoint = popped;
+            self.freeOriginals(&savepoint);
+        }
+        self.in_write = false;
+        if (self.file) |file| {
+            if (self.readers > 0) {
+                file.lock(.shared, shared_first, shared_size) catch {};
+                file.lock(.none, pending_byte, 2) catch {};
+                self.lock = .shared;
+            }
+        }
+        self.unlockIfIdle();
+    }
+
+    // ---- セーブポイント ----
+
+    /// 返り値は rollbackToSavepoint / releaseSavepoint に渡す深さ
+    pub fn pushSavepoint(self: *Pager) Error!usize {
+        const outer_needed = if (self.savepoints.lastPtr()) |outer| outer.last_needed else 0;
+        try self.savepoints.append(self.gpa, .{
+            .id = self.next_savepoint_id,
+            .page_count = self.page_count,
+            .last_needed = @max(self.page_count, outer_needed),
+        });
+        self.next_savepoint_id += 1;
+        return self.savepoints.items.len - 1;
+    }
+
+    pub fn releaseSavepoint(self: *Pager, depth: usize) Error!void {
+        while (self.savepoints.items.len > depth) {
+            var inner = self.savepoints.items[self.savepoints.items.len - 1];
+            if (self.savepoints.items.len >= 2) {
+                const outer = &self.savepoints.items[self.savepoints.items.len - 2];
+                try outer.originals.ensureUnusedCapacity(self.gpa, inner.originals.count());
+                var entries = inner.originals.iterator();
+                while (entries.next()) |entry| {
+                    const is_needed = entry.key_ptr.* <= outer.last_needed and !outer.originals.contains(entry.key_ptr.*);
+                    if (!is_needed) continue;
+                    outer.originals.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+                    entry.value_ptr.* = &.{};
+                }
+            }
+            _ = self.savepoints.pop();
+            self.freeOriginals(&inner);
+        }
+    }
+
+    /// 指定した深さのセーブポイントは有効なまま残る
+    pub fn rollbackToSavepoint(self: *Pager, depth: usize) void {
+        self.tree_version += 1;
+        while (self.savepoints.items.len > depth) {
+            const savepoint = &self.savepoints.items[self.savepoints.items.len - 1];
+            var entries = savepoint.originals.iterator();
+            while (entries.next()) |entry| {
+                const page = self.lookup(entry.key_ptr.*) orelse continue;
+                @memcpy(page.data, entry.value_ptr.*);
+                page.saved_in = 0;
+            }
+            self.page_count = savepoint.page_count;
+            self.freeOriginals(savepoint);
+            if (self.savepoints.items.len == depth + 1) break;
+            _ = self.savepoints.pop();
+        }
+        const last_needed = if (self.savepoints.lastPtr()) |remaining| remaining.last_needed else self.page_count;
+        var i = self.dirty_pages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const page = self.dirty_pages.items[i];
+            if (page.number <= last_needed) continue;
+            _ = self.dirty_pages.swapRemove(i);
+            page.dirty = false;
+            if (page.pins == 0) self.removePage(page);
+        }
+    }
+
+    fn freeOriginals(self: *Pager, savepoint: *Savepoint) void {
+        var values = savepoint.originals.valueIterator();
+        while (values.next()) |original| self.gpa.free(original.*);
+        savepoint.originals.deinit(self.gpa);
+        savepoint.originals = .empty;
+    }
+
+    // ---- ヘッダー ----
+
+    pub fn headerField(self: *Pager, field: HeaderField) Error!u32 {
+        if (self.page_count == 0) return 0;
+        const page = try self.get(1);
+        defer self.release(page);
+        return page.readInt(u32, @intFromEnum(field));
+    }
+
+    pub fn setHeaderField(self: *Pager, field: HeaderField, value: u32) Error!void {
+        const page = try self.get(1);
+        defer self.release(page);
+        try self.write(page);
+        page.writeInt(u32, @intFromEnum(field), value);
+    }
+
+    /// まだページがない DB だけで使える
+    pub fn setPageSize(self: *Pager, page_size: u32) void {
+        self.dropAllPages();
+        self.page_size = page_size;
+        self.usable_size = page_size;
+    }
+
+    /// 各ページの末尾に使わない領域を残す。木を作る前だけ呼べる
+    pub fn reserveBytes(self: *Pager, size: u32) Error!void {
+        const page = try self.get(1);
+        defer self.release(page);
+        try self.write(page);
+        page.data[20] = @intCast(size);
+        self.usable_size = self.page_size - size;
+    }
+
+    /// 書き込みトランザクションの中で、全てのページを other の内容に置き換える
+    pub fn replaceContent(self: *Pager, other: *Pager) Error!void {
+        self.tree_version += 1;
+        while (self.page_count < other.page_count) self.release(try self.allocateAtEnd());
+        for (1..other.page_count + 1) |number| {
+            const source = try other.get(@intCast(number));
+            defer other.release(source);
+            const page = try self.get(@intCast(number));
+            defer self.release(page);
+            try self.write(page);
+            @memcpy(page.data, source.data);
+            page.is_verified = false;
+        }
+        self.page_count = other.page_count;
+    }
+
+    // ---- バイト列との変換 ----
+
+    pub fn serialize(self: *Pager, gpa: Allocator) Error![]u8 {
+        const bytes = try gpa.alloc(u8, @as(usize, self.page_count) * self.page_size);
+        errdefer gpa.free(bytes);
+        for (0..self.page_count) |i| {
+            const page = try self.get(@intCast(i + 1));
+            defer self.release(page);
+            @memcpy(bytes[i * self.page_size ..][0..self.page_size], page.data);
+        }
+        return bytes;
+    }
+
+    /// メモリ上の DB の内容を置き換える
+    pub fn deserialize(self: *Pager, bytes: []const u8) Error!void {
+        if (self.file != null or self.in_write or self.readers != 0) return error.Unsupported;
+        if (bytes.len < 512 or !std.mem.eql(u8, bytes[0..16], header_magic)) return error.NotADatabase;
+        const raw_page_size = std.mem.readInt(u16, bytes[16..18], .big);
+        const page_size: u32 = if (raw_page_size == 1) 65536 else raw_page_size;
+        if (page_size < 512 or !std.math.isPowerOfTwo(page_size) or bytes.len % page_size != 0) return error.NotADatabase;
+        if (page_size - bytes[20] < 480) return error.Corrupt;
+        if (std.mem.readInt(u32, bytes[56..60], .big) > 1) return error.Unsupported;
+        self.dropAllPages();
+        self.page_size = page_size;
+        self.usable_size = page_size - bytes[20];
+        self.page_count = @intCast(bytes.len / page_size);
+        self.file_page_count = 0;
+        for (0..self.page_count) |i| {
+            const page = try self.addPage(@intCast(i + 1));
+            @memcpy(page.data, bytes[i * page_size ..][0..page_size]);
+        }
+        // 取り込んだ DB はジャーナルモードが WAL でも、メモリ上では通常モードで扱う
+        const first = try self.get(1);
+        defer self.release(first);
+        first.data[18] = 1;
+        first.data[19] = 1;
+    }
+};

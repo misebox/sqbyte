@@ -1,0 +1,683 @@
+const std = @import("std");
+const aggregate = @import("aggregate.zig");
+const ast = @import("ast.zig");
+const btree = @import("btree.zig");
+const context = @import("context.zig");
+const eval = @import("eval.zig");
+const os = @import("os.zig");
+const rowmap = @import("rowmap.zig");
+const source_module = @import("source.zig");
+const value_module = @import("value.zig");
+const Collation = value_module.Collation;
+const Context = context.Context;
+const Error = os.Error;
+const Expr = ast.Expr;
+const RowMap = rowmap.RowMap;
+const Value = value_module.Value;
+
+pub const Source = source_module.Source;
+pub const ColumnInfo = source_module.ColumnInfo;
+
+// ---- 集約 ----
+
+pub const AggregateCall = struct {
+    kind: aggregate.Kind,
+    call: ast.Call,
+    result: Value = .null,
+};
+
+/// 集約関数の外で使われる列。グループを代表する行の値を覚えておく
+pub const BareColumn = struct {
+    source: *Source,
+    index: u16,
+    value: Value = .null,
+};
+
+pub const Aggregation = struct {
+    keys: []*Expr = &.{},
+    key_collations: []Collation = &.{},
+    calls: std.ArrayList(*AggregateCall) = .empty,
+    bare: std.ArrayList(*BareColumn) = .empty,
+    /// min / max が 1 つだけなら、その値を持つ行が代表になる
+    representative: ?usize = null,
+    /// 条件のない count(*) だけなら、行を読まずに数える
+    counts_whole_table: bool = false,
+    groups: std.ArrayList(*Group) = .empty,
+    position: usize = 0,
+    mark: context.Temp.Mark = .{},
+
+    const Group = struct {
+        keys: []const Value,
+        states: []aggregate.State,
+        bare: []Value,
+    };
+
+    fn addGroup(self: *Aggregation, arena: std.mem.Allocator, keys: []const Value) Error!*Group {
+        const group = try arena.create(Group);
+        group.* = .{
+            .keys = keys,
+            .states = try arena.alloc(aggregate.State, self.calls.items.len),
+            .bare = try arena.alloc(Value, self.bare.items.len),
+        };
+        @memset(group.states, .{});
+        @memset(group.bare, .null);
+        try self.groups.append(arena, group);
+        return group;
+    }
+
+    fn run(self: *Aggregation, core: *Core, ctx: *Context, arena: std.mem.Allocator) Error!void {
+        self.groups = .empty;
+        self.position = 0;
+        if (self.keys.len == 0) {
+            const group = try self.addGroup(arena, &.{});
+            if (self.counts_whole_table) {
+                const table = core.sources[0].scan.table.table;
+                const count = try btree.countEntries(&ctx.db.pager, table.root, 0);
+                for (group.states) |*state| state.count = @intCast(count);
+                return;
+            }
+            var is_first = true;
+            while (try core.nextCombination(ctx)) : (is_first = false) {
+                try self.stepGroup(ctx, arena, group, is_first);
+                if (core.stops_after_match and group.states[0].best != .null) break;
+            }
+            return;
+        }
+        var map: RowMap = .init(self.key_collations);
+        const key = try arena.alloc(Value, self.keys.len);
+        while (try core.nextCombination(ctx)) {
+            for (self.keys, key) |expr, *value| value.* = try eval.eval(ctx, expr);
+            const slot = try map.getOrPut(arena, key);
+            if (!slot.found_existing) {
+                slot.key_ptr.* = try rowmap.dupeRow(arena, key);
+                slot.value_ptr.* = @intCast(self.groups.items.len);
+                _ = try self.addGroup(arena, slot.key_ptr.*);
+            }
+            try self.stepGroup(ctx, arena, self.groups.items[slot.value_ptr.*], !slot.found_existing);
+        }
+        std.mem.sortUnstable(*Group, self.groups.items, self, lessThanByKeys);
+    }
+
+    fn lessThanByKeys(self: *Aggregation, a: *Group, b: *Group) bool {
+        for (a.keys, b.keys, self.key_collations) |x, y, collation| {
+            const order = value_module.compare(x, y, collation);
+            if (order != .eq) return order == .lt;
+        }
+        return false;
+    }
+
+    fn stepGroup(self: *Aggregation, ctx: *Context, arena: std.mem.Allocator, group: *Group, is_first: bool) Error!void {
+        var is_representative = is_first;
+        for (self.calls.items, group.states, 0..) |call, *state, i| {
+            const is_updated = try state.step(ctx, arena, call.kind, &call.call);
+            if (is_updated and i == self.representative) is_representative = true;
+        }
+        if (!is_representative) return;
+        for (self.bare.items, group.bare) |bare, *value| value.* = try (try bare.source.column(bare.index)).dupe(arena);
+    }
+
+    fn next(self: *Aggregation, ctx: *Context) Error!bool {
+        if (self.position == 0) self.mark = ctx.temp.mark() else ctx.temp.release(self.mark);
+        if (self.position == self.groups.items.len) return false;
+        const group = self.groups.items[self.position];
+        self.position += 1;
+        for (self.calls.items, group.states) |call, *state| call.result = try state.finish(ctx, call.kind);
+        for (self.bare.items, group.bare) |bare, value| bare.value = value;
+        return true;
+    }
+};
+
+// ---- 1 つの SELECT ----
+
+pub const Core = struct {
+    op: ast.CompoundOp = .none,
+    /// FROM 句での順序
+    sources: []*Source = &.{},
+    /// 実行時の入れ子の順序。先頭が最も外側
+    loops: []*Source = &.{},
+    /// どの表にも依存しない WHERE 条件
+    constant_terms: []const *Expr = &.{},
+    columns: []*Expr = &.{},
+    values: []const []*Expr = &.{},
+    is_distinct: bool = false,
+    aggregation: ?*Aggregation = null,
+    having: ?*Expr = null,
+    stops_after_match: bool = false,
+
+    is_started: bool = false,
+    value_position: usize = 0,
+    mark: context.Temp.Mark = .{},
+
+    fn open(self: *Core, ctx: *Context, arena: std.mem.Allocator) Error!void {
+        self.is_started = false;
+        self.value_position = 0;
+        self.mark = ctx.temp.mark();
+        if (self.aggregation) |aggregation| {
+            try aggregation.run(self, ctx, arena);
+            self.reset();
+            ctx.temp.release(self.mark);
+        }
+    }
+
+    fn reset(self: *Core) void {
+        for (self.loops) |source| source.reset();
+    }
+
+    /// 入れ子ループを進め、条件を満たす次の組み合わせに位置付ける
+    fn nextCombination(self: *Core, ctx: *Context) Error!bool {
+        const loops = self.loops;
+        var level: usize = 0;
+        if (self.is_started) {
+            if (loops.len == 0) return false;
+            level = loops.len - 1;
+        } else {
+            self.is_started = true;
+            for (self.constant_terms) |term| if (!try eval.isTrue(ctx, term)) return false;
+            if (loops.len == 0) return true;
+            try loops[0].open();
+        }
+        while (true) {
+            if (try loops[level].advance()) {
+                if (level + 1 == loops.len) return true;
+                level += 1;
+                try loops[level].open();
+            } else {
+                if (level == 0) return false;
+                level -= 1;
+            }
+        }
+    }
+
+    /// 次の行へ進む。列の値はまだ計算しない
+    fn advance(self: *Core, ctx: *Context) Error!bool {
+        if (self.values.len > 0) {
+            ctx.temp.release(self.mark);
+            self.value_position += 1;
+            return self.value_position <= self.values.len;
+        }
+        while (true) {
+            const is_present = if (self.aggregation) |aggregation| try aggregation.next(ctx) else try self.nextCombination(ctx);
+            if (!is_present) return false;
+            const having = self.having orelse return true;
+            if (try eval.isTrue(ctx, having)) return true;
+        }
+    }
+
+    fn evalColumns(self: *const Core, ctx: *Context, row: []Value) Error!void {
+        const exprs = if (self.values.len > 0) self.values[self.value_position - 1] else self.columns;
+        for (exprs, row) |expr, *value| value.* = try eval.eval(ctx, expr);
+    }
+};
+
+// ---- 並べ替え ----
+
+pub const SortKey = struct {
+    /// 結果の列をそのまま使うなら、その位置
+    column: ?usize,
+    expr: ?*Expr,
+    collation: Collation,
+    is_descending: bool,
+    nulls_first: bool,
+};
+
+const SortRow = struct { keys: []const Value, values: []const Value, sequence: usize };
+
+fn compareKeys(sort_keys: []const SortKey, a: []const Value, b: []const Value) std.math.Order {
+    for (sort_keys, a, b) |key, x, y| {
+        if (x == .null or y == .null) {
+            if (x == .null and y == .null) continue;
+            return if ((x == .null) == key.nulls_first) .lt else .gt;
+        }
+        const order = value_module.compare(x, y, key.collation);
+        if (order != .eq) return if (key.is_descending) order.invert() else order;
+    }
+    return .eq;
+}
+
+fn lessThanSorted(sort_keys: []const SortKey, a: SortRow, b: SortRow) bool {
+    return switch (compareKeys(sort_keys, a.keys, b.keys)) {
+        .lt => true,
+        .gt => false,
+        .eq => a.sequence < b.sequence,
+    };
+}
+
+/// limit があれば、上位の行だけを残しながら溜める
+const Sorter = struct {
+    keys: []const SortKey,
+    limit: ?usize,
+    rows: std.ArrayList(SortRow) = .empty,
+    sequence: usize = 0,
+    /// これ以上の行は結果に入らない
+    cutoff: ?[]const Value = null,
+
+    const min_buffered_rows = 64;
+
+    fn add(self: *Sorter, arena: std.mem.Allocator, keys: []const Value, row: []const Value) Error!void {
+        if (self.limit == 0) return;
+        if (self.cutoff) |cutoff| if (compareKeys(self.keys, keys, cutoff) != .lt) return;
+        try self.rows.append(arena, .{
+            .keys = try rowmap.dupeRow(arena, keys),
+            .values = try rowmap.dupeRow(arena, row),
+            .sequence = self.sequence,
+        });
+        self.sequence += 1;
+        const limit = self.limit orelse return;
+        if (self.rows.items.len < @max(limit *| 2, min_buffered_rows)) return;
+        self.sort();
+        self.rows.shrinkRetainingCapacity(@min(limit, self.rows.items.len));
+        if (self.rows.items.len == limit) self.cutoff = self.rows.items[limit - 1].keys;
+    }
+
+    fn sort(self: *Sorter) void {
+        std.mem.sortUnstable(SortRow, self.rows.items, self.keys, lessThanSorted);
+    }
+};
+
+// ---- 再帰 CTE ----
+
+pub const Recursion = struct {
+    initial: *Query,
+    step: *Query,
+    is_distinct: bool,
+    /// 再帰側の FROM 句から見える行。常に 1 行
+    current: []const []const Value = &.{},
+    queue: std.ArrayList([]const Value) = .empty,
+    head: usize = 0,
+    seen: RowMap = .init(&.{}),
+
+    fn open(self: *Recursion, query: *Query) Error!void {
+        const arena = query.storage.allocator();
+        self.queue = .empty;
+        self.head = 0;
+        self.seen = .init(query.collations);
+        try self.enqueue(query, self.initial, arena);
+    }
+
+    fn enqueue(self: *Recursion, query: *Query, rows: *Query, arena: std.mem.Allocator) Error!void {
+        const mark = query.ctx.temp.mark();
+        defer query.ctx.temp.release(mark);
+        try rows.open();
+        defer rows.reset();
+        while (try rows.next()) {
+            if (self.is_distinct and !try self.seen.insert(arena, rows.row)) continue;
+            try self.queue.append(arena, try rowmap.dupeRow(arena, rows.row));
+        }
+    }
+
+    fn next(self: *Recursion, query: *Query) Error!?[]const Value {
+        if (self.head == self.queue.items.len) return null;
+        if (query.sort_keys.len > 0) self.moveSmallestToHead(query.sort_keys);
+        const row = self.queue.items[self.head];
+        self.head += 1;
+        self.current = try query.storage.allocator().dupe([]const Value, &.{row});
+        try self.enqueue(query, self.step, query.storage.allocator());
+        return row;
+    }
+
+    fn moveSmallestToHead(self: *Recursion, sort_keys: []const SortKey) void {
+        const pending = self.queue.items[self.head..];
+        var smallest: usize = 0;
+        for (pending, 0..) |row, i| {
+            if (lessThanByColumns(sort_keys, row, pending[smallest])) smallest = i;
+        }
+        const row = pending[smallest];
+        std.mem.copyBackwards([]const Value, pending[1 .. smallest + 1], pending[0..smallest]);
+        pending[0] = row;
+    }
+};
+
+fn lessThanByColumns(sort_keys: []const SortKey, a: []const Value, b: []const Value) bool {
+    for (sort_keys) |key| {
+        const column = key.column.?;
+        const order = compareKeys(&.{key}, a[column..][0..1], b[column..][0..1]);
+        if (order != .eq) return order == .lt;
+    }
+    return false;
+}
+
+// ---- 副問い合わせの結果の再利用 ----
+
+/// 外側の行に依存しない副問い合わせは、文の実行ごとに 1 度だけ評価する
+pub const SubqueryCache = struct {
+    run: u64 = 0,
+    content: union(enum) { none, exists: bool, row: []const Value, set: Set, list: []const Value } = .none,
+
+    const Set = struct { map: RowMap, has_null: bool };
+};
+
+// ---- 問い合わせ全体 ----
+
+pub const Query = struct {
+    ctx: *Context,
+    cores: []Core = &.{},
+    columns: []ColumnInfo = &.{},
+    collations: []Collation = &.{},
+    sort_keys: []const SortKey = &.{},
+    limit: ?*Expr = null,
+    offset: ?*Expr = null,
+    recursion: ?*Recursion = null,
+    is_correlated: bool = false,
+    /// 索引の順序だけで ORDER BY を満たせる
+    is_presorted: bool = false,
+
+    /// 直前の next で得た行
+    row: []Value = &.{},
+    storage: std.heap.ArenaAllocator,
+    cache_storage: std.heap.ArenaAllocator,
+    core_position: usize = 0,
+    distinct: RowMap = .init(&.{}),
+    remaining: ?u64 = null,
+    to_skip: u64 = 0,
+    /// 並べ替えや集合演算のために溜めた行
+    buffered: ?[]const SortRow = null,
+    buffer_position: usize = 0,
+    materialized: ?[]const []const Value = null,
+    materialized_run: u64 = 0,
+
+    pub fn deinit(self: *Query) void {
+        for (self.cores) |core| {
+            for (core.sources) |source| source.deinit();
+        }
+        self.storage.deinit();
+        self.cache_storage.deinit();
+    }
+
+    /// カーソルを閉じ、ページのピンを外す
+    pub fn reset(self: *Query) void {
+        for (self.cores) |*core| core.reset();
+    }
+
+    pub fn open(self: *Query) Error!void {
+        _ = self.storage.reset(.retain_capacity);
+        self.buffered = null;
+        self.buffer_position = 0;
+        self.core_position = 0;
+        self.remaining = null;
+        self.to_skip = 0;
+        if (self.limit) |limit| {
+            const count = try self.evalLimit(limit);
+            if (count >= 0) self.remaining = @intCast(count);
+        }
+        if (self.offset) |offset| self.to_skip = @intCast(@max(0, try self.evalLimit(offset)));
+        if (self.recursion) |recursion| return recursion.open(self);
+        if (self.remaining == 0) return;
+
+        const is_union_all = for (self.cores[1..]) |core| {
+            if (core.op != .union_all) break false;
+        } else true;
+        if (!is_union_all) return self.combine();
+        if (self.sort_keys.len > 0 and !self.is_presorted) return self.sortRows();
+        try self.openCore(&self.cores[0]);
+    }
+
+    fn evalLimit(self: *Query, expr: *const Expr) Error!i64 {
+        const value = try value_module.applyAffinity(try eval.eval(self.ctx, expr), .integer, self.ctx.arena());
+        return if (value == .int) value.int else self.ctx.db.fail(error.Sql, "datatype mismatch", .{});
+    }
+
+    pub fn next(self: *Query) Error!bool {
+        while (true) {
+            if (self.remaining == 0) return false;
+            if (!try self.produce()) return false;
+            if (self.to_skip > 0) {
+                self.to_skip -= 1;
+                continue;
+            }
+            if (self.remaining) |*remaining| remaining.* -= 1;
+            return true;
+        }
+    }
+
+    fn produce(self: *Query) Error!bool {
+        if (self.buffered) |rows| {
+            if (self.buffer_position == rows.len) return false;
+            @memcpy(self.row, rows[self.buffer_position].values);
+            self.buffer_position += 1;
+            return true;
+        }
+        if (self.recursion) |recursion| {
+            const row = try recursion.next(self) orelse return false;
+            @memcpy(self.row, row);
+            return true;
+        }
+        while (true) {
+            const core = &self.cores[self.core_position];
+            if (try self.nextOfCore(core)) return true;
+            core.reset();
+            if (self.core_position + 1 == self.cores.len) return false;
+            self.core_position += 1;
+            try self.openCore(&self.cores[self.core_position]);
+        }
+    }
+
+    fn openCore(self: *Query, core: *Core) Error!void {
+        self.distinct = .init(self.collations);
+        try core.open(self.ctx, self.storage.allocator());
+    }
+
+    fn nextOfCore(self: *Query, core: *Core) Error!bool {
+        while (try core.advance(self.ctx)) {
+            try core.evalColumns(self.ctx, self.row);
+            if (!core.is_distinct or try self.distinct.insert(self.storage.allocator(), self.row)) return true;
+        }
+        return false;
+    }
+
+    fn sortRows(self: *Query) Error!void {
+        const arena = self.storage.allocator();
+        const limit: ?usize = if (self.remaining) |remaining| std.math.cast(usize, remaining +| self.to_skip) else null;
+        var sorter: Sorter = .{ .keys = self.sort_keys, .limit = limit };
+        const keys = try arena.alloc(Value, self.sort_keys.len);
+        const mark = self.ctx.temp.mark();
+        for (self.cores) |*core| {
+            try self.openCore(core);
+            while (try self.nextOfCore(core)) {
+                for (self.sort_keys, keys) |sort_key, *key| {
+                    key.* = if (sort_key.column) |column| self.row[column] else try eval.eval(self.ctx, sort_key.expr.?);
+                }
+                try sorter.add(arena, keys, self.row);
+            }
+            core.reset();
+            self.ctx.temp.release(mark);
+        }
+        sorter.sort();
+        self.buffered = sorter.rows.items;
+    }
+
+    /// UNION / INTERSECT / EXCEPT を左から順に適用する
+    fn combine(self: *Query) Error!void {
+        const arena = self.storage.allocator();
+        var rows: std.ArrayList(SortRow) = .empty;
+        const column_keys = try arena.alloc(SortKey, self.columns.len);
+        for (column_keys, self.collations, 0..) |*key, collation, i| {
+            key.* = .{ .column = i, .expr = null, .collation = collation, .is_descending = false, .nulls_first = true };
+        }
+        const mark = self.ctx.temp.mark();
+        for (self.cores) |*core| {
+            const arriving_start = rows.items.len;
+            var arriving: RowMap = .init(self.collations);
+            try self.openCore(core);
+            while (try self.nextOfCore(core)) {
+                if (core.op == .intersect or core.op == .except) {
+                    _ = try arriving.insert(arena, self.row);
+                } else {
+                    const copy = try rowmap.dupeRow(arena, self.row);
+                    try rows.append(arena, .{ .keys = copy, .values = copy, .sequence = rows.items.len });
+                }
+            }
+            core.reset();
+            self.ctx.temp.release(mark);
+            switch (core.op) {
+                .none, .union_all => {},
+                .@"union" => dedupe(&rows, column_keys),
+                .intersect, .except => {
+                    dedupe(&rows, column_keys);
+                    var kept: usize = 0;
+                    for (rows.items[0..@min(arriving_start, rows.items.len)]) |row| {
+                        if ((arriving.get(row.values) != null) != (core.op == .intersect)) continue;
+                        rows.items[kept] = row;
+                        kept += 1;
+                    }
+                    rows.shrinkRetainingCapacity(kept);
+                },
+            }
+        }
+        if (self.sort_keys.len > 0) {
+            for (rows.items, 0..) |*row, i| {
+                const keys = try arena.alloc(Value, self.sort_keys.len);
+                for (self.sort_keys, keys) |sort_key, *key| key.* = row.values[sort_key.column.?];
+                row.keys = keys;
+                row.sequence = i;
+            }
+            std.mem.sortUnstable(SortRow, rows.items, self.sort_keys, lessThanSorted);
+        }
+        self.buffered = rows.items;
+    }
+
+    fn dedupe(rows: *std.ArrayList(SortRow), column_keys: []const SortKey) void {
+        std.mem.sortUnstable(SortRow, rows.items, column_keys, lessThanSorted);
+        var kept: usize = 0;
+        for (rows.items) |row| {
+            if (kept > 0 and compareKeys(column_keys, rows.items[kept - 1].keys, row.keys) == .eq) continue;
+            rows.items[kept] = row;
+            kept += 1;
+        }
+        rows.shrinkRetainingCapacity(kept);
+    }
+
+    /// 残りの行を全てメモリに読み出す。以後の next はファイルに触れない
+    pub fn drain(self: *Query) Error!void {
+        const arena = self.storage.allocator();
+        const current = try rowmap.dupeRow(arena, self.row);
+        var rows: std.ArrayList(SortRow) = .empty;
+        while (try self.next()) {
+            try rows.append(arena, .{ .keys = &.{}, .values = try rowmap.dupeRow(arena, self.row), .sequence = 0 });
+        }
+        self.reset();
+        @memcpy(self.row, current);
+        self.remaining = null;
+        self.to_skip = 0;
+        self.buffered = rows.items;
+        self.buffer_position = 0;
+    }
+
+    /// FROM 句の副問い合わせとして、全ての行を返す
+    pub fn materialize(self: *Query) Error![]const []const Value {
+        if (self.materialized) |rows| if (!self.is_correlated and self.materialized_run == self.ctx.run) return rows;
+        _ = self.cache_storage.reset(.retain_capacity);
+        const arena = self.cache_storage.allocator();
+        var rows: std.ArrayList([]const Value) = .empty;
+        const mark = self.ctx.temp.mark();
+        defer self.ctx.temp.release(mark);
+        try self.open();
+        while (try self.next()) try rows.append(arena, try rowmap.dupeRow(arena, self.row));
+        self.reset();
+        self.materialized = rows.items;
+        self.materialized_run = self.ctx.run;
+        return rows.items;
+    }
+
+    // ---- 式の中の副問い合わせ ----
+
+    fn prepareCache(self: *Query, subquery: *ast.Subquery) Error!bool {
+        if (!self.is_correlated and subquery.cache.run == self.ctx.run) return true;
+        _ = self.cache_storage.reset(.retain_capacity);
+        subquery.cache = .{};
+        return false;
+    }
+
+    pub fn exists(self: *Query, subquery: *ast.Subquery) Error!bool {
+        if (!try self.prepareCache(subquery)) {
+            const mark = self.ctx.temp.mark();
+            defer self.ctx.temp.release(mark);
+            try self.open();
+            defer self.reset();
+            const is_found = try self.next();
+            subquery.cache = .{ .run = self.ctx.run, .content = .{ .exists = is_found } };
+        }
+        return subquery.cache.content.exists;
+    }
+
+    /// 行がなければ、全ての列が NULL の行を返す
+    pub fn firstRow(self: *Query, subquery: *ast.Subquery) Error![]const Value {
+        if (!try self.prepareCache(subquery)) {
+            const arena = self.cache_storage.allocator();
+            const mark = self.ctx.temp.mark();
+            defer self.ctx.temp.release(mark);
+            try self.open();
+            defer self.reset();
+            if (!try self.next()) @memset(self.row, .null);
+            subquery.cache = .{ .run = self.ctx.run, .content = .{ .row = try rowmap.dupeRow(arena, self.row) } };
+        }
+        return subquery.cache.content.row;
+    }
+
+    pub fn scalar(self: *Query, subquery: *ast.Subquery) Error!Value {
+        const value = (try self.firstRow(subquery))[0];
+        // 相関副問い合わせの領域は、次の評価で再利用される
+        return if (self.is_correlated) value.dupe(self.ctx.arena()) else value;
+    }
+
+    pub fn contains(self: *Query, subquery: *ast.Subquery, operand: []const Value, comparisons: []const ast.Comparison) Error!?bool {
+        if (!try self.prepareCache(subquery)) {
+            const arena = self.cache_storage.allocator();
+            const mark = self.ctx.temp.mark();
+            defer self.ctx.temp.release(mark);
+            const collations = try arena.alloc(Collation, self.columns.len);
+            for (collations, comparisons) |*collation, comparison| collation.* = comparison.collation;
+            var set: RowMap = .init(collations);
+            var has_null = false;
+            try self.open();
+            defer self.reset();
+            while (try self.next()) {
+                for (self.row, comparisons) |*value, comparison| {
+                    if (value.* == .null) has_null = true;
+                    value.* = try eval.convert(self.ctx, value.*, comparison);
+                }
+                _ = try set.insert(arena, self.row);
+            }
+            subquery.cache = .{ .run = self.ctx.run, .content = .{ .set = .{ .map = set, .has_null = has_null } } };
+        }
+        const set = &subquery.cache.content.set;
+        if (set.map.entries.count() == 0) return false;
+        var has_null = set.has_null;
+        const converted = try self.ctx.arena().alloc(Value, operand.len);
+        for (operand, converted, comparisons) |value, *target, comparison| {
+            if (value == .null) has_null = true;
+            target.* = try eval.convert(self.ctx, value, comparison);
+        }
+        const is_found = set.map.get(converted) != null;
+        if (!has_null) return is_found;
+        if (is_found and !hasNull(converted)) return true;
+        if (converted.len == 1) return null;
+        // 行の比較では、NULL 以外の列が食い違う行は「等しくない」と決まる
+        var rows = set.map.entries.keyIterator();
+        while (rows.next()) |row| {
+            const could_match = for (row.*, converted, comparisons) |x, y, comparison| {
+                if (x != .null and y != .null and value_module.compare(x, y, comparison.collation) != .eq) break false;
+            } else true;
+            if (could_match) return null;
+        }
+        return false;
+    }
+
+    fn hasNull(row: []const Value) bool {
+        for (row) |value| if (value == .null) return true;
+        return false;
+    }
+
+    pub fn columnValues(self: *Query, subquery: *ast.Subquery) Error![]const Value {
+        if (!try self.prepareCache(subquery)) {
+            const arena = self.cache_storage.allocator();
+            const mark = self.ctx.temp.mark();
+            defer self.ctx.temp.release(mark);
+            var values: std.ArrayList(Value) = .empty;
+            try self.open();
+            defer self.reset();
+            while (try self.next()) try values.append(arena, try self.row[0].dupe(arena));
+            subquery.cache = .{ .run = self.ctx.run, .content = .{ .list = values.items } };
+        }
+        return subquery.cache.content.list;
+    }
+};

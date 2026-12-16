@@ -1,0 +1,212 @@
+const std = @import("std");
+const database = @import("database.zig");
+const Database = database.Database;
+const testing = std.testing;
+
+/// 結果の行を、列は `|`、行は改行で区切った文字列にする
+fn render(db: *Database, sql: []const u8) ![]u8 {
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer output.deinit();
+    const writer = &output.writer;
+    var rest = sql;
+    while (rest.len > 0) {
+        const statement = db.prepare(rest) catch |err| {
+            try writer.print("error: {s}", .{db.errorMessage(err)});
+            return output.toOwnedSlice();
+        };
+        defer statement.deinit();
+        rest = statement.tail;
+        while (statement.step() catch |err| {
+            try writer.print("error: {s}", .{db.errorMessage(err)});
+            return output.toOwnedSlice();
+        }) {
+            if (writer.end > 0) try writer.writeByte('\n');
+            for (0..statement.columnCount()) |i| {
+                if (i > 0) try writer.writeByte('|');
+                switch (statement.column(i)) {
+                    .null => try writer.writeAll("NULL"),
+                    .int => |int| try writer.print("{d}", .{int}),
+                    .real => |real| try writer.print("{d}", .{real}),
+                    .text, .blob => |bytes| try writer.writeAll(bytes),
+                }
+            }
+        }
+    }
+    return output.toOwnedSlice();
+}
+
+fn expectSql(db: *Database, sql: []const u8, expected: []const u8) !void {
+    const actual = try render(db, sql);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "作成・追加・検索・更新・削除" {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    try expectSql(db,
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL);
+        \\INSERT INTO t(name, score) VALUES('a', 1.5), ('b', 2), ('c', NULL);
+        \\SELECT * FROM t;
+    , "1|a|1.5\n2|b|2\n3|c|NULL");
+    try expectSql(db, "UPDATE t SET score = score * 2 WHERE id < 3; SELECT score FROM t ORDER BY id DESC", "NULL\n4\n3");
+    try expectSql(db, "DELETE FROM t WHERE name = 'b'; SELECT count(*), sum(score) FROM t", "2|3");
+    try expectSql(db, "PRAGMA integrity_check", "ok");
+}
+
+/// 新しいメモリ上の DB で SQL を実行する
+fn expectFresh(sql: []const u8, expected: []const u8) !void {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    try expectSql(db, sql, expected);
+}
+
+test "結合" {
+    const setup =
+        \\CREATE TABLE a(x INTEGER PRIMARY KEY, n); INSERT INTO a VALUES(1, 'p'), (2, 'q'), (3, NULL);
+        \\CREATE TABLE b(y, n); INSERT INTO b VALUES(1, 'p'), (1, 'r'), (9, 'q');
+    ;
+    try expectFresh(setup ++ "SELECT x, b.n FROM a JOIN b ON y = x ORDER BY b.n", "1|p\n1|r");
+    try expectFresh(setup ++ "SELECT x, y FROM a LEFT JOIN b ON y = x AND b.n = 'r' ORDER BY x", "1|1\n2|NULL\n3|NULL");
+    try expectFresh(setup ++ "SELECT n, x, y FROM a NATURAL JOIN b ORDER BY n", "p|1|1\nq|2|9");
+    try expectFresh(setup ++ "SELECT count(*) FROM a, b, a AS c WHERE c.x = a.x AND b.y = c.x", "2");
+}
+
+test "集約と並べ替え" {
+    const setup = "CREATE TABLE t(g, v); INSERT INTO t VALUES('a', 1), ('a', 3), ('b', NULL), ('b', 5), ('c', 'x');";
+    try expectFresh(setup ++ "SELECT g, count(v), sum(v), avg(v), max(v) FROM t GROUP BY g ORDER BY g", "a|2|4|2|3\nb|1|5|5|5\nc|1|0|0|x");
+    try expectFresh(setup ++ "SELECT g FROM t GROUP BY g HAVING count(v) > 1", "a");
+    try expectFresh(setup ++ "SELECT group_concat(v, '-'), count(DISTINCT g) FROM t WHERE v > 0", "1-3-5-x|3");
+    try expectFresh(setup ++ "SELECT DISTINCT g FROM t ORDER BY g DESC LIMIT 1 OFFSET 1", "b");
+    try expectFresh(setup ++ "SELECT v FROM t ORDER BY v DESC NULLS FIRST LIMIT 3", "NULL\nx\n5");
+}
+
+test "副問い合わせ・複合 SELECT・CTE" {
+    const setup = "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);";
+    try expectFresh(setup ++ "SELECT a, (SELECT sum(b) FROM t AS i WHERE i.a <= t.a) FROM t", "1|10\n2|30\n3|60");
+    try expectFresh(setup ++ "SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t WHERE b > 10) AND EXISTS(SELECT 1)", "2\n3");
+    try expectFresh(setup ++ "SELECT 4 NOT IN (SELECT a FROM t UNION ALL SELECT NULL)", "NULL");
+    try expectFresh("SELECT 2 UNION SELECT 1 UNION SELECT 2 ORDER BY 1; SELECT 1 INTERSECT SELECT 2; SELECT 1 EXCEPT SELECT 2", "1\n2\n1");
+    try expectFresh(
+        \\WITH RECURSIVE f(n, x, y) AS (SELECT 1, 0, 1 UNION ALL SELECT n + 1, y, x + y FROM f WHERE n < 50)
+        \\SELECT max(x) FROM f
+    , "7778742049");
+}
+
+test "式と型変換" {
+    try expectFresh("SELECT 7 / 2, 7 % -3, 7.0 / 2, 1 / 0, '3' + 4, typeof(9223372036854775807 + 1)", "3|1|3.5|NULL|7|real");
+    try expectFresh("SELECT NULL AND 0, NULL OR 1, NULL IS NULL, 2 IS TRUE, 'a' || 1 || NULL", "0|1|1|1|NULL");
+    try expectFresh("SELECT 'ABC' LIKE 'a_c', 'abc' GLOB 'a[a-c]*', '50%' LIKE '50\\%' ESCAPE '\\', CASE 2 WHEN 1 THEN 'x' ELSE 'y' END", "1|1|1|y");
+    try expectFresh("SELECT substr('héllo', -4, 2), instr('abc', 'c'), round(2.567, 2), typeof(x'00'), printf('%05.1f|%s', 3.14159, 'z')", "él|3|2.57|blob|003.1|z");
+    try expectFresh("SELECT date('2024-01-31', '+1 month'), strftime('%Y-%j', '2024-12-31'), unixepoch('1970-01-02')", "2024-03-02|2024-366|86400");
+    try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
+}
+
+test "制約と UPSERT" {
+    const setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE COLLATE NOCASE, n INT NOT NULL DEFAULT 7 CHECK(n > 0)); INSERT INTO t(k) VALUES('a');";
+    try expectFresh(setup ++ "INSERT INTO t(k) VALUES('b'), ('A')", "error: UNIQUE constraint failed: t.k");
+    try expectFresh(setup ++ "INSERT INTO t(k, n) VALUES('b', NULL)", "error: NOT NULL constraint failed: t.n");
+    try expectFresh(setup ++ "INSERT INTO t(k, n) VALUES('b', 0)", "error: CHECK constraint failed: n > 0");
+    try expectFresh(setup ++ "INSERT OR REPLACE INTO t(k, n) VALUES('A', 1); INSERT OR IGNORE INTO t(k) VALUES('a'); SELECT * FROM t", "2|A|1");
+    try expectFresh(setup ++ "INSERT INTO t(k, n) VALUES('A', 5) ON CONFLICT(k) DO UPDATE SET n = n + excluded.n RETURNING id, n", "1|12");
+    try expectFresh(setup ++ "CREATE UNIQUE INDEX p ON t(n) WHERE id > 1; INSERT INTO t(n) VALUES(7); INSERT INTO t(n) VALUES(7)", "error: UNIQUE constraint failed: t.n");
+}
+
+test "ビュー・トリガー・外部キー" {
+    try expectFresh(
+        \\CREATE TABLE t(a); CREATE TABLE log(text); CREATE VIEW v AS SELECT a * 2 AS d FROM t;
+        \\CREATE TRIGGER added AFTER INSERT ON t WHEN new.a > 1 BEGIN INSERT INTO log VALUES('+' || new.a); END;
+        \\CREATE TRIGGER through INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(new.d / 2); END;
+        \\INSERT INTO t VALUES(1), (2); INSERT INTO v VALUES(10); SELECT sum(d) FROM v; SELECT * FROM log;
+    , "16\n+2\n+5");
+    const setup =
+        \\PRAGMA foreign_keys = ON; CREATE TABLE p(id INTEGER PRIMARY KEY); INSERT INTO p VALUES(1), (2);
+        \\CREATE TABLE c(p REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL); INSERT INTO c VALUES(1), (2);
+    ;
+    try expectFresh(setup ++ "DELETE FROM p WHERE id = 1; UPDATE p SET id = 5; SELECT * FROM c", "NULL");
+    try expectFresh(setup ++ "INSERT INTO c VALUES(9)", "error: FOREIGN KEY constraint failed");
+}
+
+test "ALTER TABLE と AUTOINCREMENT" {
+    try expectFresh(
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a, b); CREATE INDEX i ON t(a);
+        \\INSERT INTO t(a) VALUES('x'), ('y'); DELETE FROM t WHERE id = 2; INSERT INTO t(a) VALUES('z');
+        \\ALTER TABLE t ADD COLUMN c DEFAULT 4; ALTER TABLE t RENAME COLUMN a TO w; ALTER TABLE t DROP COLUMN b; ALTER TABLE t RENAME TO u;
+        \\SELECT * FROM u WHERE w > 'x'; SELECT sql FROM sqlite_master WHERE name = 'i'; PRAGMA integrity_check;
+    , "3|z|4\nCREATE INDEX i ON u(w)\nok");
+}
+
+test "トランザクション" {
+    const setup = "CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES(1);";
+    try expectFresh(setup ++ "BEGIN; INSERT INTO t VALUES(2); ROLLBACK; SELECT count(*) FROM t", "1");
+    try expectFresh(setup ++ "BEGIN; INSERT INTO t VALUES(2); SAVEPOINT s; DELETE FROM t; ROLLBACK TO s; INSERT INTO t VALUES(3); COMMIT; SELECT sum(a) FROM t", "6");
+}
+
+test "インデックスを使っても使わなくても結果は同じ" {
+    const setup =
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+        \\INSERT INTO t SELECT i, i * 7 % 100, 'k' || (i % 13), i FROM n;
+    ;
+    const queries =
+        \\SELECT count(*), sum(id) FROM t WHERE a = 5 AND b > 'k3'; SELECT count(*) FROM t WHERE a BETWEEN 10 AND 20;
+        \\SELECT count(*) FROM t WHERE a IN (1, 2, 2, NULL); SELECT id FROM t ORDER BY a DESC, b DESC, id LIMIT 1;
+        \\SELECT count(*) FROM t x JOIN t y ON y.a = x.id; UPDATE t SET a = a + 1 WHERE a > 50; SELECT sum(a) FROM t; PRAGMA integrity_check;
+    ;
+    const expected = "13|19195\n330\n60\n1257\n2970\n149970\nok";
+    try expectFresh(setup ++ queries, expected);
+    try expectFresh(setup ++ "CREATE INDEX i ON t(a, b DESC);" ++ queries, expected);
+}
+
+fn temporaryPath(directory: *testing.TmpDir, buffer: []u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, ".zig-cache/tmp/{s}/test.db", .{directory.sub_path});
+}
+
+test "ファイルの VACUUM と auto_vacuum" {
+    const fill =
+        \\CREATE TABLE keep(a UNIQUE, b);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO gone SELECT i, zeroblob(6000) FROM n;
+        \\INSERT INTO keep SELECT a, zeroblob(5000) FROM gone WHERE a <= 20;
+    ;
+    for ([_][]const u8{ "full", "incremental", "none" }) |mode| {
+        var directory = testing.tmpDir(.{});
+        defer directory.cleanup();
+        var buffer: [128]u8 = undefined;
+        const path = try temporaryPath(&directory, &buffer);
+        {
+            const db = try Database.open(testing.allocator, path, .{});
+            defer db.close();
+            var setup: [64]u8 = undefined;
+            try db.exec(try std.fmt.bufPrint(&setup, "PRAGMA auto_vacuum = {s};", .{mode}));
+            try db.exec("CREATE TABLE gone(a, b);" ++ fill ++ "DROP TABLE gone;");
+            if (!std.mem.eql(u8, mode, "full")) try db.exec("PRAGMA incremental_vacuum;");
+            if (std.mem.eql(u8, mode, "none")) try db.exec("VACUUM;");
+            try testing.expect(db.pager.page_count < 60);
+        }
+        const db = try Database.open(testing.allocator, path, .{});
+        defer db.close();
+        try expectSql(db, "SELECT count(*), sum(length(b)) FROM keep; PRAGMA integrity_check; PRAGMA freelist_count", "20|100000\nok\n0");
+    }
+}
+
+test "縮めた後でもセーブポイントまで戻せる" {
+    try expectFresh(
+        \\PRAGMA auto_vacuum = incremental; CREATE TABLE t(a UNIQUE, b);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT i, zeroblob(3000) FROM n;
+        \\BEGIN; SAVEPOINT s; DELETE FROM t WHERE a % 2; PRAGMA incremental_vacuum; CREATE TABLE z AS SELECT * FROM t; ROLLBACK TO s; COMMIT;
+        \\SELECT count(*), sum(length(b)) FROM t; PRAGMA integrity_check;
+    , "200|600000\nok");
+}
+
+test "バイト列への保存と読み込み" {
+    const source = try Database.open(testing.allocator, ":memory:", .{});
+    defer source.close();
+    try source.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1), ('é')");
+    const bytes = try source.serialize(testing.allocator);
+    defer testing.allocator.free(bytes);
+    const copy = try Database.open(testing.allocator, ":memory:", .{});
+    defer copy.close();
+    try copy.deserialize(bytes);
+    try expectSql(copy, "INSERT INTO t VALUES(3); SELECT * FROM t", "1\né\n3");
+    try testing.expectError(error.NotADatabase, copy.deserialize(bytes[0..100]));
+}

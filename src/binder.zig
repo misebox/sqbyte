@@ -1,0 +1,876 @@
+const std = @import("std");
+const aggregate = @import("aggregate.zig");
+const ast = @import("ast.zig");
+const btree = @import("btree.zig");
+const eval = @import("eval.zig");
+const functions = @import("functions.zig");
+const os = @import("os.zig");
+const parser_module = @import("parser.zig");
+const planner = @import("planner.zig");
+const schema = @import("schema.zig");
+const select_module = @import("select.zig");
+const source_module = @import("source.zig");
+const value_module = @import("value.zig");
+const Context = @import("context.zig").Context;
+const Allocator = std.mem.Allocator;
+const ColumnInfo = source_module.ColumnInfo;
+const Core = select_module.Core;
+const Error = os.Error;
+const Expr = ast.Expr;
+const Query = select_module.Query;
+const Source = source_module.Source;
+const rowid_column = schema.rowid_column;
+
+/// 名前を探す範囲。1 つの SELECT に 1 つ対応する
+pub const Scope = struct {
+    parent: ?*Scope = null,
+    query: ?*Query = null,
+    sources: []*Source = &.{},
+    /// WHERE や ORDER BY から別名で参照できる結果の列
+    result: []const ast.ResultColumn = &.{},
+    aggregation: ?*select_module.Aggregation = null,
+    /// 集約後の行を対象とする式 (結果の列、HAVING、ORDER BY) を解決中か
+    is_after_grouping: bool = false,
+    is_in_aggregate: bool = false,
+    /// ORDER BY を解決中か
+    is_ordering: bool = false,
+    /// これまでに参照した sources のビット集合
+    used_mask: u64 = 0,
+};
+
+const CteScope = struct {
+    parent: ?*const CteScope,
+    tables: []const ast.CommonTable,
+    /// 解決中の再帰 CTE
+    recursion: ?struct { name: []const u8, rows: *const []const []const value_module.Value, columns: []ColumnInfo } = null,
+};
+
+pub const Binder = struct {
+    ctx: *Context,
+    arena: Allocator,
+    schema: *const schema.Schema,
+    parameters: *parser_module.Parameters,
+    scope: ?*Scope = null,
+    ctes: ?*const CteScope = null,
+    nesting: u32 = 0,
+    /// 文が読み取るテーブル
+    read_tables: std.ArrayList(*const schema.Table) = .empty,
+
+    fn create(self: *Binder, expr: Expr) Error!*Expr {
+        const node = try self.arena.create(Expr);
+        node.* = expr;
+        return node;
+    }
+
+    /// 保存された SQL の断片を解析し直す
+    pub fn parseExpression(self: *Binder, text: []const u8) Error!*Expr {
+        var parser = parser_module.Parser.init(self.arena, text, self.parameters);
+        return parser.expression() catch |err| self.ctx.parseFailure(&parser, err);
+    }
+
+    fn parseSelect(self: *Binder, text: []const u8) Error!*ast.Select {
+        var parser = parser_module.Parser.init(self.arena, text, self.parameters);
+        return parser.select() catch |err| self.ctx.parseFailure(&parser, err);
+    }
+
+    pub fn columnExpr(self: *Binder, source: *Source, index: u16) Error!*Expr {
+        return self.create(.{ .column = .{ .source = source, .index = index } });
+    }
+
+    /// 返り値は leaveWith に渡す
+    pub fn enterWith(self: *Binder, with: ?*const ast.With) Error!?*const CteScope {
+        const saved = self.ctes;
+        const definition = with orelse return saved;
+        const scope = try self.arena.create(CteScope);
+        scope.* = .{ .parent = saved, .tables = definition.tables };
+        self.ctes = scope;
+        return saved;
+    }
+
+    pub fn leaveWith(self: *Binder, saved: ?*const CteScope) void {
+        self.ctes = saved;
+    }
+
+    // ---- 名前解決 ----
+
+    const Found = struct { source_position: usize, index: u16 };
+
+    fn findInSources(self: *Binder, sources: []*Source, table: ?[]const u8, name: []const u8) Error!?Found {
+        var found: ?Found = null;
+        for (sources, 0..) |source, position| {
+            if (table) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, source.alias)) continue;
+            const index = findColumn(source, name, table != null) orelse continue;
+            if (found != null) {
+                return self.ctx.fail("ambiguous column name: {s}{s}{s}", .{ table orelse "", if (table != null) "." else "", name });
+            }
+            found = .{ .source_position = position, .index = index };
+        }
+        if (found != null or !schema.isRowidName(name)) return found;
+        for (sources, 0..) |source, position| {
+            if (table) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, source.alias)) continue;
+            if (source.scan == .rows) continue;
+            if (found != null) return self.ctx.fail("ambiguous column name: {s}", .{name});
+            found = .{ .source_position = position, .index = rowid_column };
+        }
+        return found;
+    }
+
+    fn findColumn(source: *const Source, name: []const u8, includes_hidden: bool) ?u16 {
+        for (source.columns, 0..) |column, i| {
+            if (column.is_hidden and !includes_hidden) continue;
+            if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn bindName(self: *Binder, expr: *Expr) Error!void {
+        const name = expr.name;
+        var current = self.scope;
+        while (current) |scope| : (current = scope.parent) {
+            if (try self.findInSources(scope.sources, name.table, name.column)) |found| {
+                self.markCorrelated(scope);
+                expr.* = try self.columnOf(scope, found.source_position, found.index);
+                return;
+            }
+            if (name.table != null) continue;
+            for (scope.result) |column| {
+                const alias = column.alias orelse continue;
+                if (!std.ascii.eqlIgnoreCase(alias, name.column)) continue;
+                self.markCorrelated(scope);
+                const copy = try self.copyResult(column);
+                if (scope.is_in_aggregate and containsAggregate(copy)) return self.ctx.fail("misuse of aliased aggregate {s}", .{alias});
+                expr.* = copy.*;
+                const saved = self.scope;
+                defer self.scope = saved;
+                self.scope = scope;
+                // 別名が自分自身を指すときに無限に展開しない
+                const result = scope.result;
+                defer scope.result = result;
+                scope.result = &.{};
+                return self.bind(expr);
+            }
+        }
+        if (name.table) |table| return self.ctx.fail("no such column: {s}.{s}", .{ table, name.column });
+        if (name.is_quoted) {
+            expr.* = .{ .literal = .{ .text = name.column } };
+        } else if (std.ascii.eqlIgnoreCase(name.column, "true")) {
+            expr.* = .{ .literal = .{ .int = 1 } };
+        } else if (std.ascii.eqlIgnoreCase(name.column, "false")) {
+            expr.* = .{ .literal = .{ .int = 0 } };
+        } else return self.ctx.fail("no such column: {s}", .{name.column});
+    }
+
+    fn markCorrelated(self: *Binder, resolved: *const Scope) void {
+        var current = self.scope;
+        while (current) |scope| : (current = scope.parent) {
+            if (scope == resolved) return;
+            if (scope.query) |query| query.is_correlated = true;
+        }
+    }
+
+    fn columnOf(self: *Binder, scope: *Scope, position: usize, index: u16) Error!Expr {
+        const source = scope.sources[position];
+        scope.used_mask |= @as(u64, 1) << @intCast(position);
+        if (index != rowid_column) source.columns[index].is_used = true;
+        if (!scope.is_after_grouping or scope.is_in_aggregate) return .{ .column = .{ .source = source, .index = index } };
+        return self.bareColumn(scope.aggregation.?, source, index);
+    }
+
+    fn bareColumn(self: *Binder, aggregation: *select_module.Aggregation, source: *Source, index: u16) Error!Expr {
+        const bare = for (aggregation.bare.items) |existing| {
+            if (existing.source == source and existing.index == index) break existing;
+        } else added: {
+            const added = try self.arena.create(select_module.BareColumn);
+            added.* = .{ .source = source, .index = index };
+            try aggregation.bare.append(self.arena, added);
+            break :added added;
+        };
+        return .{ .group_value = .{
+            .value = &bare.value,
+            .affinity = source.columnAffinity(index),
+            .collation = .{ .collation = source.columnCollation(index), .is_explicit = false },
+        } };
+    }
+
+    /// 結果の列を別の場所で使うための複製。元の式は解決済みかもしれないので、文字列から解析し直す
+    fn copyResult(self: *Binder, column: ast.ResultColumn) Error!*Expr {
+        switch (column.expr.*) {
+            .name, .column, .literal, .group_value => return self.create(column.expr.*),
+            else => {},
+        }
+        const count = self.parameters.count;
+        defer self.parameters.count = count;
+        self.parameters.count = column.first_parameter;
+        return self.parseExpression(column.text);
+    }
+
+    pub fn bindAll(self: *Binder, exprs: []const *Expr) Error!void {
+        for (exprs) |expr| try self.bind(expr);
+    }
+
+    pub fn bind(self: *Binder, expr: *Expr) Error!void {
+        switch (expr.*) {
+            .literal, .parameter, .group_value => {},
+            .name => try self.bindName(expr),
+            .column => |column| {
+                const scope = self.scope orelse return;
+                const position = std.mem.findScalar(*Source, scope.sources, column.source) orelse return;
+                expr.* = try self.columnOf(scope, position, column.index);
+            },
+            .unary => |unary| try self.bind(unary.operand),
+            .binary => |*binary| {
+                try self.bind(binary.left);
+                try self.bind(binary.right);
+                if (binary.op.isComparison()) binary.comparison = try self.compare(binary.left, binary.right);
+            },
+            .in_list => |*in| {
+                try self.bind(in.operand);
+                try self.bindAll(in.list);
+                if (in.operand.* == .row) return self.expandRowIn(expr);
+                in.comparison = eval.comparisonOf(eval.affinityOf(in.operand), null, eval.collationOf(in.operand), null);
+            },
+            .in_select => |*in| {
+                try self.bind(in.operand);
+                try self.bindSubquery(in.subquery);
+                const columns = in.subquery.query.?.columns;
+                const width = if (in.operand.* == .row) in.operand.row.len else 1;
+                if (columns.len != width) return self.ctx.fail("sub-select returns {d} columns - expected {d}", .{ columns.len, width });
+                const comparisons = try self.arena.alloc(ast.Comparison, width);
+                for (comparisons, columns, 0..) |*comparison, column, i| {
+                    comparison.* = eval.comparisonWithColumn(if (in.operand.* == .row) in.operand.row[i] else in.operand, column);
+                }
+                in.comparisons = comparisons;
+            },
+            .exists => |subquery| try self.bindSubquery(subquery),
+            .scalar_select => |subquery| {
+                try self.bindSubquery(subquery);
+            },
+            .case => |*case| {
+                if (case.operand) |operand| try self.bind(operand);
+                for (case.branches) |*branch| {
+                    try self.bind(branch.when);
+                    try self.bind(branch.then);
+                    if (case.operand) |operand| branch.comparison = try self.compare(operand, branch.when);
+                }
+                if (case.otherwise) |otherwise| try self.bind(otherwise);
+            },
+            .cast => |cast| try self.bind(cast.operand),
+            .collate => |collate| try self.bind(collate.operand),
+            .call => try self.bindCall(expr),
+            .row => |items| try self.bindAll(items),
+            .raise => |raise| if (raise.message) |message| try self.bind(message),
+        }
+    }
+
+    fn compare(self: *Binder, left: *const Expr, right: *const Expr) Error!ast.Comparison {
+        if (left.* == .row) {
+            const width = switch (right.*) {
+                .row => |items| items.len,
+                .scalar_select => |subquery| subquery.query.?.columns.len,
+                else => 0,
+            };
+            if (width != left.row.len) return self.ctx.fail("row value misused", .{});
+        } else for ([_]*const Expr{ left, right }) |side| {
+            if (side.* == .row) return self.ctx.fail("row value misused", .{});
+            if (side.* == .scalar_select and side.scalar_select.query.?.columns.len != 1)
+                return self.ctx.fail("sub-select returns {d} columns - expected 1", .{side.scalar_select.query.?.columns.len});
+        }
+        return eval.comparisonOf(eval.affinityOf(left), eval.affinityOf(right), eval.collationOf(left), eval.collationOf(right));
+    }
+
+    /// (a, b) IN ((1, 2), (3, 4)) を OR の連なりに直す
+    fn expandRowIn(self: *Binder, expr: *Expr) Error!void {
+        const in = expr.in_list;
+        var result: ?*Expr = null;
+        for (in.list) |item| {
+            const comparison = try self.compare(in.operand, item);
+            const equal = try self.create(.{ .binary = .{ .op = .equal, .left = in.operand, .right = item, .comparison = comparison } });
+            result = if (result) |left| try self.create(.{ .binary = .{ .op = .@"or", .left = left, .right = equal } }) else equal;
+        }
+        const combined = result orelse return;
+        expr.* = if (in.is_negated) .{ .unary = .{ .op = .not, .operand = combined } } else combined.*;
+    }
+
+    fn bindSubquery(self: *Binder, subquery: *ast.Subquery) Error!void {
+        if (subquery.query != null) return;
+        const scope = self.scope;
+        const saved_mask = if (scope) |outer| outer.used_mask else 0;
+        if (scope) |outer| outer.used_mask = 0;
+        subquery.query = try self.compileSelect(subquery.select);
+        if (scope) |outer| {
+            subquery.outer_mask = outer.used_mask;
+            outer.used_mask |= saved_mask;
+        }
+    }
+
+    fn bindCall(self: *Binder, expr: *Expr) Error!void {
+        const call = &expr.call;
+        if (call.function != null) return self.bindAll(call.args);
+        if (aggregate.kindOf(call)) |kind| return self.bindAggregate(expr, kind);
+        if (call.filter != null) return self.ctx.fail("FILTER may not be used with non-aggregate {s}()", .{call.name});
+        switch (functions.find(call.name, call.args.len)) {
+            .found => |function| call.function = function,
+            .wrong_argument_count => return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name}),
+            .missing => return self.ctx.fail("no such function: {s}", .{call.name}),
+        }
+        if (call.is_star) return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
+        try self.bindAll(call.args);
+        for (call.args) |arg| {
+            if (arg.* == .scalar_select and arg.scalar_select.query.?.columns.len != 1) return self.ctx.fail("sub-select returns {d} columns - expected 1", .{arg.scalar_select.query.?.columns.len});
+            if (call.collation == .binary) if (eval.collationOf(arg)) |use| {
+                call.collation = use.collation;
+            };
+        }
+    }
+
+    fn bindAggregate(self: *Binder, expr: *Expr, kind: aggregate.Kind) Error!void {
+        const call = expr.call;
+        if (!aggregate.acceptsArguments(kind, &call) or (call.is_star and kind != .count))
+            return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
+        const scope = self.scope orelse return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
+        if (scope.is_ordering and scope.aggregation == null) return self.ctx.fail("misuse of aggregate: {s}()", .{call.name});
+        if (!scope.is_after_grouping or scope.is_in_aggregate) return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
+        if (call.is_distinct and call.args.len != 1) return self.ctx.fail("DISTINCT aggregates must have exactly one argument", .{});
+        scope.is_in_aggregate = true;
+        defer scope.is_in_aggregate = false;
+        const item = try self.arena.create(select_module.AggregateCall);
+        item.* = .{ .kind = kind, .call = call };
+        const query = scope.query.?;
+        const saved_mask = scope.used_mask;
+        const was_correlated = query.is_correlated;
+        scope.used_mask = 0;
+        query.is_correlated = false;
+        try self.bindAll(call.args);
+        // SQL の規則では外側の SELECT の集約になる
+        if (query.is_correlated and scope.used_mask == 0) return self.ctx.fail("aggregates of an outer query are not supported: {s}()", .{call.name});
+        scope.used_mask |= saved_mask;
+        query.is_correlated = query.is_correlated or was_correlated;
+        if (call.filter) |filter| try self.bind(filter);
+        if (call.args.len > 0) if (eval.collationOf(call.args[0])) |use| {
+            item.call.collation = use.collation;
+        };
+        try scope.aggregation.?.calls.append(self.arena, item);
+        expr.* = .{ .group_value = .{ .value = &item.result, .affinity = null, .collation = null } };
+    }
+
+    // ---- FROM ----
+
+    pub fn tableSource(self: *Binder, table: *const schema.Table, alias: []const u8) Error!*Source {
+        const columns = try self.arena.alloc(ColumnInfo, table.columns.len);
+        for (table.columns, columns) |column, *info| info.* = .{
+            .name = column.name,
+            .affinity = column.affinity,
+            .collation = column.collation,
+            .type_name = column.type_name,
+        };
+        const source = try self.arena.create(Source);
+        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .table = .{
+            .table = table,
+            .cursor = .init(&self.ctx.db.pager, table.root, .table, &.{}),
+        } } };
+        source.scan.table.row.fields = try self.arena.alloc(@typeInfo(@TypeOf(source.scan.table.row.fields)).pointer.child, table.columns.len);
+        try self.read_tables.append(self.arena, table);
+        return source;
+    }
+
+    /// NEW / OLD などの 1 行だけの表
+    pub fn rowSource(self: *Binder, table: *const schema.Table, alias: []const u8) Error!*Source {
+        const source = try self.tableSource(table, alias);
+        _ = self.read_tables.pop();
+        source.scan = .{ .row = .{ .rowid_alias = table.rowid_alias } };
+        return source;
+    }
+
+    pub fn querySource(self: *Binder, query: *Query, alias: []const u8) Error!*Source {
+        const source = try self.arena.create(Source);
+        const columns = try self.arena.dupe(ColumnInfo, query.columns);
+        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .rows = .{ .query = query } } };
+        return source;
+    }
+
+    fn bindFromItem(self: *Binder, item: ast.FromItem) Error!*Source {
+        const alias = item.alias orelse item.name;
+        if (item.select) |select| return self.querySource(try self.compileSelect(select), alias);
+
+        var current = if (item.is_qualified) null else self.ctes;
+        while (current) |ctes| : (current = ctes.parent) {
+            if (ctes.recursion) |recursion| if (std.ascii.eqlIgnoreCase(recursion.name, item.name)) {
+                const source = try self.arena.create(Source);
+                source.* = .{ .ctx = self.ctx, .alias = alias, .columns = try self.arena.dupe(ColumnInfo, recursion.columns), .scan = .{ .rows = .{ .shared = recursion.rows } } };
+                return source;
+            };
+            for (ctes.tables) |*table| {
+                if (std.ascii.eqlIgnoreCase(table.name, item.name)) return self.querySource(try self.compileCte(ctes, table), alias);
+            }
+        }
+        if (self.schema.findTable(item.name)) |table| return self.tableSource(table, alias);
+        if (self.schema.findView(item.name)) |view| return self.querySource(try self.compileView(view), alias);
+        return self.ctx.fail("no such table: {s}", .{item.name});
+    }
+
+    pub fn compileView(self: *Binder, view: *schema.View) Error!*Query {
+        if (view.is_expanding) return self.ctx.fail("view {s} is circularly defined", .{view.name});
+        view.is_expanding = true;
+        defer view.is_expanding = false;
+        const saved_scope = self.scope;
+        const saved_ctes = self.ctes;
+        defer {
+            self.scope = saved_scope;
+            self.ctes = saved_ctes;
+        }
+        self.scope = null;
+        self.ctes = null;
+        const query = try self.compileSelect(try self.parseSelect(view.select_text));
+        try self.renameColumns(query, view.name, view.columns);
+        return query;
+    }
+
+    fn renameColumns(self: *Binder, query: *Query, name: []const u8, names: []const []const u8) Error!void {
+        if (names.len == 0) return;
+        if (names.len != query.columns.len)
+            return self.ctx.fail("table {s} has {d} values for {d} columns", .{ name, query.columns.len, names.len });
+        for (query.columns, names) |*column, renamed| column.name = renamed;
+    }
+
+    fn compileCte(self: *Binder, ctes: *const CteScope, table: *const ast.CommonTable) Error!*Query {
+        const saved_ctes = self.ctes;
+        const count = self.parameters.count;
+        defer {
+            self.ctes = saved_ctes;
+            self.parameters.count = count;
+        }
+        self.parameters.count = table.first_parameter;
+        const select = try self.parseSelect(table.text);
+        self.parameters.count = count;
+
+        const is_shadowed = if (select.with) |with| for (with.tables) |inner| {
+            if (std.ascii.eqlIgnoreCase(inner.name, table.name)) break true;
+        } else false else false;
+        const first_recursive = for (select.cores, 0..) |core, i| {
+            if (!is_shadowed and referencesTable(core, table.name)) break i;
+        } else {
+            // 再帰でなければ、自分自身の名前は外側の表を指す
+            const position = (@intFromPtr(table) - @intFromPtr(ctes.tables.ptr)) / @sizeOf(ast.CommonTable);
+            const before: CteScope = .{ .parent = ctes.parent, .tables = ctes.tables[0..position] };
+            const after: CteScope = .{ .parent = &before, .tables = ctes.tables[position + 1 ..] };
+            self.ctes = &after;
+            const query = try self.compileSelect(select);
+            try self.renameColumns(query, table.name, table.columns);
+            return query;
+        };
+        self.ctes = ctes;
+        return self.compileRecursion(select, first_recursive, table);
+    }
+
+    fn referencesTable(core: ast.SelectCore, name: []const u8) bool {
+        for (core.from) |item| if (item.select == null and !item.is_qualified and std.ascii.eqlIgnoreCase(item.name, name)) return true;
+        return false;
+    }
+
+    fn compileRecursion(self: *Binder, select: *ast.Select, first_recursive: usize, table: *const ast.CommonTable) Error!*Query {
+        const op = select.cores[first_recursive].op;
+        // 再帰する SELECT は末尾にまとまり、同じ演算子でつながっていなければならない
+        const is_valid = (op == .@"union" or op == .union_all) and for (select.cores[first_recursive..]) |core| {
+            if (core.op != op or !referencesTable(core, table.name)) break false;
+        } else true;
+        if (!is_valid) return self.ctx.fail("circular reference: {s}", .{table.name});
+        const initial_select = try self.arena.create(ast.Select);
+        initial_select.* = .{ .with = select.with, .cores = select.cores[0..first_recursive] };
+        const step_select = try self.arena.create(ast.Select);
+        step_select.* = .{ .with = select.with, .cores = select.cores[first_recursive..] };
+
+        const query = try self.createQuery();
+        const recursion = try self.arena.create(select_module.Recursion);
+        step_select.cores[0].op = .none;
+        const initial = try self.compileSelect(initial_select);
+        try self.renameColumns(initial, table.name, table.columns);
+
+        const scope: CteScope = .{ .parent = self.ctes, .tables = &.{}, .recursion = .{
+            .name = table.name,
+            .rows = &recursion.current,
+            .columns = initial.columns,
+        } };
+        const saved = self.ctes;
+        self.ctes = &scope;
+        const step = try self.compileSelect(step_select);
+        self.ctes = saved;
+        if (step.columns.len != initial.columns.len) return self.compoundMismatch(op);
+
+        recursion.* = .{ .initial = initial, .step = step, .is_distinct = op == .@"union" };
+        query.recursion = recursion;
+        try self.setColumns(query, initial.columns);
+        query.is_correlated = initial.is_correlated or step.is_correlated;
+        query.sort_keys = try self.compoundSortKeys(query, select, &.{query.columns});
+        query.limit = select.limit;
+        query.offset = select.offset;
+        if (query.limit) |limit| try self.bind(limit);
+        if (query.offset) |offset| try self.bind(offset);
+        return query;
+    }
+
+    fn joinUsing(self: *Binder, scope: *Scope, position: usize, item: ast.FromItem) Error!?*Expr {
+        const right = scope.sources[position];
+        var names: std.ArrayList([]const u8) = .empty;
+        if (item.is_natural) {
+            for (right.columns) |column| {
+                for (scope.sources[0..position]) |left| {
+                    if (findColumn(left, column.name, false) == null) continue;
+                    try names.append(self.arena, column.name);
+                    break;
+                }
+            }
+        } else try names.appendSlice(self.arena, item.using);
+
+        var condition: ?*Expr = null;
+        for (names.items) |name| {
+            const right_index = findColumn(right, name, false);
+            const left_position = for (scope.sources[0..position], 0..) |left, i| {
+                if (findColumn(left, name, false) != null) break i;
+            } else null;
+            if (right_index == null or left_position == null)
+                return self.ctx.fail("cannot join using column {s} - column not present in both tables", .{name});
+            const left = scope.sources[left_position.?];
+            right.columns[right_index.?].is_hidden = true;
+            const equal = try self.create(.{ .binary = .{
+                .op = .equal,
+                .left = try self.create(.{ .column = .{ .source = left, .index = findColumn(left, name, false).? } }),
+                .right = try self.create(.{ .column = .{ .source = right, .index = right_index.? } }),
+            } });
+            condition = if (condition) |known| try self.create(.{ .binary = .{ .op = .@"and", .left = known, .right = equal } }) else equal;
+        }
+        return condition;
+    }
+
+    // ---- SELECT ----
+
+    pub fn createQuery(self: *Binder) Error!*Query {
+        const query = try self.arena.create(Query);
+        query.* = .{ .ctx = self.ctx, .storage = .init(self.ctx.gpa), .cache_storage = .init(self.ctx.gpa) };
+        try self.ctx.queries.append(self.ctx.gpa, query);
+        return query;
+    }
+
+    fn setColumns(self: *Binder, query: *Query, columns: []const ColumnInfo) Error!void {
+        query.columns = try self.arena.dupe(ColumnInfo, columns);
+        for (query.columns) |*column| column.is_hidden = false;
+        query.row = try self.arena.alloc(value_module.Value, columns.len);
+        query.collations = try self.arena.alloc(value_module.Collation, columns.len);
+        for (columns, query.collations) |column, *collation| collation.* = column.collation;
+    }
+
+    pub fn compileSelect(self: *Binder, select: *ast.Select) Error!*Query {
+        const max_nesting = 100;
+        self.nesting += 1;
+        defer self.nesting -= 1;
+        if (self.nesting > max_nesting) return self.ctx.fail("SELECT is nested too deeply or refers to itself", .{});
+        const saved_ctes = try self.enterWith(select.with);
+        defer self.leaveWith(saved_ctes);
+        const query = try self.createQuery();
+        query.cores = try self.arena.alloc(Core, select.cores.len);
+        @memset(query.cores, .{});
+        const core_columns = try self.arena.alloc([]ColumnInfo, select.cores.len);
+        for (select.cores, query.cores, core_columns, 0..) |*definition, *core, *columns, i| {
+            core.op = definition.op;
+            columns.* = try self.compileCore(query, core, definition, if (select.cores.len == 1) select else null);
+            if (i == 0) try self.setColumns(query, columns.*) else if (columns.len != query.columns.len) return self.compoundMismatch(definition.op);
+        }
+        if (select.cores.len > 1) query.sort_keys = try self.compoundSortKeys(query, select, core_columns);
+        const saved_scope = self.scope;
+        defer self.scope = saved_scope;
+        query.limit = select.limit;
+        query.offset = select.offset;
+        if (query.limit) |limit| try self.bind(limit);
+        if (query.offset) |offset| try self.bind(offset);
+        return query;
+    }
+
+    fn compoundMismatch(self: *Binder, op: ast.CompoundOp) Error {
+        const name = switch (op) {
+            .none => "VALUES",
+            .union_all => "UNION ALL",
+            .@"union" => "UNION",
+            .intersect => "INTERSECT",
+            .except => "EXCEPT",
+        };
+        return self.ctx.fail("SELECTs to the left and right of {s} do not have the same number of result columns", .{name});
+    }
+
+    /// 複合 SELECT の ORDER BY は、どれかの SELECT の結果の列に一致しなければならない
+    fn compoundSortKeys(self: *Binder, query: *Query, select: *ast.Select, core_columns: []const []ColumnInfo) Error![]select_module.SortKey {
+        const keys = try self.arena.alloc(select_module.SortKey, select.order_by.len);
+        for (select.order_by, keys, 1..) |term, *key, number| {
+            var expr = term.expr;
+            var collation: ?value_module.Collation = null;
+            if (expr.* == .collate) {
+                collation = expr.collate.collation;
+                expr = expr.collate.operand;
+            }
+            const column = try self.resultPosition(expr, query.columns.len, number) orelse column: {
+                for (core_columns) |columns| {
+                    for (columns, 0..) |column, i| {
+                        const is_named = expr.* == .name and std.ascii.eqlIgnoreCase(column.name, expr.name.column);
+                        if (is_named or std.ascii.eqlIgnoreCase(column.name, term.text)) break :column i;
+                    }
+                }
+                for (select.cores) |core| {
+                    for (core.columns, 0..) |column, i| if (std.ascii.eqlIgnoreCase(column.text, term.text)) break :column i;
+                }
+                return self.ctx.fail("{d}{s} ORDER BY term does not match any column in the result set", .{ number, ordinalSuffix(number) });
+            };
+            key.* = .{
+                .column = column,
+                .expr = null,
+                .collation = collation orelse query.collations[column],
+                .is_descending = term.is_descending,
+                .nulls_first = term.nullsComeFirst(),
+            };
+        }
+        return keys;
+    }
+
+    fn ordinalSuffix(number: usize) []const u8 {
+        return switch (number % 10) {
+            1 => if (number % 100 == 11) "th" else "st",
+            2 => if (number % 100 == 12) "th" else "nd",
+            3 => if (number % 100 == 13) "th" else "rd",
+            else => "th",
+        };
+    }
+
+    /// ORDER BY 2 のような番号指定なら、その列の位置
+    fn resultPosition(self: *Binder, term: *const Expr, count: usize, number: usize) Error!?usize {
+        const expr = if (term.* == .unary and term.unary.op == .plus) term.unary.operand else term;
+        if (expr.* != .literal or expr.literal != .int) return null;
+        const position = expr.literal.int;
+        if (position < 1 or position > count)
+            return self.ctx.fail("{d}{s} ORDER BY term out of range - should be between 1 and {d}", .{ number, ordinalSuffix(number), count });
+        return @intCast(position - 1);
+    }
+
+    /// 結果の列の情報を返す。order_select は、複合 SELECT でないときだけ渡す
+    fn compileCore(self: *Binder, query: *Query, core: *Core, definition: *ast.SelectCore, order_select: ?*ast.Select) Error![]ColumnInfo {
+        const scope = try self.arena.create(Scope);
+        scope.* = .{ .parent = self.scope, .query = query };
+        self.scope = scope;
+        defer self.scope = scope.parent;
+
+        if (definition.values.len > 0) return self.compileValues(core, definition);
+        var filters: planner.Filters = .{};
+        scope.result = definition.columns;
+        try self.compileFrom(core, scope, definition.from, &filters);
+
+        const result = try self.expandStars(scope, definition.columns);
+        scope.result = result;
+        const is_aggregate = definition.group_by.len > 0 or anyAggregate(result) or
+            (if (definition.having) |having| containsAggregate(having) else false);
+
+        if (definition.where) |where| try self.addConjuncts(scope, where, &filters.terms);
+        if (is_aggregate) {
+            const aggregation = try self.arena.create(select_module.Aggregation);
+            aggregation.* = .{};
+            core.aggregation = aggregation;
+            scope.aggregation = aggregation;
+            try self.bindGroupBy(aggregation, definition.group_by, result);
+            scope.is_after_grouping = true;
+        } else if (definition.having != null) return self.ctx.fail("HAVING clause on a non-aggregate query", .{});
+
+        const columns = try self.arena.alloc(ColumnInfo, result.len);
+        core.columns = try self.arena.alloc(*Expr, result.len);
+        for (result, columns, core.columns) |column, *info, *expr| {
+            info.* = self.describe(scope, column);
+            try self.bind(column.expr);
+            if (column.expr.* == .row) return self.ctx.fail("row value misused", .{});
+            if (column.expr.* == .scalar_select and column.expr.scalar_select.query.?.columns.len != 1)
+                return self.ctx.fail("sub-select returns {d} columns - expected 1", .{column.expr.scalar_select.query.?.columns.len});
+            info.affinity = eval.affinityOf(column.expr);
+            if (eval.collationOf(column.expr)) |use| info.collation = use.collation;
+            expr.* = column.expr;
+        }
+        if (definition.having) |having| {
+            try self.bind(having);
+            core.having = having;
+        }
+        core.is_distinct = definition.is_distinct;
+        if (core.aggregation) |aggregation| chooseRepresentative(aggregation);
+        scope.is_ordering = true;
+        if (order_select) |select| query.sort_keys = try self.sortKeys(select, result, columns);
+        try planner.plan(self.arena, query, core, &filters, order_select != null and order_select.?.limit != null);
+        return columns;
+    }
+
+    fn chooseRepresentative(aggregation: *select_module.Aggregation) void {
+        for (aggregation.calls.items, 0..) |call, i| {
+            if (call.kind == .min or call.kind == .max) aggregation.representative = i;
+        }
+    }
+
+    fn compileValues(self: *Binder, core: *Core, definition: *ast.SelectCore) Error![]ColumnInfo {
+        for (definition.values) |row| try self.bindAll(row);
+        core.values = definition.values;
+        const columns = try self.arena.alloc(ColumnInfo, definition.values[0].len);
+        for (columns, 1..) |*column, i| {
+            column.* = .{ .name = try std.fmt.allocPrint(self.arena, "column{d}", .{i}), .affinity = null };
+        }
+        return columns;
+    }
+
+    pub fn compileFrom(self: *Binder, core: *Core, scope: *Scope, items: []const ast.FromItem, filters: *planner.Filters) Error!void {
+        const max_sources = 64;
+        if (items.len > max_sources) return self.ctx.fail("at most {d} tables in a join", .{max_sources});
+        const base = scope.sources.len;
+        const sources = try self.arena.alloc(*Source, base + items.len);
+        @memcpy(sources[0..base], scope.sources);
+        // FROM 句の副問い合わせからは、同じ FROM 句の表が見えない
+        for (items, sources[base..]) |item, *source| source.* = try self.bindFromItem(item);
+        core.sources = sources;
+        for (items, base..) |item, position| {
+            // ON からは、それより左の表だけが見える
+            scope.sources = sources[0 .. position + 1];
+            const source = sources[position];
+            source.is_left = item.join == .left;
+            if (item.join != .inner) filters.fixed_positions |= @as(u64, 1) << @intCast(position);
+            const implied = if (item.is_natural or item.using.len > 0) try self.joinUsing(scope, position, item) else null;
+            var on_terms: std.ArrayList(planner.Term) = .empty;
+            const target = if (source.is_left) &on_terms else &filters.terms;
+            if (implied) |condition| try self.addConjuncts(scope, condition, target);
+            if (item.on) |condition| try self.addConjuncts(scope, condition, target);
+            if (source.is_left) try filters.on_terms.append(self.arena, .{ .position = position, .terms = on_terms.items });
+        }
+        scope.sources = sources;
+    }
+
+    /// AND で結合された条件を分解し、それぞれが依存する表を記録する
+    pub fn addConjuncts(self: *Binder, scope: *Scope, condition: *Expr, terms: *std.ArrayList(planner.Term)) Error!void {
+        if (condition.* == .binary and condition.binary.op == .@"and") {
+            try self.addConjuncts(scope, condition.binary.left, terms);
+            return self.addConjuncts(scope, condition.binary.right, terms);
+        }
+        scope.used_mask = 0;
+        try self.bind(condition);
+        try terms.append(self.arena, .{ .expr = condition, .mask = scope.used_mask });
+    }
+
+    pub fn expandStars(self: *Binder, scope: *Scope, columns: []const ast.ResultColumn) Error![]ast.ResultColumn {
+        var expanded: std.ArrayList(ast.ResultColumn) = .empty;
+        for (columns) |column| {
+            if (column.star == .none) {
+                try expanded.append(self.arena, column);
+                continue;
+            }
+            var is_found = false;
+            for (scope.sources) |source| {
+                const is_named = column.star == .table;
+                if (is_named and !std.ascii.eqlIgnoreCase(source.alias, column.star_table)) continue;
+                is_found = true;
+                for (source.columns, 0..) |info, i| {
+                    if (info.is_hidden and !is_named) continue;
+                    const expr = try self.create(.{ .column = .{ .source = source, .index = @intCast(i) } });
+                    try expanded.append(self.arena, .{ .expr = expr, .text = info.name });
+                }
+            }
+            if (is_found) continue;
+            if (column.star == .table) return self.ctx.fail("no such table: {s}", .{column.star_table});
+            return self.ctx.fail("no tables specified", .{});
+        }
+        return expanded.items;
+    }
+
+    pub fn describe(self: *Binder, scope: *Scope, column: ast.ResultColumn) ColumnInfo {
+        var info: ColumnInfo = .{ .name = column.alias orelse column.text, .affinity = null };
+        const reference: Found = switch (column.expr.*) {
+            .name => |name| (self.findInSources(scope.sources, name.table, name.column) catch null) orelse return info,
+            .column => |bound| .{
+                .source_position = std.mem.findScalar(*Source, scope.sources, bound.source) orelse return info,
+                .index = bound.index,
+            },
+            else => return info,
+        };
+        const source = scope.sources[reference.source_position];
+        const is_rowid = reference.index == rowid_column;
+        if (column.alias == null) info.name = if (is_rowid) "rowid" else source.columns[reference.index].name;
+        info.type_name = if (is_rowid) "INTEGER" else source.columns[reference.index].type_name;
+        return info;
+    }
+
+    fn bindGroupBy(self: *Binder, aggregation: *select_module.Aggregation, terms: []*Expr, result: []const ast.ResultColumn) Error!void {
+        aggregation.keys = try self.arena.alloc(*Expr, terms.len);
+        aggregation.key_collations = try self.arena.alloc(value_module.Collation, terms.len);
+        for (terms, aggregation.keys, aggregation.key_collations, 1..) |term, *key, *collation, number| {
+            key.* = term;
+            if (term.* == .literal and term.literal == .int) {
+                const position = term.literal.int;
+                if (position < 1 or position > result.len)
+                    return self.ctx.fail("{d}{s} GROUP BY term out of range - should be between 1 and {d}", .{ number, ordinalSuffix(number), result.len });
+                key.* = try self.copyResult(result[@intCast(position - 1)]);
+            }
+            if (containsAggregate(key.*)) return self.ctx.fail("aggregate functions are not allowed in the GROUP BY clause", .{});
+            try self.bind(key.*);
+            collation.* = if (eval.collationOf(key.*)) |use| use.collation else .binary;
+        }
+    }
+
+    fn sortKeys(self: *Binder, select: *ast.Select, result: []const ast.ResultColumn, columns: []const ColumnInfo) Error![]select_module.SortKey {
+        const keys = try self.arena.alloc(select_module.SortKey, select.order_by.len);
+        for (select.order_by, keys, 1..) |term, *key, number| {
+            var expr = term.expr;
+            while (expr.* == .collate) expr = expr.collate.operand;
+            key.* = .{
+                .column = try self.resultPosition(expr, result.len, number),
+                .expr = null,
+                .collation = .binary,
+                .is_descending = term.is_descending,
+                .nulls_first = term.nullsComeFirst(),
+            };
+            if (key.column == null and expr.* == .name and expr.name.table == null) {
+                for (result, 0..) |column, i| {
+                    const alias = column.alias orelse continue;
+                    if (!std.ascii.eqlIgnoreCase(alias, expr.name.column)) continue;
+                    key.column = i;
+                    break;
+                }
+            }
+            if (key.column) |position| {
+                key.collation = columns[position].collation;
+            } else {
+                try self.bind(term.expr);
+                key.expr = term.expr;
+            }
+            if (eval.collationOf(term.expr)) |use| key.collation = use.collation;
+        }
+        return keys;
+    }
+};
+
+// ---- 集約関数の検出 ----
+
+fn anyAggregate(columns: []const ast.ResultColumn) bool {
+    for (columns) |column| if (containsAggregate(column.expr)) return true;
+    return false;
+}
+
+fn anyContains(exprs: []const *Expr) bool {
+    for (exprs) |expr| if (containsAggregate(expr)) return true;
+    return false;
+}
+
+/// 副問い合わせの中は調べない
+fn containsAggregate(expr: *const Expr) bool {
+    return switch (expr.*) {
+        .unary => |unary| containsAggregate(unary.operand),
+        .binary => |binary| containsAggregate(binary.left) or containsAggregate(binary.right),
+        .in_list => |in| containsAggregate(in.operand) or anyContains(in.list),
+        .in_select => |in| containsAggregate(in.operand),
+        .case => |case| {
+            if (case.operand) |operand| if (containsAggregate(operand)) return true;
+            for (case.branches) |branch| if (containsAggregate(branch.when) or containsAggregate(branch.then)) return true;
+            return if (case.otherwise) |otherwise| containsAggregate(otherwise) else false;
+        },
+        .cast => |cast| containsAggregate(cast.operand),
+        .collate => |collate| containsAggregate(collate.operand),
+        .call => |*call| aggregate.kindOf(call) != null or anyContains(call.args),
+        // 照合順序がなければ、列ではなく解決済みの集約
+        .group_value => |group| group.collation == null,
+        .row => |items| anyContains(items),
+        else => false,
+    };
+}

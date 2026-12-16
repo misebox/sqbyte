@@ -1,0 +1,122 @@
+const std = @import("std");
+const os = @import("os.zig");
+const value_module = @import("value.zig");
+const Database = @import("database.zig").Database;
+const Action = @import("program.zig").Action;
+const Parser = @import("parser.zig").Parser;
+const Query = @import("select.zig").Query;
+const Allocator = std.mem.Allocator;
+const Error = os.Error;
+const Value = value_module.Value;
+
+/// 後に確保したものから順に解放するアリーナ。行ごとの一時値に使う
+pub const Temp = struct {
+    gpa: Allocator,
+    chunks: std.ArrayList([]u8) = .empty,
+    current: usize = 0,
+    offset: usize = 0,
+
+    pub const Mark = struct { current: usize = 0, offset: usize = 0 };
+
+    const first_chunk_size = 4096;
+
+    pub fn deinit(self: *Temp) void {
+        for (self.chunks.items) |chunk| self.gpa.free(chunk);
+        self.chunks.deinit(self.gpa);
+    }
+
+    pub fn mark(self: *const Temp) Mark {
+        return .{ .current = self.current, .offset = self.offset };
+    }
+
+    pub fn release(self: *Temp, position: Mark) void {
+        self.current = position.current;
+        self.offset = position.offset;
+    }
+
+    pub fn allocator(self: *Temp) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const self: *Temp = @ptrCast(@alignCast(context));
+        while (self.current < self.chunks.items.len) {
+            const chunk = self.chunks.items[self.current];
+            const address = alignment.forward(@intFromPtr(chunk.ptr) + self.offset);
+            const start = address - @intFromPtr(chunk.ptr);
+            if (start + len <= chunk.len) {
+                self.offset = start + len;
+                return chunk.ptr + start;
+            }
+            self.current += 1;
+            self.offset = 0;
+        }
+        const previous_size = if (self.chunks.items.len == 0) first_chunk_size / 2 else self.chunks.items[self.chunks.items.len - 1].len;
+        const size = @max(previous_size * 2, len + alignment.toByteUnits());
+        self.chunks.ensureUnusedCapacity(self.gpa, 1) catch return null;
+        self.chunks.appendAssumeCapacity(self.gpa.alloc(u8, size) catch return null);
+        return alloc(context, len, alignment, 0);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        const self: *Temp = @ptrCast(@alignCast(context));
+        if (new_len <= memory.len) return true;
+        const chunk = self.chunks.items[self.current];
+        const end = @intFromPtr(memory.ptr) + memory.len;
+        if (end != @intFromPtr(chunk.ptr) + self.offset) return false;
+        if (self.offset + new_len - memory.len > chunk.len) return false;
+        self.offset += new_len - memory.len;
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, address: usize) ?[*]u8 {
+        return if (resize(context, memory, alignment, new_len, address)) memory.ptr else null;
+    }
+
+    fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
+/// 1 つの文を実行している間の状態
+pub const Context = struct {
+    db: *Database,
+    gpa: Allocator,
+    temp: Temp,
+    parameters: []Value = &.{},
+    /// 実行のたびに増える。副問い合わせのキャッシュが今回のものかを判定する
+    run: u64 = 0,
+    /// この文のために作った問い合わせ。文と一緒に解放する
+    queries: std.ArrayList(*Query) = .empty,
+    /// 文と同じ寿命の領域
+    program_arena: Allocator = undefined,
+    /// 外部キーの処理などで動かす文のうち、実行中でないもの
+    programs: std.StringHashMapUnmanaged(std.ArrayList(Action)) = .empty,
+    trigger_depth: u32 = 0,
+    /// RAISE で指定された動作
+    raised: ?@import("ast.zig").ConflictAction = null,
+
+    pub fn init(db: *Database) Context {
+        return .{ .db = db, .gpa = db.gpa, .temp = .{ .gpa = db.gpa } };
+    }
+
+    pub fn deinit(self: *Context) void {
+        for (self.queries.items) |query| query.deinit();
+        self.queries.deinit(self.gpa);
+        self.temp.deinit();
+    }
+
+    pub fn fail(self: *Context, comptime format: []const u8, args: anytype) Error {
+        return self.db.fail(error.Sql, format, args);
+    }
+
+    pub fn constraint(self: *Context, comptime format: []const u8, args: anytype) Error {
+        return self.db.fail(error.Constraint, format, args);
+    }
+
+    pub fn parseFailure(self: *Context, parser: *const Parser, err: Error) Error {
+        return if (err == error.Sql) self.fail("{s}", .{parser.error_message}) else err;
+    }
+
+    pub fn arena(self: *Context) Allocator {
+        return self.temp.allocator();
+    }
+};

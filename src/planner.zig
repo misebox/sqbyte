@@ -1,0 +1,553 @@
+const std = @import("std");
+const ast = @import("ast.zig");
+const os = @import("os.zig");
+const schema = @import("schema.zig");
+const select_module = @import("select.zig");
+const source_module = @import("source.zig");
+const value_module = @import("value.zig");
+const Allocator = std.mem.Allocator;
+const Error = os.Error;
+const Expr = ast.Expr;
+const Path = source_module.Path;
+const Source = source_module.Source;
+const rowid_column = schema.rowid_column;
+
+/// AND で分解した条件。mask は依存する表の、FROM 句での位置
+pub const Term = struct { expr: *Expr, mask: u64, is_used: bool = false };
+
+pub const Filters = struct {
+    terms: std.ArrayList(Term) = .empty,
+    on_terms: std.ArrayList(OnTerms) = .empty,
+    /// LEFT JOIN や CROSS JOIN で、順序を入れ替えられない位置
+    fixed_positions: u64 = 0,
+
+    const OnTerms = struct { position: usize, terms: []Term };
+};
+
+fn bit(position: usize) u64 {
+    return @as(u64, 1) << @intCast(position);
+}
+
+// ---- 条件の分類 ----
+
+const Constraint = struct {
+    column: u16,
+    kind: enum { equal, multiple, lower, upper },
+    is_inclusive: bool = false,
+    equality: source_module.Equality,
+    /// 比較相手の値が依存する表
+    value_mask: u64,
+    term: *Term,
+};
+
+fn maskOf(sources: []const *Source, expr: *const Expr) u64 {
+    return switch (expr.*) {
+        .column => |column| if (std.mem.findScalar(*Source, sources, column.source)) |position| bit(position) else 0,
+        .unary => |unary| maskOf(sources, unary.operand),
+        .binary => |binary| maskOf(sources, binary.left) | maskOf(sources, binary.right),
+        .in_list => |in| maskOf(sources, in.operand) | maskOfAll(sources, in.list),
+        .in_select => |in| maskOf(sources, in.operand) | in.subquery.outer_mask,
+        .exists, .scalar_select => |subquery| subquery.outer_mask,
+        .case => |case| {
+            var mask: u64 = if (case.operand) |operand| maskOf(sources, operand) else 0;
+            for (case.branches) |branch| mask |= maskOf(sources, branch.when) | maskOf(sources, branch.then);
+            return mask | if (case.otherwise) |otherwise| maskOf(sources, otherwise) else 0;
+        },
+        .cast => |cast| maskOf(sources, cast.operand),
+        .collate => |collate| maskOf(sources, collate.operand),
+        .call => |call| maskOfAll(sources, call.args),
+        .row => |items| maskOfAll(sources, items),
+        .literal, .parameter, .name, .group_value, .raise => 0,
+    };
+}
+
+fn maskOfAll(sources: []const *Source, exprs: []const *Expr) u64 {
+    var mask: u64 = 0;
+    for (exprs) |expr| mask |= maskOf(sources, expr);
+    return mask;
+}
+
+const Planner = struct {
+    arena: Allocator,
+    sources: []*Source,
+    /// 表ごとの、その表の列に対する条件
+    constraints: []std.ArrayList(Constraint),
+    fixed_positions: u64,
+
+    order: [64]usize = undefined,
+    choices: [64]Choice = undefined,
+    best_order: [64]usize = undefined,
+    best_choices: [64]Choice = undefined,
+    best_cost: f64 = std.math.inf(f64),
+    /// 各段で最も安い表だけを試すか
+    is_greedy: bool = true,
+    budget: usize = 20_000,
+
+    fn collect(self: *Planner, position: usize, term: *Term) Error!void {
+        const source = self.sources[position];
+        switch (term.expr.*) {
+            .binary => |binary| {
+                if (!binary.op.isComparison() or binary.op == .not_equal or binary.op == .is_not) return;
+                if (columnIn(source, binary.left)) |column| try self.addComparison(position, term, column, binary.left, binary.op, binary.right, binary.comparison);
+                if (columnIn(source, binary.right)) |column| try self.addComparison(position, term, column, binary.right, binary.op.mirrored(), binary.left, binary.comparison);
+            },
+            .unary => |unary| {
+                if (unary.op != .is_null) return;
+                const column = columnIn(source, unary.operand) orelse return;
+                const null_literal = try self.arena.create(Expr);
+                null_literal.* = .{ .literal = .null };
+                try self.constraints[position].append(self.arena, .{
+                    .column = column,
+                    .kind = .equal,
+                    .equality = .{ .expr = null_literal, .matches_null = true, .own = unary.operand, .comparison = .{ .collation = source.columnCollation(column) } },
+                    .value_mask = 0,
+                    .term = term,
+                });
+            },
+            .in_list => |in| {
+                const column = columnIn(source, in.operand) orelse return;
+                if (in.is_negated or !isIndexable(source, column, in.comparison)) return;
+                try self.constraints[position].append(self.arena, .{
+                    .column = column,
+                    .kind = .multiple,
+                    .equality = .{ .list = in.list, .own = in.operand, .comparison = in.comparison },
+                    .value_mask = maskOfAll(self.sources, in.list),
+                    .term = term,
+                });
+            },
+            .in_select => |in| {
+                const column = columnIn(source, in.operand) orelse return;
+                if (in.is_negated or in.subquery.query.?.is_correlated or !isIndexable(source, column, in.comparisons[0])) return;
+                try self.constraints[position].append(self.arena, .{
+                    .column = column,
+                    .kind = .multiple,
+                    .equality = .{ .subquery = in.subquery, .own = in.operand, .comparison = in.comparisons[0] },
+                    .value_mask = 0,
+                    .term = term,
+                });
+            },
+            else => {},
+        }
+    }
+
+    fn addComparison(
+        self: *Planner,
+        position: usize,
+        term: *Term,
+        column: u16,
+        own: *const Expr,
+        op: ast.BinaryOp,
+        other: *const Expr,
+        comparison: ast.Comparison,
+    ) Error!void {
+        if (other.* == .row or !isIndexable(self.sources[position], column, comparison)) return;
+        const value_mask = maskOf(self.sources, other);
+        if (value_mask & bit(position) != 0) return;
+        try self.constraints[position].append(self.arena, .{
+            .column = column,
+            .kind = switch (op) {
+                .equal, .is => .equal,
+                .greater, .greater_equal => .lower,
+                else => .upper,
+            },
+            .is_inclusive = op == .greater_equal or op == .less_equal,
+            .equality = .{ .expr = other, .matches_null = op == .is, .own = own, .comparison = comparison },
+            .value_mask = value_mask,
+            .term = term,
+        });
+    }
+
+    fn columnIn(source: *const Source, expr: *const Expr) ?u16 {
+        if (expr.* != .column or expr.column.source != source) return null;
+        if (source.scan == .table and expr.column.index == source.scan.table.table.rowid_alias) return rowid_column;
+        return expr.column.index;
+    }
+
+    /// 比較のときの変換が、列に保存されている値の型と矛盾しないか
+    fn isIndexable(source: *const Source, column: u16, comparison: ast.Comparison) bool {
+        const affinity = source.columnAffinity(column) orelse .blob;
+        return switch (comparison.conversion) {
+            .none => true,
+            .to_number => affinity.isNumeric(),
+            .to_text => affinity == .text,
+        };
+    }
+
+    // ---- 1 つの表の経路 ----
+
+    const Choice = struct {
+        kind: @FieldType(Path, "kind") = .full,
+        index: ?*const schema.Index = null,
+        equal_count: usize = 0,
+        has_range: bool = false,
+        rows: f64,
+        cost: f64,
+        /// 最初に 1 度だけかかるコスト
+        setup: f64 = 0,
+    };
+
+    const table_rows = 1_000_000;
+    const subquery_rows = 1_000;
+    /// 多くの表を結合しても、見積もりが無限大にならないようにする
+    const max_rows = 1e60;
+
+    fn isAvailable(constraint: *const Constraint, placed: u64) bool {
+        return constraint.value_mask & ~placed == 0;
+    }
+
+    fn find(self: *const Planner, position: usize, placed: u64, column: u16, collation: ?value_module.Collation, kind: @FieldType(Constraint, "kind")) ?*Constraint {
+        for (self.constraints[position].items) |*constraint| {
+            if (constraint.column != column or constraint.kind != kind or !isAvailable(constraint, placed)) continue;
+            if (collation) |wanted| if (constraint.equality.comparison.collation != wanted) continue;
+            return constraint;
+        }
+        return null;
+    }
+
+    fn findEquality(self: *const Planner, position: usize, placed: u64, column: u16, collation: ?value_module.Collation, has_multiple: bool) ?*Constraint {
+        if (self.find(position, placed, column, collation, .equal)) |constraint| return constraint;
+        return if (has_multiple) null else self.find(position, placed, column, collation, .multiple);
+    }
+
+    fn candidateCount(constraint: *const Constraint) f64 {
+        if (constraint.kind != .multiple) return 1;
+        return if (constraint.equality.subquery != null) 25 else @floatFromInt(@max(1, constraint.equality.list.len));
+    }
+
+    fn rangeSelectivity(self: *const Planner, position: usize, placed: u64, column: u16, collation: ?value_module.Collation) f64 {
+        var selectivity: f64 = 1;
+        if (self.find(position, placed, column, collation, .lower) != null) selectivity /= 4;
+        if (self.find(position, placed, column, collation, .upper) != null) selectivity /= 4;
+        return selectivity;
+    }
+
+    fn choose(self: *Planner, position: usize, placed: u64) Choice {
+        const source = self.sources[position];
+        const total: f64 = if (source.scan == .table) table_rows else subquery_rows;
+        var best: Choice = .{ .rows = total, .cost = total };
+        if (source.scan == .table) {
+            if (self.findEquality(position, placed, rowid_column, null, false)) |constraint| {
+                const count = candidateCount(constraint);
+                return .{ .kind = .rowid_equal, .rows = count, .cost = count * 2, .equal_count = 1 };
+            }
+            const selectivity = self.rangeSelectivity(position, placed, rowid_column, null);
+            if (selectivity < 1) best = .{ .kind = .rowid_range, .rows = total * selectivity, .cost = total * selectivity, .has_range = true };
+            for (source.scan.table.table.indexes) |index| {
+                const choice = self.chooseIndex(position, placed, index) orelse continue;
+                if (choice.cost < best.cost) best = choice;
+            }
+        }
+        // 再帰 CTE の自己参照は回ごとに行が変わるので、ハッシュを作り置きできない
+        const is_recursive = source.scan == .rows and source.scan.rows.shared != null;
+        if (is_recursive) return .{ .rows = 1, .cost = 1 };
+        if (placed != 0 and best.kind == .full) {
+            for (self.constraints[position].items) |*constraint| {
+                if (!isHashable(constraint, placed)) continue;
+                return .{ .kind = .hash, .rows = 10, .cost = 20, .setup = total * 2 };
+            }
+        }
+        return best;
+    }
+
+    fn isHashable(constraint: *const Constraint, placed: u64) bool {
+        return constraint.kind == .equal and !constraint.equality.matches_null and isAvailable(constraint, placed);
+    }
+
+    fn chooseIndex(self: *Planner, position: usize, placed: u64, index: *const schema.Index) ?Choice {
+        if (index.where_text != null) return null;
+        var choice: Choice = .{ .kind = .index, .index = index, .rows = table_rows, .cost = 0 };
+        var has_multiple = false;
+        var count: f64 = 1;
+        for (index.columns) |column| {
+            const key = column.column orelse break;
+            const constraint = self.findEquality(position, placed, key, column.collation, has_multiple) orelse break;
+            if (constraint.kind == .multiple) has_multiple = true;
+            count *= candidateCount(constraint);
+            choice.equal_count += 1;
+        }
+        if (choice.equal_count > 0) {
+            const is_unique_match = index.is_unique and choice.equal_count == index.columns.len;
+            choice.rows = count * if (is_unique_match) 1 else @max(2, 11 - @as(f64, @floatFromInt(choice.equal_count)));
+        }
+        if (choice.equal_count < index.columns.len) {
+            const column = index.columns[choice.equal_count];
+            const selectivity = if (column.column) |key| self.rangeSelectivity(position, placed, key, column.collation) else 1;
+            if (selectivity < 1) choice.has_range = true;
+            choice.rows = @max(1, choice.rows * selectivity);
+        }
+        if (choice.equal_count == 0 and !choice.has_range) return null;
+        const row_cost: f64 = if (coversUsedColumns(self.sources[position], index)) 1 else 3;
+        choice.cost = choice.rows * row_cost + count * 5;
+        return choice;
+    }
+
+    fn coversUsedColumns(source: *const Source, index: *const schema.Index) bool {
+        columns: for (source.columns, 0..) |column, i| {
+            if (!column.is_used or i == index.table.rowid_alias) continue;
+            for (index.columns) |indexed| if (indexed.column == @as(u16, @intCast(i))) continue :columns;
+            return false;
+        }
+        return true;
+    }
+
+    // ---- 結合順 ----
+
+    fn isEligible(self: *const Planner, position: usize, placed: u64) bool {
+        if (placed & bit(position) != 0) return false;
+        var fixed = self.fixed_positions;
+        while (fixed != 0) : (fixed &= fixed - 1) {
+            const outer: usize = @ctz(fixed);
+            if (position > outer and placed & bit(outer) == 0) return false;
+            if (position == outer and ~placed & (bit(outer) - 1) != 0) return false;
+        }
+        return true;
+    }
+
+    fn search(self: *Planner, depth: usize, placed: u64, cost: f64, rows: f64) void {
+        if (cost >= self.best_cost or self.budget == 0) return;
+        if (depth == self.sources.len) {
+            self.best_cost = cost;
+            self.best_order = self.order;
+            self.best_choices = self.choices;
+            return;
+        }
+        var cheapest: ?usize = null;
+        var cheapest_choice: Choice = undefined;
+        for (0..self.sources.len) |position| {
+            if (!self.isEligible(position, placed)) continue;
+            const choice = self.choose(position, placed);
+            self.budget -|= 1;
+            if (!self.is_greedy) {
+                self.descend(depth, placed, position, choice, cost, rows);
+            } else if (cheapest == null or choice.cost + choice.setup < cheapest_choice.cost + cheapest_choice.setup) {
+                cheapest = position;
+                cheapest_choice = choice;
+            }
+        }
+        if (cheapest) |position| self.descend(depth, placed, position, cheapest_choice, cost, rows);
+    }
+
+    fn descend(self: *Planner, depth: usize, placed: u64, position: usize, choice: Choice, cost: f64, rows: f64) void {
+        self.order[depth] = position;
+        self.choices[depth] = choice;
+        self.search(depth + 1, placed | bit(position), cost + choice.setup + rows * choice.cost, @min(max_rows, rows * @max(1, choice.rows)));
+    }
+
+    // ---- 経路の組み立て ----
+
+    fn build(self: *Planner, position: usize, placed: u64, choice: Choice) Error!Path {
+        var path: Path = .{ .kind = choice.kind, .index = choice.index };
+        var equalities: std.ArrayList(source_module.Equality) = .empty;
+        switch (choice.kind) {
+            .full => {},
+            .rowid_equal => {
+                const constraint = self.findEquality(position, placed, rowid_column, null, false).?;
+                constraint.term.is_used = true;
+                try equalities.append(self.arena, constraint.equality);
+            },
+            .rowid_range => self.buildRange(&path, position, placed, rowid_column, null),
+            .index => {
+                const index = choice.index.?;
+                var has_multiple = false;
+                for (index.columns[0..choice.equal_count]) |column| {
+                    const constraint = self.findEquality(position, placed, column.column.?, column.collation, has_multiple).?;
+                    if (constraint.kind == .multiple) has_multiple = true;
+                    constraint.term.is_used = true;
+                    try equalities.append(self.arena, constraint.equality);
+                }
+                if (choice.has_range) {
+                    const column = index.columns[choice.equal_count];
+                    self.buildRange(&path, position, placed, column.column.?, column.collation);
+                }
+            },
+            .hash => for (self.constraints[position].items) |*constraint| {
+                if (!isHashable(constraint, placed)) continue;
+                constraint.term.is_used = true;
+                try equalities.append(self.arena, constraint.equality);
+            },
+        }
+        path.equalities = equalities.items;
+        return path;
+    }
+
+    fn buildRange(self: *Planner, path: *Path, position: usize, placed: u64, column: u16, collation: ?value_module.Collation) void {
+        if (self.find(position, placed, column, collation, .lower)) |constraint| {
+            path.lower = .{ .expr = constraint.equality.expr.?, .is_inclusive = constraint.is_inclusive, .comparison = constraint.equality.comparison };
+            constraint.term.is_used = true;
+        }
+        if (self.find(position, placed, column, collation, .upper)) |constraint| {
+            path.upper = .{ .expr = constraint.equality.expr.?, .is_inclusive = constraint.is_inclusive, .comparison = constraint.equality.comparison };
+            constraint.term.is_used = true;
+        }
+    }
+};
+
+// ---- 並び順 ----
+
+const OrderTerm = struct { column: u16, collation: value_module.Collation, is_descending: bool, nulls_first: bool };
+
+fn orderTerms(arena: Allocator, core: *const select_module.Core, source: *const Source, keys: []const select_module.SortKey) Error!?[]OrderTerm {
+    const terms = try arena.alloc(OrderTerm, keys.len);
+    for (keys, terms) |key, *term| {
+        const expr = if (key.column) |column| core.columns[column] else key.expr.?;
+        term.* = .{
+            .column = Planner.columnIn(source, expr) orelse return null,
+            .collation = key.collation,
+            .is_descending = key.is_descending,
+            .nulls_first = key.nulls_first,
+        };
+    }
+    return terms;
+}
+
+/// 経路が返す行の順序が terms を満たすなら、逆順に走査するべきかを返す
+fn reverseToSatisfy(path: Path, terms: []const OrderTerm) ?bool {
+    for (path.equalities) |equality| if (equality.isMultiple()) return null;
+    if (path.kind == .rowid_equal) return false;
+    if (path.kind == .hash) return null;
+    const equal_count = path.equalities.len;
+    const columns: []const schema.IndexColumn = if (path.index) |index| index.columns else &.{};
+    var position = equal_count;
+    var is_reverse: ?bool = null;
+    terms: for (terms) |term| {
+        for (columns[0..equal_count]) |fixed| if (fixed.column == term.column) continue :terms;
+        const is_rowid_position = position >= columns.len;
+        const expected = if (is_rowid_position) rowid_column else columns[position].column;
+        if (expected != term.column) return null;
+        const is_descending = !is_rowid_position and columns[position].is_descending;
+        if (!is_rowid_position and columns[position].collation != term.collation) return null;
+        if (term.nulls_first == term.is_descending and !is_rowid_position) return null;
+        const wanted = term.is_descending != is_descending;
+        if (is_reverse) |known| if (known != wanted) return null;
+        is_reverse = wanted;
+        // rowid は一意なので、残りの条件は順序に影響しない
+        if (is_rowid_position) break;
+        position += 1;
+    }
+    return is_reverse orelse false;
+}
+
+/// 条件なしで走査する表について、terms の順に並んだインデックスを探す
+fn orderedScan(source: *const Source, terms: []const OrderTerm, allows_lookups: bool) ?Path {
+    for (source.scan.table.table.indexes) |index| {
+        if (index.where_text != null) continue;
+        if (!allows_lookups and !Planner.coversUsedColumns(source, index)) continue;
+        var path: Path = .{ .kind = .index, .index = index };
+        path.is_reverse = reverseToSatisfy(path, terms) orelse continue;
+        return path;
+    }
+    return null;
+}
+
+fn satisfyOrder(arena: Allocator, query: *select_module.Query, core: *select_module.Core, source: *const Source, path: *Path, has_limit: bool) Error!void {
+    if (query.sort_keys.len == 0 or core.aggregation != null or source.scan != .table) return;
+    const terms = try orderTerms(arena, core, source, query.sort_keys) orelse return;
+    if (reverseToSatisfy(path.*, terms)) |is_reverse| {
+        path.is_reverse = is_reverse;
+        query.is_presorted = true;
+    } else if (path.kind == .full) {
+        path.* = orderedScan(source, terms, has_limit) orelse return;
+        query.is_presorted = true;
+    }
+}
+
+/// 全件を走査するなら、必要な列が揃っていて、テーブルより列の少ないインデックスを読む
+fn coveringScan(source: *const Source) ?Path {
+    if (source.scan != .table) return null;
+    const table = source.scan.table.table;
+    const stored_columns = table.columns.len - @intFromBool(table.rowid_alias != null);
+    var narrowest: ?*const schema.Index = null;
+    for (table.indexes) |index| {
+        if (index.where_text != null or index.columns.len + 1 >= stored_columns) continue;
+        if (!Planner.coversUsedColumns(source, index)) continue;
+        if (narrowest == null or index.columns.len < narrowest.?.columns.len) narrowest = index;
+    }
+    return if (narrowest) |index| .{ .kind = .index, .index = index } else null;
+}
+
+/// 条件のない min(x) / max(x) は、端の 1 行だけを読む
+fn shortenExtreme(aggregation: *select_module.Aggregation, core: *select_module.Core, source: *const Source, path: *Path) void {
+    if (aggregation.keys.len > 0 or aggregation.calls.items.len != 1 or source.scan != .table) return;
+    const call = aggregation.calls.items[0];
+    if (call.call.filter != null) return;
+    if (call.kind == .count and call.call.args.len == 0 and aggregation.bare.items.len == 0) {
+        aggregation.counts_whole_table = true;
+        return;
+    }
+    if (call.kind != .min and call.kind != .max) return;
+    const is_max = call.kind == .max;
+    const term: OrderTerm = .{
+        .column = Planner.columnIn(source, call.call.args[0]) orelse return,
+        .collation = call.call.collation,
+        .is_descending = is_max,
+        .nulls_first = !is_max,
+    };
+    if (term.column == rowid_column) {
+        path.is_reverse = is_max;
+    } else {
+        path.* = orderedScan(source, &.{term}, true) orelse return;
+        // 全て NULL でも、他の列には行の値を返す
+        path.skips_null = aggregation.bare.items.len == 0;
+    }
+    core.stops_after_match = true;
+}
+
+/// 結合順と各表の経路を決め、残った条件を評価する場所へ割り当てる
+pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.Core, filters: *Filters, has_limit: bool) Error!void {
+    const sources = core.sources;
+    const constraints = try arena.alloc(std.ArrayList(Constraint), sources.len);
+    @memset(constraints, .empty);
+    const planner = try arena.create(Planner);
+    planner.* = .{ .arena = arena, .sources = sources, .constraints = constraints, .fixed_positions = filters.fixed_positions };
+    for (sources, 0..) |source, position| {
+        if (source.is_left) continue;
+        for (filters.terms.items) |*term| {
+            if (term.mask & bit(position) != 0) try planner.collect(position, term);
+        }
+    }
+    for (filters.on_terms.items) |entry| {
+        for (entry.terms) |*term| {
+            if (term.mask & bit(entry.position) != 0) try planner.collect(entry.position, term);
+        }
+    }
+    planner.search(0, 0, 0, 1);
+    planner.is_greedy = false;
+    if (sources.len > 1) planner.search(0, 0, 0, 1);
+
+    core.loops = try arena.alloc(*Source, sources.len);
+    core.constant_terms = try takeTerms(arena, filters.terms.items, 0);
+    var placed: u64 = 0;
+    const has_filters = filters.terms.items.len > 0;
+    for (core.loops, planner.best_order[0..sources.len], planner.best_choices[0..sources.len], 0..) |*loop, position, choice, level| {
+        const source = sources[position];
+        loop.* = source;
+        var path = try planner.build(position, placed, choice);
+        if (level == 0) {
+            try satisfyOrder(arena, query, core, source, &path, has_limit);
+            if (core.aggregation) |aggregation| if (sources.len == 1 and !has_filters) shortenExtreme(aggregation, core, source, &path);
+        }
+        const needs_path_order = level == 0 and (query.is_presorted or core.stops_after_match);
+        if (path.kind == .full and !needs_path_order) path = coveringScan(source) orelse path;
+        placed |= bit(position);
+        switch (source.scan) {
+            .table => |*scan| try scan.usePath(arena, &query.ctx.db.pager, path),
+            .rows => |*rows| {
+                rows.path = path;
+                rows.is_streaming = level == 0 and rows.query != null;
+            },
+            .row => {},
+        }
+        source.where_terms = try takeTerms(arena, filters.terms.items, placed);
+    }
+    for (filters.on_terms.items) |entry| sources[entry.position].on_terms = try takeTerms(arena, entry.terms, ~@as(u64, 0));
+}
+
+fn takeTerms(arena: Allocator, terms: []Term, placed: u64) Error![]const *Expr {
+    var taken: std.ArrayList(*Expr) = .empty;
+    for (terms) |*term| {
+        if (term.is_used or term.mask & ~placed != 0) continue;
+        term.is_used = true;
+        try taken.append(arena, term.expr);
+    }
+    return taken.items;
+}

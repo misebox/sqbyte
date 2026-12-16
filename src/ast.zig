@@ -1,0 +1,343 @@
+const value_module = @import("value.zig");
+const select_module = @import("select.zig");
+const eval = @import("eval.zig");
+const functions = @import("functions.zig");
+const Value = value_module.Value;
+const Affinity = value_module.Affinity;
+const Collation = value_module.Collation;
+
+pub const UnaryOp = enum { negate, plus, bit_not, not, is_null, not_null };
+
+pub const BinaryOp = enum {
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    is,
+    is_not,
+    @"and",
+    @"or",
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+    concat,
+    bit_and,
+    bit_or,
+    shift_left,
+    shift_right,
+
+    pub fn isComparison(op: BinaryOp) bool {
+        return @intFromEnum(op) <= @intFromEnum(BinaryOp.is_not);
+    }
+
+    /// 左右を入れ替えても同じ意味になる演算子
+    pub fn mirrored(op: BinaryOp) BinaryOp {
+        return switch (op) {
+            .less => .greater,
+            .less_equal => .greater_equal,
+            .greater => .less,
+            .greater_equal => .less_equal,
+            else => op,
+        };
+    }
+};
+
+/// 比較の前に両辺へ行う変換
+pub const Comparison = struct {
+    conversion: enum { none, to_number, to_text } = .none,
+    collation: Collation = .binary,
+};
+
+pub const Expr = union(enum) {
+    literal: Value,
+    parameter: u16,
+    name: struct { table: ?[]const u8, column: []const u8, is_quoted: bool },
+    /// 名前解決後の列
+    column: struct { source: *select_module.Source, index: u16 },
+    /// 集約後の行から参照する値
+    group_value: struct { value: *Value, affinity: ?Affinity, collation: ?eval.CollationUse },
+    unary: struct { op: UnaryOp, operand: *Expr },
+    binary: struct { op: BinaryOp, left: *Expr, right: *Expr, comparison: Comparison = .{} },
+    in_list: struct { operand: *Expr, list: []*Expr, is_negated: bool, comparison: Comparison = .{} },
+    /// comparisons は副問い合わせの列ごと
+    in_select: struct { operand: *Expr, subquery: *Subquery, is_negated: bool, comparisons: []const Comparison = &.{} },
+    exists: *Subquery,
+    scalar_select: *Subquery,
+    case: struct { operand: ?*Expr, branches: []Branch, otherwise: ?*Expr },
+    cast: struct { operand: *Expr, affinity: Affinity },
+    collate: struct { operand: *Expr, collation: Collation },
+    call: Call,
+    row: []*Expr,
+    raise: struct { action: ConflictAction, message: ?*Expr },
+};
+
+pub const Branch = struct { when: *Expr, then: *Expr, comparison: Comparison = .{} };
+
+pub const Call = struct {
+    name: []const u8,
+    args: []*Expr,
+    is_star: bool = false,
+    is_distinct: bool = false,
+    filter: ?*Expr = null,
+    function: ?*const functions.Function = null,
+    collation: Collation = .binary,
+};
+
+pub const Subquery = struct {
+    select: *Select,
+    query: ?*select_module.Query = null,
+    /// 直接囲む SELECT の表のうち、中から参照しているもの
+    outer_mask: u64 = 0,
+    cache: select_module.SubqueryCache = .{},
+};
+
+pub const ConflictAction = enum { abort, rollback, fail, ignore, replace };
+
+pub const ResultColumn = struct {
+    expr: *Expr,
+    alias: ?[]const u8 = null,
+    text: []const u8 = "",
+    first_parameter: u16 = 0,
+    star: enum { none, all, table } = .none,
+    star_table: []const u8 = "",
+};
+
+pub const JoinKind = enum { inner, cross, left };
+
+pub const FromItem = struct {
+    name: []const u8 = "",
+    /// main.t のように書かれていれば、CTE ではなく表を指す
+    is_qualified: bool = false,
+    /// select が、括弧で囲んだ結合を表すか
+    is_group: bool = false,
+    select: ?*Select = null,
+    alias: ?[]const u8 = null,
+    join: JoinKind = .inner,
+    is_natural: bool = false,
+    on: ?*Expr = null,
+    using: []const []const u8 = &.{},
+};
+
+pub const CompoundOp = enum { none, union_all, @"union", intersect, except };
+
+pub const SelectCore = struct {
+    /// 直前の core との結合方法
+    op: CompoundOp = .none,
+    is_distinct: bool = false,
+    columns: []ResultColumn = &.{},
+    from: []FromItem = &.{},
+    where: ?*Expr = null,
+    group_by: []*Expr = &.{},
+    having: ?*Expr = null,
+    values: []const []*Expr = &.{},
+};
+
+pub const OrderTerm = struct {
+    expr: *Expr,
+    text: []const u8 = "",
+    is_descending: bool = false,
+    nulls: enum { default, first, last } = .default,
+
+    pub fn nullsComeFirst(term: OrderTerm) bool {
+        return switch (term.nulls) {
+            .default => !term.is_descending,
+            .first => true,
+            .last => false,
+        };
+    }
+};
+
+pub const Select = struct {
+    with: ?*With = null,
+    cores: []SelectCore,
+    order_by: []OrderTerm = &.{},
+    limit: ?*Expr = null,
+    offset: ?*Expr = null,
+};
+
+pub const With = struct {
+    tables: []CommonTable,
+};
+
+/// 参照のたびに text を解析し直すので、同じ CTE を何度参照しても AST を共有しない
+pub const CommonTable = struct {
+    name: []const u8,
+    columns: []const []const u8,
+    text: []const u8,
+    first_parameter: u16,
+};
+
+pub const Assignment = struct { columns: []const []const u8, expr: *Expr };
+
+pub const Upsert = struct {
+    target: []OrderTerm,
+    target_where: ?*Expr,
+    /// null なら DO NOTHING
+    assignments: ?[]Assignment,
+    where: ?*Expr,
+};
+
+pub const Insert = struct {
+    with: ?*With = null,
+    table: []const u8,
+    alias: ?[]const u8 = null,
+    columns: []const []const u8,
+    /// null なら DEFAULT VALUES
+    select: ?*Select,
+    on_conflict: ?ConflictAction,
+    upserts: []Upsert,
+    returning: []ResultColumn,
+};
+
+pub const Update = struct {
+    with: ?*With = null,
+    table: []const u8,
+    alias: ?[]const u8 = null,
+    assignments: []Assignment,
+    from: []FromItem,
+    where: ?*Expr,
+    on_conflict: ?ConflictAction,
+    returning: []ResultColumn,
+};
+
+pub const Delete = struct {
+    with: ?*With = null,
+    table: []const u8,
+    alias: ?[]const u8 = null,
+    where: ?*Expr,
+    returning: []ResultColumn,
+};
+
+pub const ForeignKeyAction = enum { no_action, restrict, set_null, set_default, cascade };
+
+pub const ForeignKey = struct {
+    columns: []const []const u8,
+    parent: []const u8,
+    parent_columns: []const []const u8,
+    on_delete: ForeignKeyAction = .no_action,
+    on_update: ForeignKeyAction = .no_action,
+    is_deferred: bool = false,
+};
+
+pub const KeyColumn = struct {
+    name: []const u8,
+    collation: ?Collation = null,
+    is_descending: bool = false,
+};
+
+pub const ColumnDef = struct {
+    name: []const u8,
+    type_name: []const u8 = "",
+    collation: Collation = .binary,
+    is_not_null: bool = false,
+    not_null_conflict: ?ConflictAction = null,
+    default_text: ?[]const u8 = null,
+    /// 解析した SQL の中での範囲
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
+pub const UniqueConstraint = struct {
+    columns: []KeyColumn,
+    is_primary: bool,
+    is_column_constraint: bool = false,
+    conflict: ?ConflictAction = null,
+};
+
+pub const CheckConstraint = struct { name: []const u8, text: []const u8 };
+
+pub const CreateTable = struct {
+    name: []const u8,
+    if_not_exists: bool,
+    columns: []ColumnDef,
+    uniques: []UniqueConstraint,
+    checks: []CheckConstraint,
+    foreign_keys: []ForeignKey,
+    is_autoincrement: bool,
+    is_without_rowid: bool,
+    is_strict: bool,
+    as_select: ?*Select,
+    /// 最後の列定義が終わる位置。表制約はこの後に続く
+    columns_end: u32 = 0,
+    text: []const u8,
+};
+
+pub const CreateIndex = struct {
+    name: []const u8,
+    table: []const u8,
+    if_not_exists: bool,
+    is_unique: bool,
+    columns: []IndexedExpr,
+    where_text: ?[]const u8,
+    text: []const u8,
+};
+
+pub const IndexedExpr = struct {
+    /// 単純な列ならその名前。式なら null
+    name: ?[]const u8,
+    text: []const u8,
+    collation: ?Collation,
+    is_descending: bool,
+};
+
+pub const CreateView = struct {
+    name: []const u8,
+    if_not_exists: bool,
+    columns: []const []const u8,
+    select_text: []const u8,
+    text: []const u8,
+};
+
+pub const TriggerEvent = enum { insert, update, delete };
+pub const TriggerTiming = enum { before, after, instead_of };
+
+pub const CreateTrigger = struct {
+    name: []const u8,
+    if_not_exists: bool,
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    update_columns: []const []const u8,
+    table: []const u8,
+    when: ?*Expr,
+    body: []Statement,
+    text: []const u8,
+};
+
+pub const ObjectKind = enum { table, index, view, trigger };
+
+pub const Alter = struct {
+    table: []const u8,
+    action: union(enum) {
+        rename_table: []const u8,
+        rename_column: struct { from: []const u8, to: []const u8 },
+        add_column: struct { definition: ColumnDef, text: []const u8, has_key: bool, checks: usize },
+        drop_column: []const u8,
+    },
+};
+
+pub const Statement = union(enum) {
+    empty,
+    select: *Select,
+    insert: Insert,
+    update: Update,
+    delete: Delete,
+    create_table: CreateTable,
+    create_index: CreateIndex,
+    create_view: CreateView,
+    create_trigger: CreateTrigger,
+    drop: struct { kind: ObjectKind, name: []const u8, if_exists: bool },
+    alter: Alter,
+    begin: enum { deferred, immediate },
+    commit,
+    rollback: ?[]const u8,
+    savepoint: []const u8,
+    release: []const u8,
+    pragma: struct { name: []const u8, argument: ?[]const u8 },
+    vacuum,
+    reindex,
+    analyze,
+};

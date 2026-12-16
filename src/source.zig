@@ -1,0 +1,660 @@
+const std = @import("std");
+const ast = @import("ast.zig");
+const btree = @import("btree.zig");
+const eval = @import("eval.zig");
+const os = @import("os.zig");
+const record = @import("record.zig");
+const schema = @import("schema.zig");
+const value_module = @import("value.zig");
+const context = @import("context.zig");
+const Query = @import("select.zig").Query;
+const RowMap = @import("rowmap.zig").RowMap;
+const rowmap = @import("rowmap.zig");
+const Context = context.Context;
+const Error = os.Error;
+const Expr = ast.Expr;
+const Value = value_module.Value;
+
+const rowid_column = schema.rowid_column;
+
+pub const ColumnInfo = struct {
+    name: []const u8,
+    affinity: ?value_module.Affinity,
+    collation: value_module.Collation = .binary,
+    type_name: []const u8 = "",
+    /// USING / NATURAL で左側の列にまとめられた列
+    is_hidden: bool = false,
+    is_used: bool = false,
+};
+
+// ---- アクセス経路 ----
+
+pub const Bound = struct { expr: *const Expr, is_inclusive: bool, comparison: ast.Comparison };
+
+/// 等値条件。list か subquery があれば、複数の候補を順に調べる
+pub const Equality = struct {
+    expr: ?*const Expr = null,
+    list: []const *Expr = &.{},
+    subquery: ?*ast.Subquery = null,
+    matches_null: bool = false,
+    /// ハッシュ結合で、自分の側の値を求める式
+    own: *const Expr,
+    comparison: ast.Comparison,
+
+    pub fn isMultiple(self: Equality) bool {
+        return self.expr == null;
+    }
+};
+
+pub const Path = struct {
+    kind: enum { full, rowid_equal, rowid_range, index, hash } = .full,
+    index: ?*const schema.Index = null,
+    equalities: []const Equality = &.{},
+    lower: ?Bound = null,
+    upper: ?Bound = null,
+    is_reverse: bool = false,
+    skips_null: bool = false,
+};
+
+// ---- 行の復号 ----
+
+/// 列の位置は、要求された列まで必要な分だけ調べる
+const RowDecoder = struct {
+    fields: []Field = &.{},
+    parsed: usize = 0,
+    payload: btree.Payload = undefined,
+    bytes: []const u8 = &.{},
+    full: std.ArrayList(u8) = .empty,
+    header_position: usize = 0,
+    header_end: usize = 0,
+    body_position: usize = 0,
+
+    const Field = struct { serial_type: u64, offset: usize };
+
+    fn load(self: *RowDecoder, ctx: *Context, payload: btree.Payload) Error!void {
+        self.payload = payload;
+        self.bytes = payload.local;
+        self.parsed = 0;
+        const header = record.readVarint(self.bytes) orelse return error.Corrupt;
+        if (header.value > payload.total) return error.Corrupt;
+        self.header_position = header.len;
+        self.header_end = @intCast(header.value);
+        self.body_position = self.header_end;
+        if (self.header_end > self.bytes.len) try self.assemble(ctx);
+    }
+
+    fn assemble(self: *RowDecoder, ctx: *Context) Error!void {
+        try self.full.resize(ctx.gpa, self.payload.total);
+        try btree.readPayload(&ctx.db.pager, self.payload, self.full.items);
+        self.bytes = self.full.items;
+    }
+
+    /// レコードに含まれない列は null を返す
+    fn column(self: *RowDecoder, ctx: *Context, index: usize) Error!?Value {
+        while (self.parsed <= index) {
+            if (self.header_position >= self.header_end or self.parsed >= self.fields.len) return null;
+            const serial_type = record.readVarint(self.bytes[self.header_position..self.header_end]) orelse return error.Corrupt;
+            self.header_position += serial_type.len;
+            self.fields[self.parsed] = .{ .serial_type = serial_type.value, .offset = self.body_position };
+            self.body_position +|= record.serialSize(serial_type.value);
+            self.parsed += 1;
+        }
+        const field = self.fields[index];
+        const end = field.offset +| record.serialSize(field.serial_type);
+        if (end > self.bytes.len) {
+            if (end > self.payload.total) return error.Corrupt;
+            try self.assemble(ctx);
+        }
+        return record.decode(field.serial_type, self.bytes[field.offset..end]);
+    }
+};
+
+// ---- テーブルの走査 ----
+
+const no_position = 0xffff;
+
+pub const TableScan = struct {
+    table: *const schema.Table,
+    path: Path = .{},
+    cursor: btree.Cursor,
+    index_cursor: btree.Cursor = undefined,
+    row: RowDecoder = .{},
+    index_row: RowDecoder = .{},
+    /// テーブルの列がインデックスの何番目にあるか
+    index_positions: []u16 = &.{},
+    is_row_loaded: bool = false,
+    is_started: bool = false,
+    is_exhausted: bool = false,
+    rowid: i64 = 0,
+    /// 等値条件の値。範囲条件の値のために 1 つ余分に持つ
+    key: []Value = &.{},
+    /// 複数候補の等値条件が何番目か
+    multiple: ?usize = null,
+    candidates: []const Value = &.{},
+    next_candidate: usize = 0,
+    start: ?Edge = null,
+    stop: ?Edge = null,
+    hash: HashIndex = .{},
+
+    const Edge = struct { value: Value, is_inclusive: bool };
+
+    pub fn usePath(self: *TableScan, arena: std.mem.Allocator, pager: *@import("pager.zig").Pager, path: Path) Error!void {
+        self.path = path;
+        self.key = try arena.alloc(Value, path.equalities.len + 1);
+        for (path.equalities, 0..) |equality, i| {
+            if (equality.isMultiple()) self.multiple = i;
+        }
+        const index = path.index orelse return;
+        self.index_cursor = .init(pager, index.root, .index, index.key_parts);
+        self.index_row.fields = try arena.alloc(RowDecoder.Field, index.columns.len + 1);
+        self.index_positions = try arena.alloc(u16, self.table.columns.len);
+        @memset(self.index_positions, no_position);
+        for (index.columns, 0..) |indexed, i| {
+            if (indexed.column) |position| if (position != rowid_column) {
+                self.index_positions[position] = @intCast(i);
+            };
+        }
+    }
+
+    fn reset(self: *TableScan) void {
+        self.cursor.reset();
+        if (self.path.index != null) self.index_cursor.reset();
+    }
+
+    fn open(self: *TableScan, source: *Source) Error!void {
+        const ctx = source.ctx;
+        self.is_started = false;
+        self.is_exhausted = false;
+        self.next_candidate = 0;
+        if (self.path.kind == .hash) return self.hash.open(source, self.path);
+        for (self.path.equalities, 0..) |equality, i| {
+            if (i == self.multiple) {
+                self.candidates = try collectCandidates(ctx, equality);
+            } else {
+                self.key[i] = try evalKey(ctx, equality.expr.?, equality.comparison);
+                if (self.key[i] == .null and !equality.matches_null) self.is_exhausted = true;
+            }
+        }
+        if (self.multiple != null and self.candidates.len == 0) self.is_exhausted = true;
+        if (!self.is_exhausted) try self.computeEdges(ctx);
+    }
+
+    fn computeEdges(self: *TableScan, ctx: *Context) Error!void {
+        var lower = try evalBound(ctx, self.path.lower) orelse .none;
+        var upper = try evalBound(ctx, self.path.upper) orelse .none;
+        if (lower == .never or upper == .never) {
+            self.is_exhausted = true;
+            return;
+        }
+        if (self.path.kind != .index) {
+            self.start = lower.edge();
+            self.stop = upper.edge();
+            if (self.path.is_reverse) std.mem.swap(?Edge, &self.start, &self.stop);
+            return;
+        }
+        // NULL は範囲条件に一致しない
+        const excludes_null = self.path.skips_null or upper == .at;
+        if (lower == .none and excludes_null) lower = .{ .at = .{ .value = .null, .is_inclusive = false } };
+        const position = self.path.equalities.len;
+        const index = self.path.index.?;
+        const is_descending = position < index.columns.len and index.columns[position].is_descending;
+        if (is_descending) std.mem.swap(EvaluatedBound, &lower, &upper);
+        self.start = lower.edge();
+        self.stop = upper.edge();
+        if (self.path.is_reverse) std.mem.swap(?Edge, &self.start, &self.stop);
+    }
+
+    const EvaluatedBound = union(enum) {
+        none,
+        /// 比較相手が NULL で、どの行にも一致しない
+        never,
+        at: Edge,
+
+        fn edge(self: EvaluatedBound) ?Edge {
+            return if (self == .at) self.at else null;
+        }
+    };
+
+    fn evalBound(ctx: *Context, bound: ?Bound) Error!?EvaluatedBound {
+        const known = bound orelse return null;
+        const value = try evalKey(ctx, known.expr, known.comparison);
+        return if (value == .null) .never else .{ .at = .{ .value = value, .is_inclusive = known.is_inclusive } };
+    }
+
+    fn advance(self: *TableScan, source: *Source) Error!bool {
+        self.is_row_loaded = false;
+        switch (self.path.kind) {
+            .full, .rowid_range => return self.advanceByRowid(),
+            .rowid_equal => return self.advanceToRowid(),
+            .index => return self.advanceByIndex(source.ctx),
+            .hash => {
+                while (self.hash.next()) |entry| {
+                    self.rowid = entry;
+                    if (try self.cursor.seekRowid(entry)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    fn advanceByRowid(self: *TableScan) Error!bool {
+        const is_reverse = self.path.is_reverse;
+        if (self.is_exhausted) return false;
+        const is_present = if (self.is_started)
+            if (is_reverse) try self.cursor.previous() else try self.cursor.next()
+        else first: {
+            self.is_started = true;
+            const start = self.start orelse break :first if (is_reverse) try self.cursor.last() else try self.cursor.first();
+            const rowid = rowidEdge(start, !is_reverse) orelse break :first false;
+            break :first if (is_reverse) try self.cursor.seekRowidBackward(rowid) else try self.cursor.seekRowidForward(rowid);
+        };
+        if (!is_present) return false;
+        self.rowid = try self.cursor.rowidOfCurrent();
+        const stop = self.stop orelse return true;
+        const limit = rowidEdge(stop, is_reverse) orelse return false;
+        return if (is_reverse) self.rowid >= limit else self.rowid <= limit;
+    }
+
+    /// 境界の値を、範囲に含まれる端の rowid に直す。範囲が空なら null
+    fn rowidEdge(edge: Edge, is_lower: bool) ?i64 {
+        const value = value_module.applyNumericToText(edge.value);
+        switch (value) {
+            .int => |int| {
+                if (edge.is_inclusive) return int;
+                return (if (is_lower) std.math.add(i64, int, 1) else std.math.sub(i64, int, 1)) catch null;
+            },
+            .real => |real| {
+                if (is_lower) {
+                    if (real >= 9223372036854775808.0) return null;
+                    if (real < -9223372036854775808.0) return std.math.minInt(i64);
+                    const ceiling: i64 = @intFromFloat(@ceil(real));
+                    return if (!edge.is_inclusive and @ceil(real) == real) ceiling +| 1 else ceiling;
+                }
+                if (real < -9223372036854775808.0) return null;
+                if (real >= 9223372036854775808.0) return std.math.maxInt(i64);
+                const floor: i64 = @intFromFloat(@floor(real));
+                return if (!edge.is_inclusive and @floor(real) == real) floor -| 1 else floor;
+            },
+            // 文字列と BLOB は全ての数値より大きい
+            else => return if (is_lower) null else std.math.maxInt(i64),
+        }
+    }
+
+    fn advanceToRowid(self: *TableScan) Error!bool {
+        while (!self.is_exhausted) {
+            if (self.multiple != null) {
+                if (self.next_candidate == self.candidates.len) break;
+                self.key[0] = self.candidates[self.next_candidate];
+                self.next_candidate += 1;
+            } else self.is_exhausted = true;
+            const rowid = switch (value_module.applyNumericToText(self.key[0])) {
+                .int => |int| int,
+                .real => |real| value_module.exactInt(real) orelse continue,
+                else => continue,
+            };
+            if (!try self.cursor.seekRowid(rowid)) continue;
+            self.rowid = rowid;
+            return true;
+        }
+        return false;
+    }
+
+    fn advanceByIndex(self: *TableScan, ctx: *Context) Error!bool {
+        while (!self.is_exhausted) {
+            const is_present = if (self.is_started)
+                if (self.path.is_reverse) try self.index_cursor.previous() else try self.index_cursor.next()
+            else first: {
+                if (self.multiple) |position| self.key[position] = self.candidates[self.next_candidate];
+                self.is_started = true;
+                break :first try self.seekIndexStart();
+            };
+            if (is_present and try self.isWithinRange()) {
+                try self.index_row.load(ctx, try self.index_cursor.payload());
+                const rowid = try self.index_row.column(ctx, self.path.index.?.columns.len) orelse return error.Corrupt;
+                if (rowid != .int) return error.Corrupt;
+                self.rowid = rowid.int;
+                return true;
+            }
+            self.next_candidate += 1;
+            if (self.multiple == null or self.next_candidate >= self.candidates.len) break;
+            self.is_started = false;
+        }
+        self.is_exhausted = true;
+        return false;
+    }
+
+    fn seekIndexStart(self: *TableScan) Error!bool {
+        const prefix = self.key[0..self.path.equalities.len];
+        const is_reverse = self.path.is_reverse;
+        const edge = self.start orelse {
+            if (prefix.len == 0) return if (is_reverse) self.index_cursor.last() else self.index_cursor.first();
+            return if (is_reverse) self.index_cursor.seekKeyBackward(prefix, .after_equal) else self.index_cursor.seekKeyForward(prefix, .before_equal);
+        };
+        self.key[prefix.len] = edge.value;
+        return if (is_reverse)
+            self.index_cursor.seekKeyBackward(self.key, if (edge.is_inclusive) .after_equal else .before_equal)
+        else
+            self.index_cursor.seekKeyForward(self.key, if (edge.is_inclusive) .before_equal else .after_equal);
+    }
+
+    fn isWithinRange(self: *TableScan) Error!bool {
+        const prefix = self.key[0..self.path.equalities.len];
+        const edge = self.stop orelse return prefix.len == 0 or try self.index_cursor.compareCurrent(prefix) == .eq;
+        self.key[prefix.len] = edge.value;
+        const order = try self.index_cursor.compareCurrent(self.key);
+        if (order == .eq) return edge.is_inclusive;
+        const is_before_stop = order == if (self.path.is_reverse) std.math.Order.gt else .lt;
+        if (!is_before_stop or prefix.len == 0) return is_before_stop;
+        return try self.index_cursor.compareCurrent(prefix) == .eq;
+    }
+
+    fn column(self: *TableScan, ctx: *Context, index: u16) Error!Value {
+        if (index == rowid_column or index == self.table.rowid_alias) return .{ .int = self.rowid };
+        const definition = &self.table.columns[index];
+        const stored = if (self.path.kind == .index and self.index_positions[index] != no_position and !self.is_row_loaded)
+            try self.index_row.column(ctx, self.index_positions[index]) orelse return error.Corrupt
+        else stored: {
+            if (!self.is_row_loaded) {
+                if (self.path.kind == .index and !try self.cursor.seekRowid(self.rowid)) return error.Corrupt;
+                try self.row.load(ctx, try self.cursor.payload());
+                self.is_row_loaded = true;
+            }
+            break :stored try self.row.column(ctx, index) orelse return definition.missing_value;
+        };
+        // REAL 列の整数値は、ファイル上では整数として保存されている
+        if (stored == .int and definition.affinity == .real) return .{ .real = @floatFromInt(stored.int) };
+        return stored;
+    }
+};
+
+fn evalKey(ctx: *Context, expr: *const Expr, comparison: ast.Comparison) Error!Value {
+    const value = try eval.convert(ctx, try eval.eval(ctx, expr), comparison);
+    return value.dupe(ctx.arena());
+}
+
+/// IN の候補を昇順に並べ、NULL と重複を除く
+fn collectCandidates(ctx: *Context, equality: Equality) Error![]const Value {
+    var values: std.ArrayList(Value) = .empty;
+    const arena = ctx.arena();
+    if (equality.subquery) |subquery| {
+        for (try subquery.query.?.columnValues(subquery)) |value| {
+            if (value != .null) try values.append(arena, try eval.convert(ctx, value, equality.comparison));
+        }
+    } else {
+        try values.ensureTotalCapacity(arena, equality.list.len);
+        for (equality.list) |item| {
+            const value = try evalKey(ctx, item, equality.comparison);
+            if (value != .null) values.appendAssumeCapacity(value);
+        }
+    }
+    const collation = equality.comparison.collation;
+    std.mem.sortUnstable(Value, values.items, collation, struct {
+        fn lessThan(order: value_module.Collation, a: Value, b: Value) bool {
+            return value_module.compare(a, b, order) == .lt;
+        }
+    }.lessThan);
+    var count: usize = 0;
+    for (values.items) |value| {
+        if (count > 0 and value_module.compare(values.items[count - 1], value, collation) == .eq) continue;
+        values.items[count] = value;
+        count += 1;
+    }
+    return values.items[0..count];
+}
+
+// ---- ハッシュ結合 ----
+
+/// 結合相手を探すための一時的なハッシュ表。値は rowid または行番号
+const HashIndex = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    run: u64 = 0,
+    map: RowMap = .init(&.{}),
+    entries: std.ArrayList(Entry) = .empty,
+    position: u32 = end,
+
+    const end = std.math.maxInt(u32);
+    const Entry = struct { id: i64, next: u32 };
+
+    fn deinit(self: *HashIndex) void {
+        if (self.arena) |arena| arena.deinit();
+        self.arena = null;
+    }
+
+    fn open(self: *HashIndex, source: *Source, path: Path) Error!void {
+        const ctx = source.ctx;
+        if (self.run != ctx.run) try self.build(source, path);
+        const key = try ctx.arena().alloc(Value, path.equalities.len);
+        self.position = end;
+        for (path.equalities, key) |equality, *value| {
+            value.* = try evalKey(ctx, equality.expr.?, equality.comparison);
+            if (value.* == .null) return;
+        }
+        self.position = self.map.get(key) orelse end;
+    }
+
+    fn next(self: *HashIndex) ?i64 {
+        if (self.position == end) return null;
+        const entry = self.entries.items[self.position];
+        self.position = entry.next;
+        return entry.id;
+    }
+
+    fn build(self: *HashIndex, source: *Source, path: Path) Error!void {
+        const ctx = source.ctx;
+        self.deinit();
+        self.arena = .init(ctx.gpa);
+        const arena = self.arena.?.allocator();
+        const collations = try arena.alloc(value_module.Collation, path.equalities.len);
+        for (path.equalities, collations) |equality, *collation| collation.* = equality.comparison.collation;
+        self.map = .init(collations);
+        self.entries = .empty;
+        const key = try arena.alloc(Value, path.equalities.len);
+
+        const mark = ctx.temp.mark();
+        try source.rewindFully();
+        // 昇順の連結にするため、各キーの末尾を覚えておく
+        var tails: std.ArrayList(u32) = .empty;
+        rows: while (try source.advanceFully()) {
+            defer ctx.temp.release(mark);
+            for (path.equalities, key) |equality, *value| {
+                value.* = try eval.convert(ctx, try eval.eval(ctx, equality.own), equality.comparison);
+                if (value.* == .null) continue :rows;
+            }
+            const position: u32 = @intCast(self.entries.items.len);
+            try self.entries.append(arena, .{ .id = source.currentId(), .next = end });
+            try tails.append(arena, position);
+            const slot = try self.map.getOrPut(arena, key);
+            if (slot.found_existing) {
+                const head = slot.value_ptr.*;
+                self.entries.items[tails.items[head]].next = position;
+                tails.items[head] = position;
+            } else {
+                slot.key_ptr.* = try rowmap.dupeRow(arena, key);
+                slot.value_ptr.* = position;
+            }
+        }
+        self.run = ctx.run;
+    }
+};
+
+// ---- 副問い合わせの行 ----
+
+pub const RowsScan = struct {
+    query: ?*Query = null,
+    /// 最も外側なら、行を溜めずに 1 行ずつ取り出す
+    is_streaming: bool = false,
+    path: Path = .{},
+    /// 再帰 CTE が自分自身を参照するときの行
+    shared: ?*const []const []const Value = null,
+    rows: []const []const Value = &.{},
+    position: usize = 0,
+    current: []const Value = &.{},
+    hash: HashIndex = .{},
+
+    fn open(self: *RowsScan, source: *Source) Error!void {
+        self.position = 0;
+        if (self.is_streaming) return self.query.?.open();
+        if (self.path.kind == .hash) return self.hash.open(source, self.path);
+        try self.loadRows();
+    }
+
+    fn loadRows(self: *RowsScan) Error!void {
+        self.position = 0;
+        self.rows = if (self.shared) |shared| shared.* else try self.query.?.materialize();
+    }
+
+    fn advance(self: *RowsScan) Error!bool {
+        if (self.is_streaming) {
+            const query = self.query.?;
+            if (!try query.next()) return false;
+            self.current = query.row;
+            return true;
+        }
+        if (self.path.kind == .hash) {
+            const id = self.hash.next() orelse return false;
+            self.current = self.rows[@intCast(id)];
+            return true;
+        }
+        return self.advanceRow();
+    }
+
+    fn advanceRow(self: *RowsScan) bool {
+        if (self.position == self.rows.len) return false;
+        self.current = self.rows[self.position];
+        self.position += 1;
+        return true;
+    }
+};
+
+/// NEW / OLD / excluded や、検査中の行
+pub const SingleRow = struct {
+    values: []const Value = &.{},
+    rowid: i64 = 0,
+    rowid_alias: ?usize = null,
+
+    pub fn show(self: *SingleRow, rowid: i64, values: []const Value) void {
+        self.rowid = rowid;
+        self.values = values;
+    }
+};
+
+// ---- FROM 句の要素 ----
+
+pub const Source = struct {
+    ctx: *Context,
+    alias: []const u8,
+    columns: []ColumnInfo,
+    scan: union(enum) { table: TableScan, rows: RowsScan, row: SingleRow },
+    is_left: bool = false,
+    is_null_row: bool = false,
+    has_match: bool = false,
+    /// LEFT JOIN の ON 条件
+    on_terms: []const *Expr = &.{},
+    where_terms: []const *Expr = &.{},
+    mark: context.Temp.Mark = .{},
+
+    pub fn deinit(self: *Source) void {
+        switch (self.scan) {
+            .table => |*scan| {
+                scan.reset();
+                scan.row.full.deinit(self.ctx.gpa);
+                scan.index_row.full.deinit(self.ctx.gpa);
+                scan.hash.deinit();
+            },
+            .rows => |*rows| rows.hash.deinit(),
+            .row => {},
+        }
+    }
+
+    pub fn reset(self: *Source) void {
+        switch (self.scan) {
+            .table => |*scan| scan.reset(),
+            .rows => |*rows| if (rows.query) |query| query.reset(),
+            .row => {},
+        }
+    }
+
+    pub fn columnAffinity(self: *const Source, index: u16) ?value_module.Affinity {
+        return if (index == rowid_column) .integer else self.columns[index].affinity;
+    }
+
+    pub fn columnCollation(self: *const Source, index: u16) value_module.Collation {
+        return if (index == rowid_column) .binary else self.columns[index].collation;
+    }
+
+    pub fn column(self: *Source, index: u16) Error!Value {
+        if (self.is_null_row) return .null;
+        switch (self.scan) {
+            .table => |*scan| return scan.column(self.ctx, index),
+            .rows => |rows| return rows.current[index],
+            .row => |row| return if (index == rowid_column or index == row.rowid_alias) .{ .int = row.rowid } else row.values[index],
+        }
+    }
+
+    pub fn open(self: *Source) Error!void {
+        self.is_null_row = false;
+        self.has_match = false;
+        switch (self.scan) {
+            .table => |*scan| try scan.open(self),
+            .rows => |*rows| try rows.open(self),
+            .row => {},
+        }
+        self.mark = self.ctx.temp.mark();
+    }
+
+    /// ON と WHERE の条件を満たす次の行へ進む。LEFT JOIN で相手がなければ、全列 NULL の行を 1 度だけ返す
+    pub fn advance(self: *Source) Error!bool {
+        while (!self.is_null_row) {
+            self.ctx.temp.release(self.mark);
+            const is_present = switch (self.scan) {
+                .table => |*scan| try scan.advance(self),
+                .rows => |*rows| try rows.advance(),
+                .row => false,
+            };
+            if (is_present) {
+                if (!try self.allTrue(self.on_terms)) continue;
+                self.has_match = true;
+            } else {
+                if (!self.is_left or self.has_match) return false;
+                self.is_null_row = true;
+            }
+            if (try self.allTrue(self.where_terms)) return true;
+        }
+        return false;
+    }
+
+    fn allTrue(self: *Source, terms: []const *Expr) Error!bool {
+        for (terms) |term| if (!try eval.isTrue(self.ctx, term)) return false;
+        return true;
+    }
+
+    fn rewindFully(self: *Source) Error!void {
+        switch (self.scan) {
+            .table => |*scan| scan.cursor.reset(),
+            .rows => |*rows| try rows.loadRows(),
+            .row => {},
+        }
+    }
+
+    fn advanceFully(self: *Source) Error!bool {
+        switch (self.scan) {
+            .table => |*scan| {
+                const is_present = if (scan.cursor.state == .unpositioned) try scan.cursor.first() else try scan.cursor.next();
+                if (!is_present) return false;
+                scan.is_row_loaded = false;
+                scan.rowid = try scan.cursor.rowidOfCurrent();
+                return true;
+            },
+            .rows => |*rows| return rows.advanceRow(),
+            .row => return false,
+        }
+    }
+
+    fn currentId(self: *const Source) i64 {
+        return switch (self.scan) {
+            .table => |scan| scan.rowid,
+            .rows => |rows| @intCast(rows.position - 1),
+            .row => 0,
+        };
+    }
+};

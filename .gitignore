@@ -1,4 +1,33 @@
+# Zig
 .zig-cache/
 zig-out/
 zig-pkg/
+
+# 秘匿情報
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 一時ファイル
+tmp/
+*.tmp
+*.log
+
+# DB ファイル
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# OS とエディター
 .DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+.claude/settings.local.json

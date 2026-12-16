@@ -135,7 +135,8 @@ pub fn compare(bytes: []const u8, key: []const Value, parts: []const KeyPart) Er
     return .eq;
 }
 
-/// compare と同じ結果を、整数と文字列だけの短いレコードに限って速く求める。扱えない形なら null
+/// compare と同じ結果を、整数と文字列だけの短いレコードに限って速く求める。扱えない形なら null。
+/// bytes の後ろ 8 バイトも読める領域であること
 pub inline fn compareSimple(bytes: []const u8, key: []const Value, parts: []const KeyPart) ?std.math.Order {
     if (bytes.len == 0 or bytes[0] >= 0x80 or bytes[0] > bytes.len) return null;
     const header_size: usize = bytes[0];
@@ -149,7 +150,8 @@ pub inline fn compareSimple(bytes: []const u8, key: []const Value, parts: []cons
         const part: KeyPart = if (i < parts.len) parts[i] else .{};
         const order = switch (expected.*) {
             .int => |int| switch (serial_type) {
-                1...6 => std.math.order(decodeInt(serial_type, bytes[start..end]), int),
+                // 8 バイトをまとめて読み、上位の size バイトを符号付きで取り出す
+                1...6 => std.math.order(std.mem.readInt(i64, bytes.ptr[start..][0..8], .big) >> @intCast(64 - 8 * (end - start)), int),
                 8, 9 => std.math.order(serial_type - 8, int),
                 else => return null,
             },

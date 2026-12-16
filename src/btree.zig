@@ -211,12 +211,47 @@ fn defragment(pager: *Pager, page: *Page) Error!void {
     setContentStart(page, start);
 }
 
+/// 続きの空きが足りているページに使う
 fn insertInPage(page: *Page, index: usize, bytes: []const u8) void {
+    const start = contentStart(page) - @max(bytes.len, min_cell_size);
+    setContentStart(page, start);
+    placeInPage(page, index, bytes, start);
+}
+
+/// 空きブロックから size バイトを取り出す。合うものがなければ null
+fn takeFreeBlock(page: *Page, size: usize) ?usize {
+    const header = headerOffset(page);
+    const max_fragments = 60;
+    var link = header + 1;
+    var block: usize = page.readInt(u16, link);
+    while (block != 0 and block + 4 <= page.data.len) {
+        const block_size: usize = page.readInt(u16, block + 2);
+        const next: usize = page.readInt(u16, block);
+        if (block + block_size > page.data.len) return null;
+        if (block_size >= size) {
+            const rest = block_size - size;
+            if (rest >= 4) {
+                page.writeInt(u16, block + 2, @intCast(rest));
+                return block + rest;
+            }
+            if (page.data[header + 7] + rest <= max_fragments) {
+                page.writeInt(u16, link, @intCast(next));
+                page.data[header + 7] += @intCast(rest);
+                return block;
+            }
+        }
+        if (next <= block) return null;
+        link = block;
+        block = next;
+    }
+    return null;
+}
+
+/// start から確保済みの領域に bytes を書き、index 番目のセルにする
+fn placeInPage(page: *Page, index: usize, bytes: []const u8, start: usize) void {
     const size = @max(bytes.len, min_cell_size);
-    const start = contentStart(page) - size;
     @memcpy(page.data[start..][0..bytes.len], bytes);
     @memset(page.data[start + bytes.len ..][0 .. size - bytes.len], 0);
-    setContentStart(page, start);
     const count: usize = cellCount(page);
     const pointers = page.data[pointerArray(page)..];
     @memmove(pointers[2 * index + 2 ..][0 .. 2 * (count - index)], pointers[2 * index ..][0 .. 2 * (count - index)]);
@@ -490,8 +525,16 @@ const Edit = struct {
         for (edit.insert) |cell| needed += 2 + @max(cell.len, min_cell_size);
         // セルの配列は、削除した数だけ縮む
         for (0..edit.remove) |_| try removeFromPage(pager, page, edit.start, needed > gapSize(page) + 2 * edit.remove);
-        if (needed > gapSize(page)) try defragment(pager, page);
-        for (edit.insert, edit.start..) |cell, i| insertInPage(page, i, cell);
+        for (edit.insert, edit.start..) |cell, i| {
+            const size = @max(cell.len, min_cell_size);
+            // セルの配列を伸ばす分は、続きの空きから取る
+            if (gapSize(page) >= 2) if (takeFreeBlock(page, size)) |start| {
+                placeInPage(page, i, cell, start);
+                continue;
+            };
+            if (gapSize(page) < size + 2) try defragment(pager, page);
+            insertInPage(page, i, cell);
+        }
     }
 };
 
@@ -825,7 +868,8 @@ pub const Cursor = struct {
         const max_size = 100;
         const offset = cellOffset(page, index) + @as(usize, if (isLeaf(page)) 0 else 4);
         const size = page.data[offset];
-        if (size > max_size or offset + 1 + size > self.pager.usable_size) return null;
+        // compareSimple は、レコードの後ろ 8 バイトまで読む
+        if (size > max_size or offset + 1 + size + 8 > page.data.len) return null;
         return record.compareSimple(page.data[offset + 1 ..][0..size], key, self.keys);
     }
 

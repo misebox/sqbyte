@@ -46,6 +46,8 @@ pub const Mutation = struct {
     /// INSERT で、値を指定されず DEFAULT の値になる列
     defaulted: []const usize = &.{},
     streams_source: bool = false,
+    /// 1 行の VALUES なら、その式。問い合わせを動かさずに計算する
+    single_values: ?[]const *Expr = null,
     conflict: ?ast.ConflictAction = null,
     definitions: []const ast.Upsert = &.{},
     upserts: []Upsert = &.{},
@@ -187,6 +189,8 @@ pub const Mutation = struct {
             const has_side_effects = self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active;
             self.streams_source = !reads_target and !has_side_effects;
             const is_single_row = select.cores.len == 1 and select.cores[0].values.len == 1;
+            const is_plain = query.limit == null and query.offset == null and query.sort_keys.len == 0;
+            if (is_single_row and is_plain and query.cores.len == 1 and query.cores[0].values.len == 1) self.single_values = query.cores[0].values[0];
             self.needs_savepoint = has_side_effects or !is_single_row or self.canReplace() or definition.upserts.len > 0;
         }
         try self.compileUpserts(binder, definition);
@@ -420,6 +424,10 @@ pub const Mutation = struct {
 
     fn runInsert(self: *Mutation) Error!void {
         const source = self.source orelse return self.insertOne(null);
+        if (self.single_values) |exprs| {
+            for (exprs, source.row) |expr, *value| try eval.evalInto(self.ctx, expr, value);
+            return self.insertOne(source.row);
+        }
         const mark = self.ctx.temp.mark();
         if (self.streams_source) {
             try source.open();

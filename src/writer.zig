@@ -131,6 +131,8 @@ pub const TableWriter = struct {
     triggers: program.TriggerSet,
     foreign_keys: foreign_key.Enforcer,
     buffer: std.ArrayList(u8) = .empty,
+    /// NOT NULL の列。先に通常の列、次に生成列
+    not_null: [2][]const usize = .{ &.{}, &.{} },
     /// 全ての列を、並びも値も変えずに保存できるか
     stores_values_as_given: bool = false,
     sequence: ?Sequence = null,
@@ -179,6 +181,14 @@ pub const TableWriter = struct {
             const storage = column.storage orelse break false;
             if (storage != i or column.affinity == .real) break false;
         } else true;
+        for (&self.not_null, [_]bool{ false, true }) |*positions, is_generated| {
+            var found: std.ArrayList(usize) = .empty;
+            for (table.columns, 0..) |column, i| {
+                const is_checked = column.is_not_null and i != table.rowid_alias and (column.generated != null) == is_generated;
+                if (is_checked) try found.append(arena, i);
+            }
+            positions.* = found.items;
+        }
         const visits = try arena.alloc(Visit, table.columns.len);
         @memset(visits, .waiting);
         for (0..visits.len) |position| try self.addGenerated(binder, visits, position);
@@ -392,11 +402,12 @@ pub const TableWriter = struct {
 
     /// 行そのものの制約を調べる。IGNORE で飛ばすべきなら false
     fn checkRow(self: *TableWriter, row: Row, conflict: ?ast.ConflictAction) Error!bool {
-        for ([_]bool{ false, true }) |checks_generated| {
+        for (self.not_null) |positions| {
             var is_replaced = false;
-            for (self.table.columns, row.values, 0..) |*column, *value, i| {
-                if ((column.generated != null) != checks_generated) continue;
-                if (!column.is_not_null or value.* != .null or i == self.table.rowid_alias) continue;
+            for (positions) |i| {
+                const value = &row.values[i];
+                if (value.* != .null) continue;
+                const column = &self.table.columns[i];
                 const action = conflict orelse column.not_null_conflict orelse .abort;
                 if (action == .ignore) return false;
                 if (action == .replace) {

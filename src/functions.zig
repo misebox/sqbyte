@@ -98,6 +98,14 @@ pub fn find(name: []const u8, arg_count: usize) Lookup {
     return .missing;
 }
 
+/// 同じ引数なら必ず同じ値を返すか
+pub fn isDeterministic(function: *const Function) bool {
+    for ([_][]const u8{ "random", "randomblob", "changes", "total_changes", "last_insert_rowid", "current_date", "current_time", "current_timestamp" }) |name| {
+        if (std.mem.eql(u8, function.name, name)) return false;
+    }
+    return true;
+}
+
 fn unused(_: Environment, _: []const Value) Error!Value {
     return .null;
 }

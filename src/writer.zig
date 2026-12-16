@@ -9,7 +9,6 @@ const record = @import("record.zig");
 const schema = @import("schema.zig");
 const value_module = @import("value.zig");
 const Binder = @import("binder.zig").Binder;
-const Scope = @import("binder.zig").Scope;
 const Context = @import("context.zig").Context;
 const Source = @import("source.zig").Source;
 const Allocator = std.mem.Allocator;
@@ -31,6 +30,8 @@ const IndexWriter = struct {
     pub fn keyOf(self: *const IndexWriter, writer: *TableWriter, row: Row) Error!?[]Value {
         const ctx = writer.ctx;
         writer.checked.scan.row.show(row.rowid, row.values);
+        ctx.is_deterministic = true;
+        defer ctx.is_deterministic = false;
         if (self.where) |where| if (!try eval.isTrue(ctx, where)) return null;
         const key = try ctx.arena().alloc(Value, self.exprs.len + 1);
         for (self.exprs, self.index.columns, key[0..self.exprs.len]) |expr, column, *value| {
@@ -101,6 +102,8 @@ pub const TableWriter = struct {
     indexes: []IndexWriter,
     checks: []Check,
     defaults: []?*Expr,
+    /// 生成列を、依存する列が先になるように並べたもの
+    generated: std.ArrayList(Generated) = .empty,
     /// CHECK や式インデックスが参照する、書き込み中の行
     checked: *Source,
     triggers: program.TriggerSet,
@@ -109,6 +112,7 @@ pub const TableWriter = struct {
     sequence: ?Sequence = null,
 
     const Check = struct { name: []const u8, expr: *Expr };
+    const Generated = struct { position: usize, expr: *Expr };
     const Sequence = struct { rowid: ?i64, value: i64, is_changed: bool = false };
 
     pub fn init(binder: *Binder, table: *const schema.Table, triggers: []const *schema.Trigger) Error!*TableWriter {
@@ -128,32 +132,45 @@ pub const TableWriter = struct {
             .triggers = try .init(binder, table, triggers),
             .foreign_keys = .{ .ctx = ctx, .arena = arena, .table = table },
         };
-        const saved = binder.scope;
-        defer binder.scope = saved;
-        var scope: Scope = .{ .sources = try arena.dupe(*Source, &.{checked}) };
-        binder.scope = &scope;
         for (table.indexes, self.indexes) |index, *writer| {
             writer.* = .{
                 .index = index,
                 .cursor = .init(&ctx.db.pager, index.root, .index, index.key_parts),
                 .exprs = try arena.alloc(?*Expr, index.columns.len),
-                .where = if (index.where_text) |text| try bindText(binder, text) else null,
+                .where = if (index.where_text) |text| try binder.bindDefinition(checked, text, .deterministic) else null,
             };
             for (index.columns, writer.exprs) |column, *expr| {
-                expr.* = if (column.column == null) try bindText(binder, column.text) else null;
+                expr.* = if (column.column == null) try binder.bindDefinition(checked, column.text, .deterministic) else null;
             }
         }
-        for (table.checks, self.checks) |check, *target| target.* = .{ .name = check.name, .expr = try bindText(binder, check.text) };
-        for (table.columns, self.defaults) |column, *default| {
-            default.* = if (column.default_text) |text| try bindText(binder, text) else null;
+        for (table.checks, self.checks) |check, *target| {
+            target.* = .{ .name = check.name, .expr = try binder.bindDefinition(checked, check.text, .no_subqueries) };
         }
+        for (table.columns, self.defaults) |column, *default| {
+            default.* = if (column.default_text) |text| try binder.bindDefinition(checked, text, .none) else null;
+        }
+        const visits = try arena.alloc(Visit, table.columns.len);
+        @memset(visits, .waiting);
+        for (0..visits.len) |position| try self.addGenerated(binder, visits, position);
         return self;
     }
 
-    fn bindText(binder: *Binder, text: []const u8) Error!*Expr {
-        const expr = try binder.parseExpression(text);
-        try binder.bind(expr);
-        return expr;
+    const Visit = enum { waiting, active, done };
+
+    fn addGenerated(self: *TableWriter, binder: *Binder, visits: []Visit, position: usize) Error!void {
+        const generated = self.table.columns[position].generated orelse return;
+        if (visits[position] == .done) return;
+        visits[position] = .active;
+        for (self.checked.columns) |*column| column.is_used = false;
+        const expr = try binder.bindDefinition(self.checked, generated.text, .deterministic);
+        var needed: std.ArrayList(usize) = .empty;
+        for (self.checked.columns, 0..) |column, i| if (column.is_used) try needed.append(self.arena, i);
+        for (needed.items) |other| {
+            if (visits[other] == .active) return self.ctx.fail("generated column loop on \"{s}\"", .{self.table.columns[position].name});
+            try self.addGenerated(binder, visits, other);
+        }
+        visits[position] = .done;
+        try self.generated.append(self.arena, .{ .position = position, .expr = expr });
     }
 
     pub fn reset(self: *TableWriter) void {
@@ -161,6 +178,20 @@ pub const TableWriter = struct {
         for (self.indexes) |*index| index.cursor.reset();
         self.buffer.clearAndFree(self.ctx.gpa);
         self.sequence = null;
+    }
+
+    /// 既存の行が、後から追加した最後の列の制約を満たすか
+    pub fn checkAddedColumn(self: *TableWriter) Error!void {
+        const position = self.table.columns.len - 1;
+        const column = self.table.columns[position];
+        const mark = self.ctx.temp.mark();
+        var is_present = try self.cursor.first();
+        while (is_present) : (is_present = try self.cursor.next()) {
+            defer self.ctx.temp.release(mark);
+            const row: Row = .{ .rowid = try self.cursor.rowidOfCurrent(), .values = try self.decodeCurrent(try self.cursor.rowidOfCurrent()) };
+            if (self.table.is_strict) try self.checkStrictType(column, row.values[position]);
+            _ = try self.checkRow(row, .abort);
+        }
     }
 
     pub fn defaultValue(self: *TableWriter, position: usize) Error!Value {
@@ -183,7 +214,9 @@ pub const TableWriter = struct {
         try btree.readPayload(&self.ctx.db.pager, payload, bytes);
         var fields = record.FieldIterator.init(bytes) orelse return error.Corrupt;
         const values = try arena.alloc(Value, self.table.columns.len);
-        for (self.table.columns, values, 0..) |column, *value, i| {
+        for (self.table.stored_columns) |i| {
+            const column = &self.table.columns[i];
+            const value = &values[i];
             value.* = try fields.next() orelse column.missing_value;
             if (i == self.table.rowid_alias) value.* = .{ .int = rowid };
             if (column.affinity == .real and value.* == .int) {
@@ -191,7 +224,21 @@ pub const TableWriter = struct {
                 value.* = .{ .real = real };
             }
         }
+        try self.computeGenerated(.{ .rowid = rowid, .values = values }, .unstored);
         return values;
+    }
+
+    fn computeGenerated(self: *TableWriter, row: Row, wanted: enum { all, unstored }) Error!void {
+        self.ctx.is_deterministic = true;
+        defer self.ctx.is_deterministic = false;
+        for (self.generated.items) |item| {
+            const column = &self.table.columns[item.position];
+            if (wanted == .unstored and !column.isVirtual()) continue;
+            self.checked.scan.row.show(row.rowid, row.values);
+            const value = &row.values[item.position];
+            value.* = try value_module.applyAffinity(try eval.eval(self.ctx, item.expr), column.affinity, self.ctx.arena());
+            if (wanted == .all and self.table.is_strict) try self.checkStrictType(column.*, value.*);
+        }
     }
 
     // ---- 行番号 ----
@@ -250,6 +297,7 @@ pub const TableWriter = struct {
 
     fn applyColumnTypes(self: *TableWriter, values: []Value) Error!void {
         for (self.table.columns, values) |column, *value| {
+            if (column.generated != null) continue;
             value.* = try value_module.applyAffinity(value.*, column.affinity, self.ctx.arena());
             if (self.table.is_strict) try self.checkStrictType(column, value.*);
         }
@@ -282,15 +330,21 @@ pub const TableWriter = struct {
 
     /// 行そのものの制約を調べる。IGNORE で飛ばすべきなら false
     fn checkRow(self: *TableWriter, row: Row, conflict: ?ast.ConflictAction) Error!bool {
-        for (self.table.columns, row.values, 0..) |column, *value, i| {
-            if (!column.is_not_null or value.* != .null or i == self.table.rowid_alias) continue;
-            const action = conflict orelse column.not_null_conflict orelse .abort;
-            if (action == .ignore) return false;
-            if (action == .replace) {
-                value.* = try value_module.applyAffinity(try self.defaultValue(i), column.affinity, self.ctx.arena());
-                if (value.* != .null) continue;
+        for ([_]bool{ false, true }) |checks_generated| {
+            var is_replaced = false;
+            for (self.table.columns, row.values, 0..) |column, *value, i| {
+                if ((column.generated != null) != checks_generated) continue;
+                if (!column.is_not_null or value.* != .null or i == self.table.rowid_alias) continue;
+                const action = conflict orelse column.not_null_conflict orelse .abort;
+                if (action == .ignore) return false;
+                if (action == .replace) {
+                    value.* = try value_module.applyAffinity(try self.defaultValue(i), column.affinity, self.ctx.arena());
+                    is_replaced = true;
+                    if (value.* != .null) continue;
+                }
+                return self.violate(if (action == .replace) .abort else action, "NOT NULL constraint failed: {s}.{s}", .{ self.table.name, column.name });
             }
-            return self.violate(if (action == .replace) .abort else action, "NOT NULL constraint failed: {s}.{s}", .{ self.table.name, column.name });
+            if (is_replaced) try self.computeGenerated(row, .all);
         }
         self.checked.scan.row.values = row.values;
         self.checked.scan.row.rowid = row.rowid;
@@ -316,7 +370,12 @@ pub const TableWriter = struct {
                     if (outcome != .written) return outcome;
                 }
             }
-            for (self.indexes, keys) |*index, key| {
+            // SQLite と同じく、新しいインデックスから調べる
+            var position = self.indexes.len;
+            while (position > 0) {
+                position -= 1;
+                const index = &self.indexes[position];
+                const key = keys[position];
                 if (!index.index.is_unique or key == null) continue;
                 const action = conflict orelse index.index.conflict orelse .abort;
                 if ((action == .replace) != is_replacing) continue;
@@ -403,9 +462,9 @@ pub const TableWriter = struct {
     }
 
     fn encodeRow(self: *TableWriter, row: Row) Error!void {
-        const stored = try self.ctx.arena().alloc(Value, row.values.len);
-        for (row.values, stored, self.table.columns, 0..) |value, *target, column, i| {
-            target.* = if (i == self.table.rowid_alias) .null else storedForm(value, column.affinity);
+        const stored = try self.ctx.arena().alloc(Value, self.table.stored_columns.len);
+        for (self.table.stored_columns, stored) |i, *target| {
+            target.* = if (i == self.table.rowid_alias) .null else storedForm(row.values[i], self.table.columns[i].affinity);
         }
         try record.encode(self.ctx.gpa, &self.buffer, stored);
     }
@@ -418,11 +477,13 @@ pub const TableWriter = struct {
         if (numeric != .null and numeric != .int) return self.ctx.db.fail(error.Constraint, "datatype mismatch", .{});
         if (numeric == .int) row.rowid = numeric.int;
         try self.applyColumnTypes(values);
-        if (self.triggers.has(.before)) {
+        if (self.triggers.has(.before, .insert)) {
+            try self.computeGenerated(row, .all);
             if (!try self.triggers.fire(.before, null, row)) return .{ .ignored, row };
         }
         if (numeric == .null) row.rowid = try self.nextRowid();
         if (self.table.rowid_alias) |alias| values[alias] = .{ .int = row.rowid };
+        try self.computeGenerated(row, .all);
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
         const keys = try self.indexKeys(row);
         const outcome = try self.resolveClashes(row, null, keys, conflict, upserts);
@@ -442,7 +503,7 @@ pub const TableWriter = struct {
         try self.foreign_keys.afterChange(null, row);
         self.ctx.db.countChange();
         self.ctx.db.last_insert_rowid = row.rowid;
-        if (self.triggers.has(.after)) _ = try self.triggers.fire(.after, null, row);
+        _ = try self.triggers.fire(.after, null, row);
         return .{ .written, row };
     }
 
@@ -456,7 +517,8 @@ pub const TableWriter = struct {
             if (self.table.rowid_alias) |alias| values[alias] = numeric;
         }
         try self.applyColumnTypes(values);
-        if (self.triggers.has(.before)) {
+        try self.computeGenerated(row, .all);
+        if (self.triggers.has(.before, .update)) {
             if (!try self.triggers.fire(.before, old, row)) return .{ .ignored, row };
             // トリガーが対象の行を消したら、更新しない
             if (!try self.cursor.seekRowid(old.rowid)) return .{ .ignored, row };
@@ -483,7 +545,7 @@ pub const TableWriter = struct {
         }
         try self.foreign_keys.afterChange(old, row);
         self.ctx.db.countChange();
-        if (self.triggers.has(.after)) _ = try self.triggers.fire(.after, old, row);
+        _ = try self.triggers.fire(.after, old, row);
         return .{ .written, row };
     }
 
@@ -498,7 +560,7 @@ pub const TableWriter = struct {
     /// 削除した行を返す。行がないか、トリガーが中止したら null
     pub fn deleteRow(self: *TableWriter, rowid: i64, fires_triggers: bool) Error!?Row {
         const row = try self.load(rowid) orelse return null;
-        if (fires_triggers and self.triggers.has(.before)) {
+        if (fires_triggers and self.triggers.has(.before, .delete)) {
             if (!try self.triggers.fire(.before, row, null)) return null;
             if (!try self.cursor.seekRowid(rowid)) return null;
         }
@@ -509,7 +571,7 @@ pub const TableWriter = struct {
         try self.foreign_keys.afterChange(row, null);
         if (!fires_triggers) return row;
         self.ctx.db.countChange();
-        if (self.triggers.has(.after)) _ = try self.triggers.fire(.after, row, null);
+        _ = try self.triggers.fire(.after, row, null);
         return row;
     }
 

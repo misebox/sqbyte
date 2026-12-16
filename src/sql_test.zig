@@ -259,6 +259,40 @@ test "WAL では読み取り中も別の接続が書き込める" {
     try expectSql(reader, "PRAGMA journal_mode = delete", "error: database is locked");
 }
 
+test "UPSERT で更新すると、UPDATE トリガーが起動する" {
+    try expectFresh(
+        \\CREATE TABLE t(a UNIQUE, b); CREATE TABLE log(x);
+        \\CREATE TRIGGER i BEFORE INSERT ON t BEGIN INSERT INTO log VALUES('insert'); END;
+        \\CREATE TRIGGER j AFTER INSERT ON t BEGIN INSERT INTO log VALUES('inserted'); END;
+        \\CREATE TRIGGER u AFTER UPDATE OF b ON t BEGIN INSERT INTO log VALUES(old.b || new.b); END;
+        \\INSERT INTO t VALUES(1, 2), (1, 3) ON CONFLICT DO UPDATE SET b = excluded.b;
+        \\SELECT * FROM log;
+    , "insert\ninserted\ninsert\n23");
+}
+
+test "生成列" {
+    const setup =
+        \\CREATE TABLE t(w INT GENERATED ALWAYS AS (m * 5), m AS (a * 2) STORED, a INT, x TEXT AS (typeof(c)) CHECK(x <> 'blob'), c NOT NULL);
+        \\INSERT INTO t VALUES(1, 5.5), (3, 'abc');
+    ;
+    try expectFresh(setup ++ "SELECT * FROM t; PRAGMA table_info(t)", "10|2|1|real|5.5\n30|6|3|text|abc\n0|a|INT|0|NULL|0\n1|c||1|NULL|0");
+    try expectFresh(setup ++
+        \\CREATE INDEX i ON t(w); CREATE INDEX p ON t(x) WHERE w > 20;
+        \\UPDATE t SET a = a + 100 WHERE w = 10 RETURNING m, w;
+        \\INSERT INTO t(a, c) VALUES(2, 1) ON CONFLICT DO NOTHING;
+        \\SELECT a, w FROM t WHERE w > 10 ORDER BY w; PRAGMA integrity_check;
+    , "202|1010\n2|20\n3|30\n101|1010\nok");
+    try expectFresh(setup ++ "INSERT INTO t(a, c) VALUES(1, x'00')", "error: CHECK constraint failed: x <> 'blob'");
+    try expectFresh(setup ++ "INSERT INTO t(w, c) VALUES(1, 2)", "error: cannot INSERT into generated column \"w\"");
+    try expectFresh(setup ++ "UPDATE t SET w = 1", "error: cannot UPDATE generated column \"w\"");
+    try expectFresh(setup ++
+        \\ALTER TABLE t ADD COLUMN z AS (a || c) NOT NULL; ALTER TABLE t DROP COLUMN x; ALTER TABLE t RENAME COLUMN a TO b;
+        \\SELECT * FROM t; PRAGMA integrity_check;
+    , "10|2|1|5.5|15.5\n30|6|3|abc|3abc\nok");
+    try expectFresh("CREATE TABLE t(a, b AS (c), c AS (a + b))", "error: generated column loop on \"c\"");
+    try expectFresh("CREATE TABLE t(a, b AS (random()))", "error: non-deterministic functions prohibited in table definitions");
+}
+
 test "縮めた後でもセーブポイントまで戻せる" {
     try expectFresh(
         \\PRAGMA auto_vacuum = incremental; CREATE TABLE t(a UNIQUE, b);

@@ -127,7 +127,6 @@ fn parseClock(text: []const u8) ?i64 {
 }
 
 fn parseMoment(text: []const u8) ?Moment {
-    if (std.ascii.eqlIgnoreCase(text, "now")) return .{ .ms = os.nowMs() + unix_epoch_ms };
     if (digitsAt(text, 0, 4)) |year| if (charAt(text, 4) == '-') {
         const month = digitsAt(text, 5, 2) orelse return null;
         const day = digitsAt(text, 8, 2) orelse return null;
@@ -220,8 +219,13 @@ fn applyOffset(moment: *Moment, text: []const u8) bool {
     return false;
 }
 
+fn currentMoment(env: Environment) Error!Moment {
+    if (env.ctx.is_deterministic) return env.ctx.fail("non-deterministic use of the current time in a table definition", .{});
+    return .{ .ms = os.nowMs() + unix_epoch_ms };
+}
+
 fn momentOf(env: Environment, args: []const Value) Error!?Moment {
-    if (args.len == 0) return .{ .ms = os.nowMs() + unix_epoch_ms };
+    if (args.len == 0) return try currentMoment(env);
     var raw_number: ?f64 = null;
     var moment: Moment = switch (args[0]) {
         .null => return null,
@@ -230,6 +234,7 @@ fn momentOf(env: Environment, args: []const Value) Error!?Moment {
             break :number fromJulian(raw_number.?) orelse .{ .ms = -1 };
         },
         .text, .blob => |text| text: {
+            if (std.ascii.eqlIgnoreCase(text, "now")) break :text try currentMoment(env);
             const parsed = value_module.parseNumberPrefix(text);
             if (parsed.is_complete) raw_number = value_module.toReal(parsed.value);
             break :text parseMoment(text) orelse if (raw_number != null) .{ .ms = -1 } else return null;

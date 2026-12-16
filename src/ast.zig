@@ -293,10 +293,13 @@ pub const ColumnDef = struct {
     is_not_null: bool = false,
     not_null_conflict: ?ConflictAction = null,
     default_text: ?[]const u8 = null,
+    generated: ?Generated = null,
     /// 解析した SQL の中での範囲
     start: u32 = 0,
     end: u32 = 0,
 };
+
+pub const Generated = struct { text: []const u8, is_stored: bool };
 
 pub const UniqueConstraint = struct {
     columns: []KeyColumn,

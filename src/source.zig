@@ -128,6 +128,8 @@ pub const TableScan = struct {
     index_cursor: btree.Cursor = undefined,
     row: RowDecoder = .{},
     index_row: RowDecoder = .{},
+    /// 保存されていない列の値を求める式。参照されない列は null
+    computed: []?*Expr,
     /// テーブルの列がインデックスの何番目にあるか
     index_positions: []u16 = &.{},
     is_row_loaded: bool = false,
@@ -364,14 +366,16 @@ pub const TableScan = struct {
     fn column(self: *TableScan, ctx: *Context, index: u16) Error!Value {
         if (index == rowid_column or index == self.table.rowid_alias) return .{ .int = self.rowid };
         const definition = &self.table.columns[index];
-        const stored = if (self.path.kind == .index and self.index_positions[index] != no_position and !self.is_row_loaded)
+        const is_indexed = self.path.kind == .index and self.index_positions[index] != no_position and !self.is_row_loaded;
+        if (!is_indexed) if (self.computed[index]) |expr| return value_module.applyAffinity(try eval.eval(ctx, expr), definition.affinity, ctx.arena());
+        const stored =if (is_indexed)
             try self.index_row.column(ctx, self.index_positions[index]) orelse return error.Corrupt
         else stored: {
             if (!self.is_row_loaded) {
                 if (self.path.kind == .index and !try self.cursor.seekRowid(self.rowid)) return error.Corrupt;
                 try self.loadRow(ctx);
             }
-            break :stored try self.row.column(ctx, index) orelse return definition.missing_value;
+            break :stored try self.row.column(ctx, definition.storage.?) orelse return definition.missing_value;
         };
         // REAL 列の整数値は、ファイル上では整数として保存されている
         if (stored == .int and definition.affinity == .real) return .{ .real = @floatFromInt(stored.int) };

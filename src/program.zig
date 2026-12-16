@@ -150,17 +150,19 @@ pub const TriggerSet = struct {
         return set;
     }
 
-    pub fn has(self: *const TriggerSet, timing: ast.TriggerTiming) bool {
-        for (self.items) |item| if (item.definition.timing == timing) return true;
+    pub fn has(self: *const TriggerSet, timing: ast.TriggerTiming, event: ast.TriggerEvent) bool {
+        for (self.items) |item| if (item.definition.timing == timing and item.definition.event == event) return true;
         return false;
     }
 
     /// RAISE(IGNORE) で中止されたら false
     pub fn fire(self: *TriggerSet, timing: ast.TriggerTiming, old: ?Row, new: ?Row) Error!bool {
+        const event: ast.TriggerEvent = if (old == null) .insert else if (new == null) .delete else .update;
+        if (!self.has(timing, event)) return true;
         if (old) |row| self.old.scan.row.show(row.rowid, row.values);
         if (new) |row| self.new.scan.row.show(row.rowid, row.values);
         for (self.items) |*item| {
-            if (item.definition.timing != timing or item.definition.is_running) continue;
+            if (item.definition.timing != timing or item.definition.event != event or item.definition.is_running) continue;
             self.run(item, old != null, new != null) catch |err| {
                 if (err == error.Ignore) return false;
                 return err;

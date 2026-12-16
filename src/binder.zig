@@ -44,7 +44,11 @@ pub const Scope = struct {
     used_mask: u64 = 0,
     /// これまでに解決した FROM 句で、最後の RIGHT JOIN の位置。なければ 0
     right_join: usize = 0,
+    restriction: Restriction = .none,
 };
+
+/// 表やインデックスの定義に書いた式で、使えないもの
+pub const Restriction = enum { none, no_subqueries, deterministic };
 
 const CteScope = struct {
     parent: ?*const CteScope,
@@ -74,6 +78,17 @@ pub const Binder = struct {
     pub fn parseExpression(self: *Binder, text: []const u8) Error!*Expr {
         var parser = parser_module.Parser.init(self.arena, text, self.parameters);
         return parser.expression() catch |err| self.ctx.parseFailure(&parser, err);
+    }
+
+    /// 表の定義に書いた式を、その表の行だけを参照する式として解決する
+    pub fn bindDefinition(self: *Binder, source: *Source, text: []const u8, restriction: Restriction) Error!*Expr {
+        const saved = self.scope;
+        defer self.scope = saved;
+        var scope: Scope = .{ .sources = try self.arena.dupe(*Source, &.{source}), .restriction = restriction };
+        self.scope = &scope;
+        const expr = try self.parseExpression(text);
+        try self.bind(expr);
+        return expr;
     }
 
     fn parseSelect(self: *Binder, text: []const u8) Error!*ast.Select {
@@ -200,10 +215,23 @@ pub const Binder = struct {
         }
     }
 
+    /// 保存されていない列を読むなら、値を求める式も用意する
+    fn useColumn(self: *Binder, source: *Source, index: u16) Error!void {
+        if (index == rowid_column) return;
+        const was_used = source.columns[index].is_used;
+        source.columns[index].is_used = true;
+        if (source.scan != .table) return;
+        const scan = &source.scan.table;
+        const column = &scan.table.columns[index];
+        if (!column.isVirtual() or scan.computed[index] != null) return;
+        if (was_used) return self.ctx.fail("generated column loop on \"{s}\"", .{column.name});
+        scan.computed[index] = try self.bindDefinition(source, column.generated.?.text, .deterministic);
+    }
+
     fn columnOf(self: *Binder, scope: *Scope, position: usize, index: u16) Error!Expr {
         const source = scope.sources[position];
         scope.used_mask |= @as(u64, 1) << @intCast(position);
-        if (index != rowid_column) source.columns[index].is_used = true;
+        try self.useColumn(source, index);
         if (scope.is_in_aggregate) return .{ .column = .{ .source = source, .index = index } };
         return self.afterWindows(scope, if (scope.is_after_grouping) try self.bareColumn(scope.aggregation.?, source, index) else .{ .column = .{ .source = source, .index = index } });
     }
@@ -534,6 +562,7 @@ pub const Binder = struct {
     fn bindSubquery(self: *Binder, subquery: *ast.Subquery) Error!void {
         if (subquery.query != null) return;
         const scope = self.scope;
+        if (scope) |outer| if (outer.restriction != .none) return self.ctx.fail("subqueries prohibited in table definitions", .{});
         const saved_mask = if (scope) |outer| outer.used_mask else 0;
         if (scope) |outer| outer.used_mask = 0;
         subquery.query = try self.compileSelect(subquery.select);
@@ -556,6 +585,8 @@ pub const Binder = struct {
             .missing => return self.ctx.fail("no such function: {s}", .{call.name}),
         }
         if (call.is_star) return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
+        if (self.scope) |scope| if (scope.restriction == .deterministic and !functions.isDeterministic(call.function.?))
+            return self.ctx.fail("non-deterministic functions prohibited in table definitions", .{});
         try self.bindAll(call.args);
         for (call.args) |arg| {
             if (arg.* == .scalar_select and arg.scalar_select.query.?.columns.len != 1) return self.ctx.fail("sub-select returns {d} columns - expected 1", .{arg.scalar_select.query.?.columns.len});
@@ -621,7 +652,9 @@ pub const Binder = struct {
         source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .table = .{
             .table = table,
             .cursor = .init(&self.ctx.db.pager, table.root, .table, &.{}),
+            .computed = try self.arena.alloc(?*Expr, table.columns.len),
         } } };
+        @memset(source.scan.table.computed, null);
         source.scan.table.row.fields = try self.arena.alloc(@typeInfo(@TypeOf(source.scan.table.row.fields)).pointer.child, table.columns.len);
         try self.read_tables.append(self.arena, table);
         return source;

@@ -98,7 +98,8 @@ pub const Mutation = struct {
 
         var triggers: std.ArrayList(*schema.Trigger) = .empty;
         for (definitions) |trigger| {
-            if (trigger.event == event and watches(trigger, changed_columns)) try triggers.append(binder.arena, trigger);
+            const is_upsert = event == .insert and trigger.event == .update and changed_columns.len > 0;
+            if ((trigger.event == event or is_upsert) and watches(trigger, changed_columns)) try triggers.append(binder.arena, trigger);
         }
         if (is_view and triggers.items.len == 0) return ctx.fail("cannot modify {s} because it is a view", .{name});
         const mutation = try binder.arena.create(Mutation);
@@ -133,7 +134,9 @@ pub const Mutation = struct {
     }
 
     fn compileInsert(binder: *Binder, definition: *ast.Insert) Error!*Mutation {
-        const self = try create(binder, .insert, definition.table, definition.alias, &.{});
+        var changed: std.ArrayList(ast.Assignment) = .empty;
+        for (definition.upserts) |upsert| if (upsert.assignments) |assignments| try changed.appendSlice(binder.arena, assignments);
+        const self = try create(binder, .insert, definition.table, definition.alias, changed.items);
         const ctx = binder.ctx;
         const table = self.writer.table;
         self.conflict = definition.on_conflict;
@@ -145,12 +148,14 @@ pub const Mutation = struct {
                 target.* = table.columnPosition(name);
                 if (target.* == null and (!schema.isRowidName(name) or self.is_view))
                     return ctx.fail("table {s} has no column named {s}", .{ table.name, name });
+                if (target.*) |position| if (table.columns[position].generated != null)
+                    return ctx.fail("cannot INSERT into generated column \"{s}\"", .{table.columns[position].name});
             }
             self.targets = targets;
         } else {
-            const targets = try binder.arena.alloc(?usize, table.columns.len);
-            for (targets, 0..) |*target, i| target.* = i;
-            self.targets = targets;
+            var targets: std.ArrayList(?usize) = .empty;
+            for (table.columns, 0..) |column, i| if (column.generated == null) try targets.append(binder.arena, i);
+            self.targets = targets.items;
         }
         if (definition.select) |select| {
             const reads_before = binder.read_tables.items.len;
@@ -158,8 +163,8 @@ pub const Mutation = struct {
             const width = query.columns.len;
             if (definition.columns.len > 0 and width != definition.columns.len)
                 return ctx.fail("{d} values for {d} columns", .{ width, definition.columns.len });
-            if (definition.columns.len == 0 and width != table.columns.len)
-                return ctx.fail("table {s} has {d} columns but {d} values were supplied", .{ table.name, table.columns.len, width });
+            if (definition.columns.len == 0 and width != self.targets.len)
+                return ctx.fail("table {s} has {d} columns but {d} values were supplied", .{ table.name, self.targets.len, width });
             self.source = query;
             const reads_target = for (binder.read_tables.items[reads_before..]) |read| {
                 if (read == table) break true;
@@ -216,6 +221,7 @@ pub const Mutation = struct {
             for (definition.columns, exprs) |name, expr| {
                 const position = table.columnPosition(name);
                 if (position == null and (!schema.isRowidName(name) or self.is_view)) return self.ctx.fail("no such column: {s}", .{name});
+                if (position) |i| if (table.columns[i].generated != null) return self.ctx.fail("cannot UPDATE generated column \"{s}\"", .{table.columns[i].name});
                 try assignments.append(binder.arena, .{ .position = position, .expr = expr });
             }
         }

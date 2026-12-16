@@ -41,6 +41,7 @@ const Kind = enum {
     synchronous,
     table_info,
     table_list,
+    table_xinfo,
     user_version,
     wal_autocheckpoint,
     wal_checkpoint,
@@ -56,7 +57,8 @@ pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
     const kind = kindOf(name) orelse return &.{};
     return switch (kind) {
         .table_info => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk" },
-        .table_list => &.{ "schema", "name", "type", "ncol", "wr", "strict" },
+        .table_xinfo => &.{ "cid", "name", "type", "notnull", "dflt_value", "pk", "hidden" },
+        .table_list => &.{ "schema","name", "type", "ncol", "wr", "strict" },
         .index_list => &.{ "seq", "name", "unique", "origin", "partial" },
         .index_info => &.{ "seqno", "cid", "name" },
         .foreign_key_check => &.{ "table", "rowid", "parent", "fkid" },
@@ -200,7 +202,7 @@ pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const
         },
         .database_list => try report.add(&.{ .{ .int = 0 }, .{ .text = "main" }, .{ .text = if (pager.file == null) "" else pager.path } }),
         .table_list => try report.tableList(),
-        .table_info => if (argument) |table| try report.tableInfo(table),
+        .table_info, .table_xinfo => if (argument) |table| try report.tableInfo(table, kind == .table_xinfo),
         .index_list => if (argument) |table| try report.indexList(table),
         .index_info => if (argument) |index| try report.indexInfo(index),
         .foreign_key_check => if (argument) |table| {
@@ -235,30 +237,38 @@ const Report = struct {
         }
     }
 
-    fn tableInfo(self: *Report, name: []const u8) Error!void {
-        if (self.ctx.db.schema.findView(name)) |view| return self.viewInfo(view);
+    /// 生成列は table_xinfo だけに現れる
+    fn tableInfo(self: *Report, name: []const u8, is_extended: bool) Error!void {
+        const width: usize = if (is_extended) 7 else 6;
+        if (self.ctx.db.schema.findView(name)) |view| return self.viewInfo(view, width);
         const table = self.ctx.db.schema.findTable(name) orelse return;
-        for (table.columns, 0..) |column, i| {
+        var number: i64 = 0;
+        for (table.columns) |column| {
+            if (column.generated != null and !is_extended) continue;
+            defer number += 1;
             const key_position = for (table.primary_key, 1..) |key, position| {
                 if (std.ascii.eqlIgnoreCase(key.name, column.name)) break position;
             } else 0;
-            try self.add(&.{
-                .{ .int = @intCast(i) },
+            const row = [_]Value{
+                .{ .int = number },
                 .{ .text = column.name },
                 .{ .text = column.type_name },
                 flag(column.is_not_null),
                 if (column.default_text) |text| .{ .text = text } else .null,
                 .{ .int = @intCast(key_position) },
-            });
+                .{ .int = if (column.generated) |generated| if (generated.is_stored) 3 else 2 else 0 },
+            };
+            try self.add(row[0..width]);
         }
     }
 
-    fn viewInfo(self: *Report, view: *schema.View) Error!void {
+    fn viewInfo(self: *Report, view: *schema.View, width: usize) Error!void {
         var parameters: Parameters = .{};
         var binder: Binder = .{ .ctx = self.ctx, .arena = self.ctx.program_arena, .schema = self.ctx.db.schema, .parameters = &parameters };
         const query = try binder.compileView(view);
         for (query.columns, 0..) |column, i| {
-            try self.add(&.{ .{ .int = @intCast(i) }, .{ .text = column.name }, .{ .text = column.type_name }, flag(false), .null, flag(false) });
+            const row = [_]Value{ .{ .int = @intCast(i) }, .{ .text = column.name }, .{ .text = column.type_name }, flag(false), .null, flag(false), flag(false) };
+            try self.add(row[0..width]);
         }
     }
 

@@ -1280,11 +1280,12 @@ pub const Parser = struct {
                     const columns = try self.arena.dupe([]const u8, &.{column_name});
                     try builder.foreign_keys.append(self.arena, try self.references(columns));
                 },
-                .GENERATED, .AS => return self.fail("generated columns are not supported", .{}),
+                .GENERATED, .AS => column.generated = try self.generatedValue(column_name),
                 else => break,
             }
             constraint_name = null;
         }
+        if (column.generated != null and column.default_text != null) return self.fail("cannot use DEFAULT on a generated column", .{});
         column.end = self.previous_end;
         try builder.columns.append(self.arena, column);
     }
@@ -1308,13 +1309,28 @@ pub const Parser = struct {
         return self.textSince(start);
     }
 
-    fn checkConstraint(self: *Parser, constraint_name: ?[]const u8) Error!ast.CheckConstraint {
-        self.advance();
+    fn generatedValue(self: *Parser, column_name: []const u8) Error!ast.Generated {
+        if (self.accept(.GENERATED)) try self.expect(.ALWAYS);
+        try self.expect(.AS);
+        const body = try self.parenthesizedText();
+        const is_stored = self.acceptWord("stored");
+        if (!is_stored and !self.accept(.VIRTUAL) and self.at(.identifier))
+            return self.fail("error in generated column \"{s}\"", .{column_name});
+        return .{ .text = body, .is_stored = is_stored };
+    }
+
+    fn parenthesizedText(self: *Parser) Error![]const u8 {
         try self.expect(.left_paren);
         const start = self.token.start;
         _ = try self.expression();
         const body = self.textSince(start);
         try self.expect(.right_paren);
+        return body;
+    }
+
+    fn checkConstraint(self: *Parser, constraint_name: ?[]const u8) Error!ast.CheckConstraint {
+        self.advance();
+        const body = try self.parenthesizedText();
         _ = try self.onConflict();
         return .{ .name = constraint_name orelse body, .text = body };
     }

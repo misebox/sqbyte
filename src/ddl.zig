@@ -199,10 +199,10 @@ const Editor = struct {
         if (definition.is_without_rowid) return self.ctx.fail("WITHOUT ROWID tables are not supported", .{});
         for (definition.uniques) |unique| {
             for (unique.columns) |key| {
-                const is_found = for (definition.columns) |column| {
-                    if (std.ascii.eqlIgnoreCase(column.name, key.name)) break true;
-                } else false;
-                if (!is_found) return self.ctx.fail("table {s} has no column named {s}", .{ definition.name, key.name });
+                const found = for (definition.columns) |column| {
+                    if (std.ascii.eqlIgnoreCase(column.name, key.name)) break column;
+                } else return self.ctx.fail("table {s} has no column named {s}", .{ definition.name, key.name });
+                if (unique.is_primary and found.generated != null) return self.ctx.fail("generated columns cannot be part of the PRIMARY KEY", .{});
             }
         }
         if (definition.is_strict) for (definition.columns) |column| try self.checkStrictColumn(definition.name, column);
@@ -232,6 +232,9 @@ const Editor = struct {
     }
 
     fn openWriter(self: *Editor, table: *const schema.Table) Error!*TableWriter {
+        for (table.columns) |column| {
+            if (column.generated == null) break;
+        } else return self.ctx.fail("must have at least one non-generated column", .{});
         var compiler = self.binder();
         return .init(&compiler, table, &.{});
     }
@@ -435,17 +438,19 @@ const Editor = struct {
         if (has_key) return self.ctx.fail("Cannot add a PRIMARY KEY or UNIQUE column", .{});
         const name = table.name;
         const has_rows = try self.hasRows(table);
-        const default = if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
+        if (column.generated) |generated| if (generated.is_stored and has_rows) return self.ctx.fail("cannot add a STORED column", .{});
+        const default =if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
         if (has_rows and default == null) return self.ctx.fail("Cannot add a column with non-constant default", .{});
-        if (has_rows and column.is_not_null and default.? == .null) return self.ctx.fail("Cannot add a NOT NULL column with default value NULL", .{});
+        if (has_rows and column.is_not_null and column.generated == null and default.? == .null) return self.ctx.fail("Cannot add a NOT NULL column with default value NULL", .{});
         const check_count = table.checks.len;
         const end = (try self.reparse(table)).columns_end;
         try self.replaceTableText(table, try std.mem.concat(self.arena, u8, &.{ table.text[0..end], ", ", text, table.text[end..] }));
-        for (self.db.schema.findTable(name).?.checks) |check| {
-            if (check_count == self.db.schema.findTable(name).?.checks.len) break;
-            const sql = try std.fmt.allocPrint(self.arena, "SELECT 1 FROM {s} WHERE NOT ({s})", .{ try quoteName(self.arena, name), check.text });
-            if (try program.hasRow(self.ctx, sql, &.{})) return self.ctx.constraint("CHECK constraint failed: {s}", .{check.name});
-        }
+        const changed = self.db.schema.findTable(name) orelse return error.Corrupt;
+        const is_checked = changed.checks.len > check_count or changed.is_strict or (column.generated != null and column.is_not_null);
+        if (!is_checked) return;
+        const writer = try self.openWriter(changed);
+        defer writer.reset();
+        try writer.checkAddedColumn();
     }
 
     fn hasRows(self: *Editor, table: *const schema.Table) Error!bool {
@@ -467,8 +472,9 @@ const Editor = struct {
         const start = if (position + 1 < columns.len) columns[position].start else columns[position - 1].end;
         const end = if (position + 1 < columns.len) columns[position + 1].start else columns[position].end;
         const root = table.root;
+        const storage = table.columns[position].storage;
         try self.replaceTableText(table, try std.mem.concat(self.arena, u8, &.{ table.text[0..start], table.text[end..] }));
-        try self.removeStoredColumn(root, position);
+        if (storage) |stored_position| try self.removeStoredColumn(root, stored_position);
     }
 
     fn removeStoredColumn(self: *Editor, root: u32, position: usize) Error!void {

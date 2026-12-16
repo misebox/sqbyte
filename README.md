@@ -69,7 +69,7 @@ const bytes = db.serialize();
 
 ## 対応範囲
 
-- 表、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`AUTOINCREMENT`
+- 表、生成列、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`AUTOINCREMENT`
 - `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約、ウィンドウ関数
 - UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
 - 文字列・数値・日付関数

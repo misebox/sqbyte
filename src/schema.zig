@@ -24,6 +24,13 @@ pub const Column = struct {
     default_text: ?[]const u8 = null,
     /// 列の追加より前に書かれた行が返す値
     missing_value: Value = .null,
+    generated: ?ast.Generated = null,
+    /// レコードの中での位置。保存しない列は null
+    storage: ?u16 = null,
+
+    pub fn isVirtual(self: *const Column) bool {
+        return if (self.generated) |generated| !generated.is_stored else false;
+    }
 };
 
 pub const IndexColumn = struct {
@@ -52,6 +59,8 @@ pub const Table = struct {
     name: []const u8,
     root: u32,
     columns: []Column,
+    /// レコードに保存する列を、保存する順に並べたもの
+    stored_columns: []const u16 = &.{},
     rowid_alias: ?usize = null,
     rowid_conflict: ?ast.ConflictAction = null,
     is_autoincrement: bool = false,
@@ -235,7 +244,8 @@ pub const Schema = struct {
     pub fn addTable(self: *Schema, arena: Allocator, definition: ast.CreateTable, root: u32) Error!void {
         const table = try arena.create(Table);
         const columns = try arena.alloc(Column, definition.columns.len);
-        for (definition.columns, columns) |column, *target| {
+        var stored: std.ArrayList(u16) = .empty;
+        for (definition.columns, columns, 0..) |column, *target, i| {
             target.* = .{
                 .name = column.name,
                 .type_name = column.type_name,
@@ -245,12 +255,17 @@ pub const Schema = struct {
                 .not_null_conflict = column.not_null_conflict,
                 .default_text = column.default_text,
                 .missing_value = if (column.default_text) |text| try constantValue(arena, text, .fromDeclaration(column.type_name)) orelse .null else .null,
+                .generated = column.generated,
             };
+            if (target.isVirtual()) continue;
+            target.storage = @intCast(stored.items.len);
+            try stored.append(arena, @intCast(i));
         }
         table.* = .{
             .name = definition.name,
             .root = root,
             .columns = columns,
+            .stored_columns = stored.items,
             .is_autoincrement = definition.is_autoincrement,
             .is_strict = definition.is_strict,
             .checks = definition.checks,

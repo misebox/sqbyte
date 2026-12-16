@@ -469,7 +469,7 @@ fn satisfyOrder(arena: Allocator, query: *select_module.Query, core: *select_mod
 fn coveringScan(source: *const Source) ?Path {
     if (source.scan != .table) return null;
     const table = source.scan.table.table;
-    const stored_columns = table.columns.len - @intFromBool(table.rowid_alias != null);
+    const stored_columns = table.stored_columns.len - @intFromBool(table.rowid_alias != null);
     var narrowest: ?*const schema.Index = null;
     for (table.indexes) |index| {
         if (index.where_text != null or index.columns.len + 1 >= stored_columns) continue;

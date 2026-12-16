@@ -270,6 +270,13 @@ test "UPSERT で更新すると、UPDATE トリガーが起動する" {
     , "insert\ninserted\ninsert\n23");
 }
 
+test "UPSERT の更新は、制約の ON CONFLICT に従わない" {
+    try expectFresh(
+        \\CREATE TABLE t(a UNIQUE ON CONFLICT REPLACE); INSERT INTO t VALUES(1), (2);
+        \\INSERT INTO t VALUES(1) ON CONFLICT DO UPDATE SET a = 2;
+    , "error: UNIQUE constraint failed: t.a");
+}
+
 test "生成列" {
     const setup =
         \\CREATE TABLE t(w INT GENERATED ALWAYS AS (m * 5), m AS (a * 2) STORED, a INT, x TEXT AS (typeof(c)) CHECK(x <> 'blob'), c NOT NULL);

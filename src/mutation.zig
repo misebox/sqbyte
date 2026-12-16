@@ -414,7 +414,8 @@ pub const Mutation = struct {
         show(self.current, old);
         show(self.excluded.?, proposed);
         if (upsert.where) |where| if (!try eval.isTrue(self.ctx, where)) return;
-        try self.assign(old, upsert.assignments, null, null);
+        // SQLite と同じく、制約に付けた ON CONFLICT には従わない
+        try self.assign(old, upsert.assignments, null, .abort);
     }
 
     fn show(source: *Source, row: Row) void {

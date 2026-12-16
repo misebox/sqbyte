@@ -66,19 +66,27 @@ pub const State = struct {
     /// min / max の値が更新されたら true
     pub fn step(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
         if (call.filter) |filter| if (!try eval.isTrue(ctx, filter)) return false;
-        if (call.args.len == 0) {
+        var buffer: [2]Value = undefined;
+        const args = buffer[0..call.args.len];
+        for (call.args, args) |expr, *arg| arg.* = try eval.eval(ctx, expr);
+        if (call.is_distinct) {
+            if (args[0] == .null and kind != .json_group_array) return false;
+            if (self.seen == null) self.seen = .init(&.{});
+            self.seen.?.context.collations = @as(*const [1]value_module.Collation, &call.collation);
+            const entry = try self.seen.?.getOrPut(arena, args);
+            if (entry.found_existing) return false;
+            entry.key_ptr.* = try rowmap.dupeRow(arena, args);
+        }
+        return self.accumulate(ctx, arena, kind, args, call.collation);
+    }
+
+    pub fn accumulate(self: *State, ctx: *Context, arena: Allocator, kind: Kind, args: []const Value, collation: value_module.Collation) Error!bool {
+        if (args.len == 0) {
             self.count += 1;
             return false;
         }
-        const value = try eval.eval(ctx, call.args[0]);
+        const value = args[0];
         if (value == .null and kind != .json_group_array) return false;
-        if (call.is_distinct) {
-            if (self.seen == null) self.seen = .init(&.{});
-            self.seen.?.context.collations = @as(*const [1]value_module.Collation, &call.collation);
-            const entry = try self.seen.?.getOrPut(arena, &.{value});
-            if (entry.found_existing) return false;
-            entry.key_ptr.* = try rowmap.dupeRow(arena, &.{value});
-        }
         switch (kind) {
             .count => {},
             .sum, .total, .avg => {
@@ -88,23 +96,48 @@ pub const State = struct {
             },
             .min, .max => {
                 const wanted: std.math.Order = if (kind == .min) .lt else .gt;
-                if (self.count > 0 and value_module.compare(value, self.best, call.collation) != wanted) return false;
+                if (self.count > 0 and value_module.compare(value, self.best, collation) != wanted) return false;
                 self.best = try value.dupe(arena);
                 self.count += 1;
                 return true;
             },
             .group_concat => {
-                if (self.count > 0) {
-                    const separator = if (call.args.len == 2) try value_module.toText(try eval.eval(ctx, call.args[1]), ctx.arena()) else ",";
-                    try self.text.appendSlice(arena, separator);
+                const separator = if (self.count == 0) "" else if (args.len == 2) try value_module.toText(args[1], ctx.arena()) else ",";
+                const text = try value_module.toText(value, ctx.arena());
+                const length = self.text.items.len + separator.len + text.len;
+                if (length > self.text.capacity) {
+                    // ウィンドウ関数の途中の結果が参照しているので、古い領域は解放しない
+                    var grown: std.ArrayList(u8) = try .initCapacity(arena, length * 2);
+                    grown.appendSliceAssumeCapacity(self.text.items);
+                    self.text = grown;
                 }
-                try self.text.appendSlice(arena, try value_module.toText(value, ctx.arena()));
+                self.text.appendSliceAssumeCapacity(separator);
+                self.text.appendSliceAssumeCapacity(text);
             },
             .json_group_array => if (build_options.json) try json.appendArrayItem(arena, &self.text, value),
-            .json_group_object => if (build_options.json) try json.appendMember(arena, &self.text, try value_module.toText(value, ctx.arena()), try eval.eval(ctx, call.args[1])),
+            .json_group_object => if (build_options.json) try json.appendMember(arena, &self.text, try value_module.toText(value, ctx.arena()), args[1]),
         }
         self.count += 1;
         return false;
+    }
+
+    pub fn canRemove(kind: Kind) bool {
+        return switch (kind) {
+            .count, .sum, .total, .avg => true,
+            else => false,
+        };
+    }
+
+    /// accumulate した値を取り除く。引数のない count(*) なら null を渡す
+    pub fn remove(self: *State, value: ?Value) void {
+        const known: Value = value orelse .{ .int = 0 };
+        if (known == .null) return;
+        self.count -= 1;
+        const number = value_module.applyNumericToText(known);
+        if (number != .int) return self.add(.{ .real = -value_module.toReal(number) });
+        if (number.int != std.math.minInt(i64)) return self.add(.{ .int = -number.int });
+        self.add(.{ .int = std.math.maxInt(i64) });
+        self.add(.{ .int = 1 });
     }
 
     fn add(self: *State, number: Value) void {
@@ -139,8 +172,7 @@ pub const State = struct {
             .count => .{ .int = self.count },
             .json_group_array, .json_group_object => {
                 if (!build_options.json) unreachable;
-                var text = self.text;
-                return .{ .text = try if (kind == .json_group_array) json.finishArray(ctx.arena(), &text) else json.finishObject(ctx.arena(), &text) };
+                return .{ .text = try if (kind == .json_group_array) json.finishArray(ctx.arena(), self.text.items) else json.finishObject(ctx.arena(), self.text.items) };
             },
             .total => .fromReal(self.realSum()),
             .sum => {

@@ -13,6 +13,7 @@ const schema = @import("schema.zig");
 const select_module = @import("select.zig");
 const source_module = @import("source.zig");
 const value_module = @import("value.zig");
+const window = @import("window.zig");
 const Context = @import("context.zig").Context;
 const Allocator = std.mem.Allocator;
 const ColumnInfo = source_module.ColumnInfo;
@@ -34,6 +35,9 @@ pub const Scope = struct {
     /// 集約後の行を対象とする式 (結果の列、HAVING、ORDER BY) を解決中か
     is_after_grouping: bool = false,
     is_in_aggregate: bool = false,
+    windows: ?*window.Stage = null,
+    /// ウィンドウ関数を計算する前の行を対象とする式 (引数、OVER の中、HAVING) を解決中か
+    is_before_windows: bool = false,
     /// ORDER BY を解決中か
     is_ordering: bool = false,
     /// これまでに参照した sources のビット集合
@@ -200,8 +204,8 @@ pub const Binder = struct {
         const source = scope.sources[position];
         scope.used_mask |= @as(u64, 1) << @intCast(position);
         if (index != rowid_column) source.columns[index].is_used = true;
-        if (!scope.is_after_grouping or scope.is_in_aggregate) return .{ .column = .{ .source = source, .index = index } };
-        return self.bareColumn(scope.aggregation.?, source, index);
+        if (scope.is_in_aggregate) return .{ .column = .{ .source = source, .index = index } };
+        return self.afterWindows(scope, if (scope.is_after_grouping) try self.bareColumn(scope.aggregation.?, source, index) else .{ .column = .{ .source = source, .index = index } });
     }
 
     fn bareColumn(self: *Binder, aggregation: *select_module.Aggregation, source: *Source, index: u16) Error!Expr {
@@ -219,6 +223,166 @@ pub const Binder = struct {
             .collation = .{ .collation = source.columnCollation(index), .is_explicit = false },
             .is_json = index != rowid_column and source.columns[index].is_json,
         } };
+    }
+
+    // ---- ウィンドウ関数 ----
+
+    /// ウィンドウ関数の計算後に使う値なら、計算前の行から取り出しておく
+    fn afterWindows(self: *Binder, scope: *Scope, expr: Expr) Error!Expr {
+        const stage = scope.windows orelse return expr;
+        if (scope.is_before_windows) return expr;
+        const position = try self.windowColumn(stage, &expr);
+        return .{ .group_value = .{
+            .value = &stage.columns.items[position].value,
+            .affinity = eval.affinityOf(&expr),
+            .collation = eval.collationOf(&expr),
+            .is_json = isJson(&expr),
+            .is_computed = expr == .group_value and expr.group_value.is_computed,
+        } };
+    }
+
+    fn windowColumn(self: *Binder, stage: *window.Stage, expr: *const Expr) Error!usize {
+        for (stage.columns.items, 0..) |column, i| {
+            const source = column.source orelse continue;
+            const is_same = switch (expr.*) {
+                .column => |wanted| source.* == .column and source.column.source == wanted.source and source.column.index == wanted.index,
+                .group_value => |wanted| source.* == .group_value and source.group_value.value == wanted.value,
+                else => source == expr,
+            };
+            if (is_same) return i;
+        }
+        return self.addWindowColumn(stage, try self.create(expr.*));
+    }
+
+    fn addWindowColumn(self: *Binder, stage: *window.Stage, source: ?*Expr) Error!usize {
+        const column = try self.arena.create(window.Column);
+        column.* = .{ .source = source };
+        try stage.columns.append(self.arena, column);
+        return stage.columns.items.len - 1;
+    }
+
+    /// 結果の列の別名を通して OVER の中から参照された値を、計算前の式に戻す
+    fn beforeWindows(self: *Binder, expr: *Expr) Error!void {
+        const scope = self.scope orelse return;
+        const stage = scope.windows orelse return;
+        if (!scope.is_before_windows) return;
+        for (stage.columns.items) |column| if (&column.value == expr.group_value.value) {
+            const source = column.source orelse return self.ctx.fail("misuse of aliased window function", .{});
+            expr.* = source.*;
+            return;
+        };
+    }
+
+    fn bindWindowCall(self: *Binder, expr: *Expr, over: *const ast.Window) Error!void {
+        const call = expr.call;
+        const kind = try window.kindOf(self.ctx, &call) orelse {
+            if (functions.find(call.name, call.args.len) == .missing) return self.ctx.fail("no such function: {s}", .{call.name});
+            return self.ctx.fail("{s}() may not be used as a window function", .{call.name});
+        };
+        const scope = self.scope orelse return self.ctx.fail("misuse of window function {s}()", .{call.name});
+        const stage = scope.windows orelse return self.ctx.fail("misuse of window function {s}()", .{call.name});
+        if (scope.is_before_windows or scope.is_in_aggregate) return self.ctx.fail("misuse of window function {s}()", .{call.name});
+        if (call.is_distinct) return self.ctx.fail("DISTINCT is not supported for window functions", .{});
+        if (call.filter != null and !kind.isAggregate()) return self.ctx.fail("FILTER clause may only be used with aggregate window functions", .{});
+
+        scope.is_before_windows = true;
+        defer scope.is_before_windows = false;
+        const definition = try self.resolveWindow(stage.named, over.*);
+        const function = try self.arena.create(window.Function);
+        const args = try self.arena.alloc(usize, call.args.len);
+        try self.bindAll(call.args);
+        if (kind.isAggregate() and kind.aggregate.returnsJson()) {
+            const embedded = &call.args[call.args.len - 1];
+            embedded.* = try self.toJson(embedded.*);
+        }
+        for (call.args, args) |arg, *position| position.* = try self.windowColumn(stage, arg);
+        if (call.filter) |filter| try self.bind(filter);
+        const target = try self.windowFor(stage, definition);
+        function.* = .{
+            .kind = kind,
+            .args = args,
+            .filter = if (call.filter) |filter| try self.windowColumn(stage, filter) else null,
+            .result = try self.addWindowColumn(stage, null),
+            .collation = if (call.args.len > 0) if (eval.collationOf(call.args[0])) |use| use.collation else .binary else .binary,
+            .frame = definition.frame orelse .{},
+        };
+        if (function.frame.unit == .range and target.keys.len - target.partition_count != 1) {
+            for ([_]ast.Frame.Bound{ function.frame.start, function.frame.end }) |bound| if (bound == .preceding or bound == .following)
+                return self.ctx.fail("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression", .{});
+        }
+        try target.functions.append(self.arena, function);
+        expr.* = .{ .group_value = .{
+            .value = &stage.columns.items[function.result].value,
+            .collation = eval.explicitCollationOf(call.args),
+            .is_json = kind.isAggregate() and kind.aggregate.returnsJson(),
+            .is_computed = true,
+        } };
+    }
+
+    /// 名前付きウィンドウの内容を補う。元にできるのは、自分より前に定義されたものだけ
+    fn resolveWindow(self: *Binder, named: []const ast.Window, definition: ast.Window) Error!ast.Window {
+        const base_name = definition.base orelse return definition;
+        var position = named.len;
+        while (position > 0) {
+            position -= 1;
+            if (std.ascii.eqlIgnoreCase(named[position].name, base_name)) break;
+        } else return self.ctx.fail("no such window: {s}", .{base_name});
+        const base = try self.resolveWindow(named[0..position], named[position]);
+        if (definition.is_reference) return base;
+        const overridden: ?[]const u8 = if (definition.partition.len > 0)
+            "PARTITION clause"
+        else if (base.order_by.len > 0 and definition.order_by.len > 0)
+            "ORDER BY clause"
+        else if (base.frame != null)
+            "frame specification"
+        else
+            null;
+        if (overridden) |part| return self.ctx.fail("cannot override {s} of window: {s}", .{ part, base_name });
+        return .{
+            .partition = base.partition,
+            .order_by = if (base.order_by.len > 0) base.order_by else definition.order_by,
+            .frame = definition.frame,
+        };
+    }
+
+    /// 区切り方と並べ方が同じウィンドウがあれば、それを使う
+    fn windowFor(self: *Binder, stage: *window.Stage, definition: ast.Window) Error!*window.Window {
+        const keys = try self.arena.alloc(select_module.SortKey, definition.partition.len + definition.order_by.len);
+        for (definition.partition, keys[0..definition.partition.len]) |expr, *key| key.* = try self.windowKey(stage, .{ .expr = expr });
+        for (definition.order_by, keys[definition.partition.len..]) |term, *key| key.* = try self.windowKey(stage, term);
+        if (definition.frame) |frame| for ([_]ast.Frame.Bound{ frame.start, frame.end }) |bound| switch (bound) {
+            .preceding, .following => |distance| {
+                const scope = self.scope;
+                defer self.scope = scope;
+                self.scope = null;
+                // 列を参照する式は、実行時に範囲の誤りとする
+                self.bind(distance) catch |err| if (err == error.Sql) {
+                    distance.* = .{ .literal = .null };
+                } else return err;
+            },
+            else => {},
+        };
+        for (stage.windows.items) |existing| {
+            if (existing.partition_count != definition.partition.len or existing.keys.len != keys.len) continue;
+            for (existing.keys, keys) |a, b| {
+                if (!std.meta.eql(a, b)) break;
+            } else return existing;
+        }
+        const added = try self.arena.create(window.Window);
+        added.* = .{ .keys = keys, .partition_count = definition.partition.len };
+        try stage.windows.append(self.arena, added);
+        return added;
+    }
+
+    fn windowKey(self: *Binder, stage: *window.Stage, term: ast.OrderTerm) Error!select_module.SortKey {
+        try self.bind(term.expr);
+        return .{
+            .column = try self.windowColumn(stage, term.expr),
+            .expr = null,
+            .collation = if (eval.collationOf(term.expr)) |use| use.collation else .binary,
+            .is_descending = term.is_descending,
+            .nulls_first = term.nullsComeFirst(),
+        };
     }
 
     // ---- JSON ----
@@ -285,7 +449,8 @@ pub const Binder = struct {
 
     pub fn bind(self: *Binder, expr: *Expr) Error!void {
         switch (expr.*) {
-            .literal, .parameter, .group_value => {},
+            .literal, .parameter => {},
+            .group_value => try self.beforeWindows(expr),
             .name => try self.bindName(expr),
             .column => |column| {
                 const scope = self.scope orelse return;
@@ -381,6 +546,8 @@ pub const Binder = struct {
     fn bindCall(self: *Binder, expr: *Expr) Error!void {
         const call = &expr.call;
         if (call.function != null) return self.bindAll(call.args);
+        if (call.over) |over| return self.bindWindowCall(expr, over);
+        if (window.isName(call.name)) return self.ctx.fail("misuse of window function {s}()", .{call.name});
         if (aggregate.kindOf(call)) |kind| return self.bindAggregate(expr, kind);
         if (call.filter != null) return self.ctx.fail("FILTER may not be used with non-aggregate {s}()", .{call.name});
         switch (functions.find(call.name, call.args.len)) {
@@ -432,7 +599,12 @@ pub const Binder = struct {
             item.call.collation = use.collation;
         };
         try scope.aggregation.?.calls.append(self.arena, item);
-        expr.* = .{ .group_value = .{ .value = &item.result, .affinity = null, .collation = null, .is_json = kind.returnsJson() } };
+        expr.* = try self.afterWindows(scope, .{ .group_value = .{
+            .value = &item.result,
+            .collation = eval.explicitCollationOf(call.args),
+            .is_json = kind.returnsJson(),
+            .is_computed = true,
+        } });
     }
 
     // ---- FROM ----
@@ -609,6 +781,7 @@ pub const Binder = struct {
         const step = try self.compileSelect(step_select);
         self.ctes = saved;
         if (step.columns.len != initial.columns.len) return self.compoundMismatch(op);
+        for (step.cores) |core| if (core.windows != null) return self.ctx.fail("cannot use window functions in recursive queries", .{});
 
         recursion.* = .{ .initial = initial, .step = step, .is_distinct = op == .@"union" };
         query.recursion = recursion;
@@ -781,7 +954,15 @@ pub const Binder = struct {
         const result = try self.expandStars(scope, definition.columns, definition.is_group);
         scope.result = result;
         const is_aggregate = definition.group_by.len > 0 or anyAggregate(result) or
-            (if (definition.having) |having| containsAggregate(having) else false);
+            (if (definition.having) |having| containsAggregate(having) else false) or
+            for (definition.windows) |named| {
+                if (windowContains(&named, .aggregate)) break true;
+            } else false;
+        const has_windows = for (result) |column| {
+            if (contains(column.expr, .window)) break true;
+        } else if (order_select) |select| for (select.order_by) |term| {
+            if (contains(term.expr, .window)) break true;
+        } else false else false;
 
         if (definition.where) |where| try self.addConjuncts(scope, where, &filters.terms);
         if (is_aggregate) {
@@ -792,6 +973,12 @@ pub const Binder = struct {
             try self.bindGroupBy(aggregation, definition.group_by, result);
             scope.is_after_grouping = true;
         } else if (definition.having != null) return self.ctx.fail("HAVING clause on a non-aggregate query", .{});
+        if (has_windows) {
+            const stage = try self.arena.create(window.Stage);
+            stage.* = .{ .named = definition.windows };
+            core.windows = stage;
+            scope.windows = stage;
+        }
 
         const columns = try self.arena.alloc(ColumnInfo, result.len);
         core.columns = try self.arena.alloc(*Expr, result.len);
@@ -807,6 +994,8 @@ pub const Binder = struct {
             expr.* = column.expr;
         }
         if (definition.having) |having| {
+            scope.is_before_windows = true;
+            defer scope.is_before_windows = false;
             try self.bind(having);
             core.having = having;
         }
@@ -981,36 +1170,52 @@ pub const Binder = struct {
     }
 };
 
-// ---- 集約関数の検出 ----
+// ---- 集約関数とウィンドウ関数の検出 ----
+
+const FunctionClass = enum { aggregate, window };
 
 fn anyAggregate(columns: []const ast.ResultColumn) bool {
     for (columns) |column| if (containsAggregate(column.expr)) return true;
     return false;
 }
 
-fn anyContains(exprs: []const *Expr) bool {
-    for (exprs) |expr| if (containsAggregate(expr)) return true;
+fn containsAggregate(expr: *const Expr) bool {
+    return contains(expr, .aggregate);
+}
+
+fn anyContains(exprs: []const *Expr, class: FunctionClass) bool {
+    for (exprs) |expr| if (contains(expr, class)) return true;
     return false;
 }
 
 /// 副問い合わせの中は調べない
-fn containsAggregate(expr: *const Expr) bool {
+fn contains(expr: *const Expr, class: FunctionClass) bool {
     return switch (expr.*) {
-        .unary => |unary| containsAggregate(unary.operand),
-        .binary => |binary| containsAggregate(binary.left) or containsAggregate(binary.right),
-        .in_list => |in| containsAggregate(in.operand) or anyContains(in.list),
-        .in_select => |in| containsAggregate(in.operand),
+        .unary => |unary| contains(unary.operand, class),
+        .binary => |binary| contains(binary.left, class) or contains(binary.right, class),
+        .in_list => |in| contains(in.operand, class) or anyContains(in.list, class),
+        .in_select => |in| contains(in.operand, class),
         .case => |case| {
-            if (case.operand) |operand| if (containsAggregate(operand)) return true;
-            for (case.branches) |branch| if (containsAggregate(branch.when) or containsAggregate(branch.then)) return true;
-            return if (case.otherwise) |otherwise| containsAggregate(otherwise) else false;
+            if (case.operand) |operand| if (contains(operand, class)) return true;
+            for (case.branches) |branch| if (contains(branch.when, class) or contains(branch.then, class)) return true;
+            return if (case.otherwise) |otherwise| contains(otherwise, class) else false;
         },
-        .cast => |cast| containsAggregate(cast.operand),
-        .collate => |collate| containsAggregate(collate.operand),
-        .call => |*call| aggregate.kindOf(call) != null or anyContains(call.args),
-        // 照合順序がなければ、列ではなく解決済みの集約
-        .group_value => |group| group.collation == null,
-        .row => |items| anyContains(items),
+        .cast => |cast| contains(cast.operand, class),
+        .collate => |collate| contains(collate.operand, class),
+        .call => |*call| {
+            if (anyContains(call.args, class)) return true;
+            const over = call.over orelse return class == .aggregate and aggregate.kindOf(call) != null;
+            if (class == .window or windowContains(over, class)) return true;
+            return if (call.filter) |filter| contains(filter, class) else false;
+        },
+        .group_value => |group| class == .aggregate and group.is_computed,
+        .row => |items| anyContains(items, class),
         else => false,
     };
+}
+
+fn windowContains(definition: *const ast.Window, class: FunctionClass) bool {
+    if (anyContains(definition.partition, class)) return true;
+    for (definition.order_by) |term| if (contains(term.expr, class)) return true;
+    return false;
 }

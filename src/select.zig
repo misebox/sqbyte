@@ -8,6 +8,7 @@ const os = @import("os.zig");
 const rowmap = @import("rowmap.zig");
 const source_module = @import("source.zig");
 const value_module = @import("value.zig");
+const window = @import("window.zig");
 const Collation = value_module.Collation;
 const Context = context.Context;
 const Error = os.Error;
@@ -142,6 +143,7 @@ pub const Core = struct {
     is_distinct: bool = false,
     aggregation: ?*Aggregation = null,
     having: ?*Expr = null,
+    windows: ?*window.Stage = null,
     stops_after_match: bool = false,
 
     is_started: bool = false,
@@ -156,6 +158,11 @@ pub const Core = struct {
         self.mark = ctx.temp.mark();
         if (self.aggregation) |aggregation| {
             try aggregation.run(self, ctx, arena);
+            self.reset();
+            ctx.temp.release(self.mark);
+        }
+        if (self.windows) |stage| {
+            try stage.run(self, ctx, arena);
             self.reset();
             ctx.temp.release(self.mark);
         }
@@ -212,6 +219,13 @@ pub const Core = struct {
             self.value_position += 1;
             return self.value_position <= self.values.len;
         }
+        const stage = self.windows orelse return self.nextInput(ctx);
+        ctx.temp.release(self.mark);
+        return stage.next();
+    }
+
+    /// ウィンドウ関数を計算する前の、次の行へ進む
+    pub fn nextInput(self: *Core, ctx: *Context) Error!bool {
         while (true) {
             const is_present = if (self.aggregation) |aggregation| try aggregation.next(ctx) else try self.nextCombination(ctx);
             if (!is_present) return false;
@@ -239,7 +253,7 @@ pub const SortKey = struct {
 
 const SortRow = struct { keys: []const Value, values: []const Value, sequence: usize };
 
-fn compareKeys(sort_keys: []const SortKey, a: []const Value, b: []const Value) std.math.Order {
+pub fn compareKeys(sort_keys: []const SortKey, a: []const Value, b: []const Value) std.math.Order {
     for (sort_keys, a, b) |key, x, y| {
         if (x == .null or y == .null) {
             if (x == .null and y == .null) continue;
@@ -336,7 +350,7 @@ pub const Recursion = struct {
         const pending = self.queue.items[self.head..];
         var smallest: usize = 0;
         for (pending, 0..) |row, i| {
-            if (lessThanByColumns(sort_keys, row, pending[smallest])) smallest = i;
+            if (compareColumns(sort_keys, row, pending[smallest]) == .lt) smallest = i;
         }
         const row = pending[smallest];
         std.mem.copyBackwards([]const Value, pending[1 .. smallest + 1], pending[0..smallest]);
@@ -344,13 +358,13 @@ pub const Recursion = struct {
     }
 };
 
-fn lessThanByColumns(sort_keys: []const SortKey, a: []const Value, b: []const Value) bool {
+pub fn compareColumns(sort_keys: []const SortKey, a: []const Value, b: []const Value) std.math.Order {
     for (sort_keys) |key| {
         const column = key.column.?;
         const order = compareKeys(&.{key}, a[column..][0..1], b[column..][0..1]);
-        if (order != .eq) return order == .lt;
+        if (order != .eq) return order;
     }
-    return false;
+    return .eq;
 }
 
 // ---- 副問い合わせの結果の再利用 ----
@@ -527,9 +541,9 @@ pub const Query = struct {
             self.ctx.temp.release(mark);
             switch (core.op) {
                 .none, .union_all => {},
-                .@"union" => dedupe(&rows, column_keys),
+                .@"union" => dedupe(&rows, column_keys, arriving_start),
                 .intersect, .except => {
-                    dedupe(&rows, column_keys);
+                    dedupe(&rows, column_keys, arriving_start);
                     var kept: usize = 0;
                     for (rows.items[0..@min(arriving_start, rows.items.len)]) |row| {
                         if ((arriving.get(row.values) != null) != (core.op == .intersect)) continue;
@@ -552,15 +566,18 @@ pub const Query = struct {
         self.buffered = rows.items;
     }
 
-    fn dedupe(rows: *std.ArrayList(SortRow), column_keys: []const SortKey) void {
+    /// 1 と 1.0 のように表記の異なる等しい行は、右側の SELECT の行を残す。同じ側なら先の行を残す
+    fn dedupe(rows: *std.ArrayList(SortRow), column_keys: []const SortKey, arriving_start: usize) void {
         std.mem.sortUnstable(SortRow, rows.items, column_keys, lessThanSorted);
         var kept: usize = 0;
         for (rows.items) |row| {
-            if (kept > 0 and compareKeys(column_keys, rows.items[kept - 1].keys, row.keys) == .eq) continue;
-            rows.items[kept] = row;
-            kept += 1;
+            if (kept == 0 or compareKeys(column_keys, rows.items[kept - 1].keys, row.keys) != .eq) {
+                kept += 1;
+            } else if (rows.items[kept - 1].sequence >= arriving_start or row.sequence < arriving_start) continue;
+            rows.items[kept - 1] = row;
         }
         rows.shrinkRetainingCapacity(kept);
+        for (rows.items) |*row| row.sequence = 0;
     }
 
     /// 残りの行を全てメモリに読み出す。以後の next はファイルに触れない

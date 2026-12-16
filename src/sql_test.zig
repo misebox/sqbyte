@@ -106,6 +106,22 @@ test "式と型変換" {
     try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
 }
 
+test "ウィンドウ関数" {
+    const setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, g, v); INSERT INTO t VALUES(1,'a',10),(2,'a',20),(3,'a',20),(4,'b',5),(5,'b',NULL);";
+    try expectFresh(setup ++ "SELECT id, row_number() OVER w, rank() OVER w, dense_rank() OVER w, percent_rank() OVER w, cume_dist() OVER w, ntile(2) OVER w FROM t WHERE g = 'a' WINDOW w AS (ORDER BY v)", "1|1|1|1|0|0.3333333333333333|1\n2|2|2|2|0.5|1|1\n3|3|2|2|0.5|1|2");
+    try expectFresh(setup ++ "SELECT id, lag(v) OVER w, lead(id, 2, 'z') OVER w, first_value(id) OVER w, last_value(id) OVER w, nth_value(id, 2) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY id)", "1|NULL|3|1|1|NULL\n2|10|z|1|2|2\n3|20|z|1|3|2\n4|NULL|z|4|4|NULL\n5|5|z|4|5|5");
+    // 範囲の始まりが動く場合と動かない場合
+    try expectFresh(setup ++
+        \\SELECT id, sum(v) OVER (ORDER BY v), sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), max(v) OVER (ORDER BY id ROWS 1 PRECEDING),
+        \\  count(*) OVER (ORDER BY v RANGE BETWEEN 5 PRECEDING AND 10 FOLLOWING), group_concat(id, '') OVER (ORDER BY id GROUPS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+        \\FROM t ORDER BY id;
+    , "1|15|30|10|4|23\n2|55|50|20|2|34\n3|55|45|20|2|45\n4|5|25|20|2|5\n5|NULL|5|5|1|NULL");
+    try expectFresh(setup ++ "SELECT g, sum(v), sum(sum(v)) OVER (ORDER BY g) + 1 AS s FROM t GROUP BY g HAVING count(*) > 1 ORDER BY s DESC", "b|5|56\na|50|51");
+    try expectFresh(setup ++ "SELECT sum(v) FILTER (WHERE id > 1) OVER (w ORDER BY id) FROM t WINDOW w AS (PARTITION BY g)", "NULL\n20\n40\n5\n5");
+    try expectFresh(setup ++ "SELECT id FROM t WHERE row_number() OVER () = 1", "error: misuse of window function row_number()");
+    try expectFresh(setup ++ "SELECT sum(v) OVER (ROWS -1 PRECEDING) FROM t", "error: frame starting offset must be a non-negative integer");
+}
+
 test "JSON" {
     if (!@import("build_options").json) return error.SkipZigTest;
     try expectFresh(

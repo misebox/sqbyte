@@ -59,7 +59,14 @@ pub const Expr = union(enum) {
     /// 名前解決後の列
     column: struct { source: *select_module.Source, index: u16 },
     /// 集約後の行から参照する値
-    group_value: struct { value: *Value, affinity: ?Affinity, collation: ?eval.CollationUse, is_json: bool = false },
+    group_value: struct {
+        value: *Value,
+        affinity: ?Affinity = null,
+        collation: ?eval.CollationUse = null,
+        is_json: bool = false,
+        /// 列ではなく、集約関数かウィンドウ関数の結果か
+        is_computed: bool = false,
+    },
     unary: struct { op: UnaryOp, operand: *Expr },
     binary: struct { op: BinaryOp, left: *Expr, right: *Expr, comparison: Comparison = .{} },
     in_list: struct { operand: *Expr, list: []*Expr, is_negated: bool, comparison: Comparison = .{} },
@@ -83,10 +90,32 @@ pub const Call = struct {
     is_star: bool = false,
     is_distinct: bool = false,
     filter: ?*Expr = null,
+    over: ?*const Window = null,
     function: ?*const functions.Function = null,
     collation: Collation = .binary,
     /// RIGHT / FULL JOIN の USING で、左右の列を 1 つにまとめた coalesce か
     is_merged_column: bool = false,
+};
+
+/// OVER の括弧の中、または WINDOW 句の定義
+pub const Window = struct {
+    name: []const u8 = "",
+    /// 元にする名前付きウィンドウ
+    base: ?[]const u8 = null,
+    /// OVER w のように、base をそのまま使うか
+    is_reference: bool = false,
+    partition: []*Expr = &.{},
+    order_by: []OrderTerm = &.{},
+    frame: ?Frame = null,
+};
+
+pub const Frame = struct {
+    unit: enum { rows, range, groups } = .range,
+    start: Bound = .unbounded,
+    end: Bound = .current_row,
+    exclusion: enum { none, current_row, group, ties } = .none,
+
+    pub const Bound = union(enum) { unbounded, current_row, preceding: *Expr, following: *Expr };
 };
 
 pub const Subquery = struct {
@@ -160,6 +189,7 @@ pub const SelectCore = struct {
     where: ?*Expr = null,
     group_by: []*Expr = &.{},
     having: ?*Expr = null,
+    windows: []const Window = &.{},
     values: []const []*Expr = &.{},
 };
 

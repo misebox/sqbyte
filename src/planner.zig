@@ -454,7 +454,7 @@ fn orderedScan(source: *const Source, terms: []const OrderTerm, allows_lookups: 
 }
 
 fn satisfyOrder(arena: Allocator, query: *select_module.Query, core: *select_module.Core, source: *const Source, path: *Path, has_limit: bool) Error!void {
-    if (query.sort_keys.len == 0 or core.aggregation != null or source.scan != .table) return;
+    if (query.sort_keys.len == 0 or core.aggregation != null or core.windows != null or source.scan != .table) return;
     const terms = try orderTerms(arena, core, source, query.sort_keys) orelse return;
     if (reverseToSatisfy(path.*, terms)) |is_reverse| {
         path.is_reverse = is_reverse;

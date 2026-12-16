@@ -758,7 +758,7 @@ fn array(env: Environment, args: []const Value) Error!Value {
     const arena = env.ctx.arena();
     var output: std.ArrayList(u8) = .empty;
     for (args) |arg| try appendArrayItem(arena, &output, arg);
-    return .{ .text = try finishArray(arena, &output) };
+    return .{ .text = try finishArray(arena, output.items) };
 }
 
 pub fn appendArrayItem(arena: Allocator, output: *std.ArrayList(u8), item: Value) Error!void {
@@ -766,10 +766,8 @@ pub fn appendArrayItem(arena: Allocator, output: *std.ArrayList(u8), item: Value
     try output.appendSlice(arena, embedded(item));
 }
 
-pub fn finishArray(arena: Allocator, output: *std.ArrayList(u8)) Error![]const u8 {
-    if (output.items.len == 0) return "[]";
-    try output.append(arena, ']');
-    return output.items;
+pub fn finishArray(arena: Allocator, items: []const u8) Error![]const u8 {
+    return if (items.len == 0) "[]" else std.mem.concat(arena, u8, &.{ items, "]" });
 }
 
 fn object(env: Environment, args: []const Value) Error!Value {
@@ -781,7 +779,7 @@ fn object(env: Environment, args: []const Value) Error!Value {
         if (args[i] != .text) return env.ctx.fail("json_object() labels must be TEXT", .{});
         try appendMember(arena, &output, args[i].text, args[i + 1]);
     }
-    return .{ .text = try finishObject(arena, &output) };
+    return .{ .text = try finishObject(arena, output.items) };
 }
 
 pub fn appendMember(arena: Allocator, output: *std.ArrayList(u8), label: []const u8, value: Value) Error!void {
@@ -791,10 +789,8 @@ pub fn appendMember(arena: Allocator, output: *std.ArrayList(u8), label: []const
     try output.appendSlice(arena, embedded(value));
 }
 
-pub fn finishObject(arena: Allocator, output: *std.ArrayList(u8)) Error![]const u8 {
-    if (output.items.len == 0) return "{}";
-    try output.append(arena, '}');
-    return output.items;
+pub fn finishObject(arena: Allocator, members: []const u8) Error![]const u8 {
+    return if (members.len == 0) "{}" else std.mem.concat(arena, u8, &.{ members, "}" });
 }
 
 // ---- json_each / json_tree ----

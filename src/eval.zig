@@ -292,9 +292,7 @@ pub fn collationOf(expr: *const Expr) ?CollationUse {
         .cast => |cast| collationOf(cast.operand),
         .unary => |unary| if (unary.op == .plus) collationOf(unary.operand) else explicitOnly(collationOf(unary.operand)),
         .binary => |binary| explicitOnly(collationOf(binary.left)) orelse explicitOnly(collationOf(binary.right)),
-        .call => |call| if (call.is_merged_column) collationOf(call.args[0]) else for (call.args) |arg| {
-            if (explicitOnly(collationOf(arg))) |found| break found;
-        } else null,
+        .call => |call| if (call.is_merged_column) collationOf(call.args[0]) else explicitCollationOf(call.args),
         .case => |case| {
             if (case.operand) |operand| if (explicitOnly(collationOf(operand))) |found| return found;
             for (case.branches) |branch| {
@@ -304,6 +302,12 @@ pub fn collationOf(expr: *const Expr) ?CollationUse {
         },
         else => null,
     };
+}
+
+/// 関数の引数のうち、最初に COLLATE が付いたもの
+pub fn explicitCollationOf(args: []const *Expr) ?CollationUse {
+    for (args) |arg| if (explicitOnly(collationOf(arg))) |found| return found;
+    return null;
 }
 
 fn explicitOnly(use: ?CollationUse) ?CollationUse {

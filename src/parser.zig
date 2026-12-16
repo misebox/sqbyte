@@ -585,8 +585,124 @@ pub const Parser = struct {
             call.filter = try self.expression();
             try self.expect(.right_paren);
         }
-        if (self.at(.identifier) and std.ascii.eqlIgnoreCase(self.text(), "OVER")) return self.fail("window functions are not supported", .{});
+        call.over = try self.overClause();
         return self.create(.{ .call = call });
+    }
+
+    // ---- ウィンドウ ----
+
+    /// 予約語ではないので、文脈によって名前にもなる語か
+    fn atWord(self: *const Parser, word: []const u8) bool {
+        return self.at(.identifier) and std.ascii.eqlIgnoreCase(self.text(), word);
+    }
+
+    fn acceptWord(self: *Parser, word: []const u8) bool {
+        const is_found = self.atWord(word);
+        if (is_found) self.advance();
+        return is_found;
+    }
+
+    fn expectWord(self: *Parser, word: []const u8) Error!void {
+        if (!self.acceptWord(word)) return self.syntaxError();
+    }
+
+    fn overClause(self: *Parser) Error!?*const ast.Window {
+        if (!self.atWord("OVER")) return null;
+        const saved = self.*;
+        self.advance();
+        const over = try self.arena.create(ast.Window);
+        if (self.at(.left_paren)) {
+            over.* = try self.window();
+        } else if (self.atName()) {
+            over.* = .{ .base = try self.name(), .is_reference = true };
+        } else {
+            self.* = saved;
+            return null;
+        }
+        return over;
+    }
+
+    fn window(self: *Parser) Error!ast.Window {
+        var result: ast.Window = .{};
+        try self.expect(.left_paren);
+        const is_base = self.atName() and !(self.atWord("PARTITION") or self.atWord("ROWS") or self.atWord("RANGE") or self.atWord("GROUPS"));
+        if (is_base) result.base = try self.name();
+        if (self.acceptWord("PARTITION")) {
+            try self.expect(.BY);
+            result.partition = try self.expressionList();
+        }
+        if (self.accept(.ORDER)) {
+            try self.expect(.BY);
+            result.order_by = try self.orderTerms();
+        }
+        result.frame = try self.frame();
+        try self.expect(.right_paren);
+        return result;
+    }
+
+    fn frame(self: *Parser) Error!?ast.Frame {
+        var result: ast.Frame = .{};
+        result.unit = if (self.acceptWord("ROWS")) .rows else if (self.acceptWord("RANGE")) .range else if (self.acceptWord("GROUPS")) .groups else return null;
+        if (self.accept(.BETWEEN)) {
+            result.start = try self.frameBound("PRECEDING");
+            try self.expect(.AND);
+            result.end = try self.frameBound("FOLLOWING");
+        } else result.start = try self.frameBound("PRECEDING");
+        const is_reversed = switch (result.start) {
+            .current_row => result.end == .preceding,
+            .following => result.end == .preceding or result.end == .current_row,
+            else => false,
+        };
+        if (is_reversed) return self.fail("unsupported frame specification", .{});
+        if (!self.acceptWord("EXCLUDE")) return result;
+        if (self.accept(.NO)) {
+            try self.expectWord("OTHERS");
+        } else if (self.acceptWord("CURRENT")) {
+            try self.expect(.ROW);
+            result.exclusion = .current_row;
+        } else if (self.accept(.GROUP)) {
+            result.exclusion = .group;
+        } else {
+            try self.expectWord("TIES");
+            result.exclusion = .ties;
+        }
+        return result;
+    }
+
+    fn frameBound(self: *Parser, unbounded_direction: []const u8) Error!ast.Frame.Bound {
+        if (self.acceptWord("UNBOUNDED")) {
+            try self.expectWord(unbounded_direction);
+            return .unbounded;
+        }
+        if (self.acceptWord("CURRENT")) {
+            try self.expect(.ROW);
+            return .current_row;
+        }
+        const distance = try self.expression();
+        if (self.acceptWord("PRECEDING")) return .{ .preceding = distance };
+        try self.expectWord("FOLLOWING");
+        return .{ .following = distance };
+    }
+
+    fn atWindowClause(self: *const Parser) bool {
+        if (!self.atWord("WINDOW")) return false;
+        var ahead = self.*;
+        ahead.advance();
+        return ahead.atName() and ahead.peekAfter() == .AS;
+    }
+
+    fn windowClause(self: *Parser) Error![]const ast.Window {
+        if (!self.atWindowClause()) return &.{};
+        self.advance();
+        var windows: std.ArrayList(ast.Window) = .empty;
+        while (true) {
+            const window_name = try self.name();
+            try self.expect(.AS);
+            var definition = try self.window();
+            definition.name = window_name;
+            try windows.append(self.arena, definition);
+            if (!self.accept(.comma)) return windows.items;
+        }
     }
 
     // ---- SELECT ----
@@ -706,6 +822,7 @@ pub const Parser = struct {
             core.group_by = try self.expressionList();
         }
         if (self.accept(.HAVING)) core.having = try self.expression();
+        core.windows = try self.windowClause();
         return core;
     }
 
@@ -748,7 +865,7 @@ pub const Parser = struct {
 
     fn optionalAlias(self: *Parser) Error!?[]const u8 {
         if (self.accept(.AS)) return try self.name();
-        if (self.token.tag.isJoinKeyword() or !self.atName()) return null;
+        if (self.token.tag.isJoinKeyword() or !self.atName() or self.atWindowClause()) return null;
         return try self.name();
     }
 

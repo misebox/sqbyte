@@ -331,6 +331,15 @@ test "縮めた後でもセーブポイントまで戻せる" {
     , "200|600000\nok");
 }
 
+test "昇順の挿入で増えたインデックスも、削除して縮められる" {
+    try expectFresh(
+        \\PRAGMA auto_vacuum = full; CREATE TABLE t(k PRIMARY KEY, v) WITHOUT ROWID; CREATE INDEX i ON t(v);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT printf('%04d', i) || hex(zeroblob(600)), i FROM n;
+        \\PRAGMA integrity_check; DELETE FROM t WHERE v BETWEEN 50 AND 280; UPDATE t SET v = v + 1000;
+        \\SELECT count(*), sum(v) FROM t; PRAGMA integrity_check;
+    , "ok\n69|76035\nok");
+}
+
 test "バイト列への保存と読み込み" {
     const source = try Database.open(testing.allocator, ":memory:", .{});
     defer source.close();

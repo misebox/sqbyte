@@ -495,13 +495,18 @@ pub const Cursor = struct {
     }
 
     pub fn last(self: *Cursor) Error!bool {
+        return try self.moveToEnd() and try self.stepBackward();
+    }
+
+    /// 最後の要素の直後へ移動する。まだ 1 ページもない DB なら false
+    fn moveToEnd(self: *Cursor) Error!bool {
         if (self.isOnLeaf() and self.isOnRightEdge()) {
             self.topIndex().* = cellCount(self.top());
-            return self.stepBackward();
+            return true;
         }
         if (!try self.openRoot()) return false;
         try self.descendToLast();
-        return self.stepBackward();
+        return true;
     }
 
     /// 現在位置がページの末尾を越えていれば、次の要素まで進める
@@ -718,8 +723,7 @@ pub const Cursor = struct {
 
     /// 既にある全ての要素より後ろに並ぶ key だけを渡す
     pub fn appendKey(self: *Cursor, bytes: []const u8) Error!void {
-        if (!try self.openRoot()) return error.Corrupt;
-        try self.descendToLast();
+        if (!try self.moveToEnd()) return error.Corrupt;
         try self.insertKeyHere(bytes);
     }
 
@@ -745,7 +749,7 @@ pub const Cursor = struct {
         }
         const level = self.depth - 1;
         try self.applyEdit(level, .{ .start = self.indexes[level], .insert = &.{cell} });
-        if (self.kind == .table and self.isOnLeaf()) self.state = .unpositioned else self.reset();
+        if (self.isOnLeaf()) self.state = .unpositioned else self.reset();
     }
 
     /// 現在の行の内容を同じ rowid のまま置き換える
@@ -874,7 +878,7 @@ pub const Cursor = struct {
         try makeWritable(self.pager, parent);
 
         const is_append = edit.remove == 0 and edit.insert.len == 1 and edit.start == cellCount(page) and
-            position == cellCount(parent) and pageType(page) == leaf_table and edit.start > 0;
+            position == cellCount(parent) and isLeaf(page) and edit.start > 1;
         if (is_append) return self.appendPage(level, edit.insert[0]);
 
         var arena_state: std.heap.ArenaAllocator = .init(self.pager.gpa);
@@ -993,22 +997,32 @@ pub const Cursor = struct {
         return 2 + @max(cell.len, min_cell_size);
     }
 
-    /// 昇順の挿入では既存ページを詰めたまま残し、新しい行だけを次のページに置く
+    /// 昇順の挿入では既存ページを詰めたまま残し、新しい要素だけを次のページに置く
     fn appendPage(self: *Cursor, level: usize, cell: []const u8) Error!void {
         const page = self.pages[level];
         const parent = self.pages[level - 1];
         const added = try allocatePage(self.pager);
         defer self.pager.release(added);
-        initPage(self.pager, added, leaf_table);
+        initPage(self.pager, added, pageType(page));
         insertInPage(added, 0, cell);
         try auto_vacuum.recordPage(self.pager, added);
         try auto_vacuum.setPointer(self.pager, added.number, .tree, parent.number);
-        var divider: [13]u8 = undefined;
-        std.mem.writeInt(u32, divider[0..4], page.number, .big);
-        const last_rowid = try rowidAt(self.pager, page, cellCount(page) - 1, true);
-        const len = 4 + record.writeVarint(divider[4..], @bitCast(last_rowid));
+        const last_index = cellCount(page) - 1;
+        const last_cell = try cellBytes(self.pager, page, last_index);
+        const buffer = try self.pager.gpa.alloc(u8, 13 + last_cell.len);
+        defer self.pager.gpa.free(buffer);
+        std.mem.writeInt(u32, buffer[0..4], page.number, .big);
+        const divider = if (self.kind == .table)
+            buffer[0 .. 4 + record.writeVarint(buffer[4..], @bitCast(try rowidAt(self.pager, page, last_index, true)))]
+        else divider: {
+            // インデックスでは、区切りも要素の 1 つになる
+            @memcpy(buffer[4..][0..last_cell.len], last_cell);
+            const moved = buffer[0 .. 4 + last_cell.len];
+            try removeFromPage(self.pager, page, last_index);
+            break :divider moved;
+        };
         const position = cellCount(parent);
         setChild(parent, position, added.number);
-        try self.applyEdit(level - 1, .{ .start = position, .insert = &.{divider[0..len]} });
+        try self.applyEdit(level - 1, .{ .start = position, .insert = &.{divider} });
     }
 };

@@ -8,6 +8,7 @@ const Error = os.Error;
 const Expr = ast.Expr;
 const Value = value_module.Value;
 
+/// 式の節ごとに再帰するので、スタックを小さく保つ。大きな処理は noinline の関数に分ける
 pub fn eval(ctx: *Context, expr: *const Expr) Error!Value {
     switch (expr.*) {
         .literal => |literal| return literal,
@@ -15,7 +16,26 @@ pub fn eval(ctx: *Context, expr: *const Expr) Error!Value {
         .group_value => |group| return group.value.*,
         .parameter => |index| return if (index <= ctx.parameters.len) ctx.parameters[index - 1] else .null,
         .unary => |unary| return evalUnary(unary.op, try eval(ctx, unary.operand)),
-        .binary => |*binary| return evalBinary(ctx, binary),
+        .binary => |*binary| {
+            if (binary.op == .@"and" or binary.op == .@"or") return evalLogical(ctx, binary);
+            if (binary.op.isComparison() and binary.left.* == .row) return evalRowComparison(ctx, binary);
+            const left = try eval(ctx, binary.left);
+            const right = try eval(ctx, binary.right);
+            if (isNumber(left) and isNumber(right)) {
+                if (binary.op.isComparison()) {
+                    if (binary.comparison.conversion != .to_text) return .fromBool(satisfies(binary.op, value_module.compare(left, right, .binary)));
+                } else if (binary.op.isArithmetic()) return arithmetic(binary.op, left, right);
+            }
+            return evalOperands(ctx, binary, left, right);
+        },
+        .call => |*call| return evalCall(ctx, call),
+        else => return evalOther(ctx, expr),
+    }
+}
+
+noinline fn evalOther(ctx: *Context, expr: *const Expr) Error!Value {
+    switch (expr.*) {
+        .literal, .column, .group_value, .parameter, .unary, .binary, .call => unreachable,
         .in_list => |*in| return evalInList(ctx, in),
         .in_select => |*in| {
             const operand = if (in.operand.* == .row) try evalRow(ctx, in.operand.row) else one: {
@@ -39,7 +59,6 @@ pub fn eval(ctx: *Context, expr: *const Expr) Error!Value {
         },
         .cast => |cast| return value_module.cast(try eval(ctx, cast.operand), cast.affinity, ctx.arena()),
         .collate => |collate| return eval(ctx, collate.operand),
-        .call => |*call| return evalCall(ctx, call),
         .raise => |raise| {
             ctx.raised = raise.action;
             if (raise.action == .ignore) return error.Ignore;
@@ -61,7 +80,7 @@ pub fn isTrue(ctx: *Context, expr: *const Expr) Error!bool {
     return value_module.toBool(try eval(ctx, expr)) orelse false;
 }
 
-fn evalUnary(op: ast.UnaryOp, operand: Value) Value {
+noinline fn evalUnary(op: ast.UnaryOp, operand: Value) Value {
     return switch (op) {
         .plus => operand,
         .is_null => .fromBool(operand == .null),
@@ -76,22 +95,21 @@ fn evalUnary(op: ast.UnaryOp, operand: Value) Value {
     };
 }
 
-fn evalBinary(ctx: *Context, binary: anytype) Error!Value {
-    switch (binary.op) {
-        .@"and", .@"or" => {
-            // 片方で結果が決まる値。AND は偽、OR は真
-            const decisive = binary.op == .@"or";
-            const left = value_module.toBool(try eval(ctx, binary.left));
-            if (left) |known| if (known == decisive) return .fromBool(decisive);
-            const right = value_module.toBool(try eval(ctx, binary.right));
-            if (right) |known| if (known == decisive) return .fromBool(decisive);
-            return if (left == null or right == null) .null else .fromBool(!decisive);
-        },
-        else => {},
-    }
-    if (binary.op.isComparison() and binary.left.* == .row) return evalRowComparison(ctx, binary);
-    const left = try eval(ctx, binary.left);
-    const right = try eval(ctx, binary.right);
+noinline fn evalLogical(ctx: *Context, binary: anytype) Error!Value {
+    // 片方で結果が決まる値。AND は偽、OR は真
+    const decisive = binary.op == .@"or";
+    const left = value_module.toBool(try eval(ctx, binary.left));
+    if (left) |known| if (known == decisive) return .fromBool(decisive);
+    const right = value_module.toBool(try eval(ctx, binary.right));
+    if (right) |known| if (known == decisive) return .fromBool(decisive);
+    return if (left == null or right == null) .null else .fromBool(!decisive);
+}
+
+fn isNumber(value: Value) bool {
+    return value == .int or value == .real;
+}
+
+noinline fn evalOperands(ctx: *Context, binary: anytype, left: Value, right: Value) Error!Value {
     if (binary.op.isComparison()) {
         return if (try compareWith(ctx, binary.op, left, right, binary.comparison)) |result| .fromBool(result) else .null;
     }
@@ -165,6 +183,10 @@ fn compareWith(ctx: *Context, op: ast.BinaryOp, left: Value, right: Value, compa
         try convert(ctx, right, comparison),
         comparison.collation,
     );
+    return satisfies(op, order);
+}
+
+fn satisfies(op: ast.BinaryOp, order: std.math.Order) bool {
     return switch (op) {
         .equal, .is => order == .eq,
         .not_equal, .is_not => order != .eq,
@@ -183,7 +205,7 @@ pub fn convert(ctx: *Context, value: Value, comparison: ast.Comparison) Error!Va
     };
 }
 
-fn evalRowComparison(ctx: *Context, binary: anytype) Error!Value {
+noinline fn evalRowComparison(ctx: *Context, binary: anytype) Error!Value {
     const left = try evalRow(ctx, binary.left.row);
     const right = switch (binary.right.*) {
         .row => |items| try evalRow(ctx, items),
@@ -241,7 +263,7 @@ fn evalInList(ctx: *Context, in: anytype) Error!Value {
     return if (has_null) .null else .fromBool(in.is_negated);
 }
 
-fn evalCall(ctx: *Context, call: *const ast.Call) Error!Value {
+noinline fn evalCall(ctx: *Context, call: *const ast.Call) Error!Value {
     const function = call.function.?;
     switch (function.form) {
         .coalesce => {

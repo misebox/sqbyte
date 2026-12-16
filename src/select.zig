@@ -86,11 +86,13 @@ pub const Aggregation = struct {
             }
             return;
         }
+        // 表は大きくなるたびに作り直すので、古い領域をすぐ返せる gpa に置く
         var map: RowMap = .init(self.key_collations);
+        defer map.entries.deinit(ctx.gpa);
         const key = try arena.alloc(Value, self.keys.len);
         while (try core.nextCombination(ctx)) {
             for (self.keys, key) |expr, *value| value.* = try eval.eval(ctx, expr);
-            const slot = try map.getOrPut(arena, key);
+            const slot = try map.getOrPut(ctx.gpa, key);
             if (!slot.found_existing) {
                 slot.key_ptr.* = try rowmap.dupeRow(arena, key);
                 slot.value_ptr.* = @intCast(self.groups.items.len);

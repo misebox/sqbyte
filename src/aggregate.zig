@@ -61,7 +61,8 @@ pub const State = struct {
     has_overflow: bool = false,
     best: Value = .null,
     text: std.ArrayList(u8) = .empty,
-    seen: ?rowmap.RowMap = null,
+    /// DISTINCT のときだけ作る。グループごとの大きさを抑えるため、別に確保する
+    seen: ?*rowmap.RowMap = null,
 
     /// min / max の値が更新されたら true
     pub fn step(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
@@ -71,9 +72,14 @@ pub const State = struct {
         for (call.args, args) |expr, *arg| try eval.evalInto(ctx, expr, arg);
         if (call.is_distinct) {
             if (args[0] == .null and kind != .json_group_array) return false;
-            if (self.seen == null) self.seen = .init(&.{});
-            self.seen.?.context.collations = @as(*const [1]value_module.Collation, &call.collation);
-            const entry = try self.seen.?.getOrPut(arena, args);
+            const seen = self.seen orelse created: {
+                const created = try arena.create(rowmap.RowMap);
+                created.* = .init(&.{});
+                self.seen = created;
+                break :created created;
+            };
+            seen.context.collations = @as(*const [1]value_module.Collation, &call.collation);
+            const entry = try seen.getOrPut(arena, args);
             if (entry.found_existing) return false;
             entry.key_ptr.* = try rowmap.dupeRow(arena, args);
         }

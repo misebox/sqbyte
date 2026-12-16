@@ -131,6 +131,8 @@ pub const TableWriter = struct {
     triggers: program.TriggerSet,
     foreign_keys: foreign_key.Enforcer,
     buffer: std.ArrayList(u8) = .empty,
+    /// 全ての列を、並びも値も変えずに保存できるか
+    stores_values_as_given: bool = false,
     sequence: ?Sequence = null,
     /// 末尾の次として割り当てた rowid。同じ rowid の行はないとわかっている
     fresh_rowid: ?i64 = null,
@@ -173,6 +175,10 @@ pub const TableWriter = struct {
         for (table.columns, self.defaults) |column, *default| {
             default.* = if (column.default_text) |text| try binder.bindDefinition(checked, text, .none) else null;
         }
+        self.stores_values_as_given = for (table.columns, 0..) |column, i| {
+            const storage = column.storage orelse break false;
+            if (storage != i or column.affinity == .real) break false;
+        } else true;
         const visits = try arena.alloc(Visit, table.columns.len);
         @memset(visits, .waiting);
         for (0..visits.len) |position| try self.addGenerated(binder, visits, position);
@@ -525,6 +531,13 @@ pub const TableWriter = struct {
     }
 
     fn encodeRow(self: *TableWriter, row: Row) Error!void {
+        if (self.stores_values_as_given) {
+            const alias = self.table.rowid_alias orelse return record.encode(self.ctx.gpa, &self.buffer, row.values);
+            const rowid = row.values[alias];
+            row.values[alias] = .null;
+            defer row.values[alias] = rowid;
+            return record.encode(self.ctx.gpa, &self.buffer, row.values);
+        }
         const stored = try self.ctx.arena().alloc(Value, self.table.stored_columns.len);
         for (self.table.stored_columns, stored) |i, *target| {
             target.* = if (i == self.table.rowid_alias) .null else self.storedValue(row, i);

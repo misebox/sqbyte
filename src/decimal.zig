@@ -117,22 +117,15 @@ fn shorten(decimal: Decimal, precision: usize) Decimal {
     return result;
 }
 
+/// precision 桁、または 1 桁多く取り出す。SQLite と同じく、桁数は 2 進の指数だけで決める
 fn extract(real: f64, precision: usize) Decimal {
     const binary_exponent: f64 = @floatFromInt(std.math.frexp(real).exponent);
-    var point: i32 = @intFromFloat(@floor((binary_exponent - 1) * 0.30102999566398120) + 1);
-    const limit = powerOf10(precision);
-    var scaled = scaleByPowerOf10(real, @as(i32, @intCast(precision)) - point);
-    if (scaled >= @as(f128, @floatFromInt(limit))) {
-        point += 1;
-        scaled = scaleByPowerOf10(real, @as(i32, @intCast(precision)) - point);
-    }
+    const point: i32 = @intFromFloat(@floor((binary_exponent - 1) * 0.30102999566398120) + 1);
+    const scaled = scaleByPowerOf10(real, @as(i32, @intCast(precision)) - point);
     var number: u64 = @intFromFloat(scaled);
-    if (scaled - @as(f128, @floatFromInt(number)) >= 0.5) number += 1;
-    if (number == limit) {
-        number /= 10;
-        point += 1;
-    }
-    var result: Decimal = .{ .point = point };
+    if (precision == max_extracted_digits and scaled - @as(f128, @floatFromInt(number)) >= 0.5) number += 1;
+    const has_extra_digit = number >= powerOf10(precision);
+    var result: Decimal = .{ .point = point + @intFromBool(has_extra_digit) };
     result.fill(number);
     return result;
 }
@@ -152,12 +145,13 @@ pub fn roundToPlaces(real: f64, places: usize) Decimal {
 
 /// 元の値に戻せる範囲で桁を減らした 17 桁表現
 pub fn shortest(real: f64) Decimal {
-    const full = round(real, 17);
+    const extracted = extract(real, max_extracted_digits);
+    const full = shorten(extracted, 17);
     if (full.len <= 14) return full;
-    const digits = full.digits();
+    const digits = extracted.digits();
     const has_trailing_nines = digits.len >= 16 and digits[14] == '9' and digits[15] == '9';
     const has_trailing_zeros = digits.len >= 16 and digits[13] == '0' and digits[14] == '0' and digits[15] == '0';
-    const is_large_integer = full.point >= 18;
+    const is_large_integer = extracted.point >= extracted.buffer.len - extracted.start;
     if (!has_trailing_nines and !has_trailing_zeros and !is_large_integer) return full;
     const reduced = round(real, 14);
     var number: u64 = 0;

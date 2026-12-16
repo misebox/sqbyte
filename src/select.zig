@@ -37,6 +37,8 @@ pub const BareColumn = struct {
 pub const Aggregation = struct {
     keys: []*Expr = &.{},
     key_collations: []Collation = &.{},
+    /// 今のグループのキー
+    key_values: []Value = &.{},
     calls: std.ArrayList(*AggregateCall) = .empty,
     bare: std.ArrayList(*BareColumn) = .empty,
     /// min / max が 1 つだけなら、その値を持つ行が代表になる
@@ -124,6 +126,7 @@ pub const Aggregation = struct {
         self.position += 1;
         for (self.calls.items, group.states) |call, *state| call.result = try state.finish(ctx, call.kind);
         for (self.bare.items, group.bare) |bare, value| bare.value = value;
+        @memcpy(self.key_values, group.keys);
         return true;
     }
 };

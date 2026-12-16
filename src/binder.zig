@@ -999,12 +999,13 @@ pub const Binder = struct {
         } else false else false;
 
         if (definition.where) |where| try self.addConjuncts(scope, where, &filters.terms);
+        var key_positions: []const ?usize = &.{};
         if (is_aggregate) {
             const aggregation = try self.arena.create(select_module.Aggregation);
             aggregation.* = .{};
             core.aggregation = aggregation;
             scope.aggregation = aggregation;
-            try self.bindGroupBy(aggregation, definition.group_by, result);
+            key_positions = try self.bindGroupBy(scope, aggregation, definition.group_by, result);
             scope.is_after_grouping = true;
         } else if (definition.having != null) return self.ctx.fail("HAVING clause on a non-aggregate query", .{});
         if (has_windows) {
@@ -1026,6 +1027,9 @@ pub const Binder = struct {
             info.is_json = build_options.json and isJson(column.expr);
             if (eval.collationOf(column.expr)) |use| info.collation = use.collation;
             expr.* = column.expr;
+        }
+        for (key_positions, 0..) |key_position, i| {
+            if (key_position) |position| try self.useGroupKey(scope, core.columns[position], &core.aggregation.?.key_values[i]);
         }
         if (definition.having) |having| {
             scope.is_before_windows = true;
@@ -1155,21 +1159,47 @@ pub const Binder = struct {
         return info;
     }
 
-    fn bindGroupBy(self: *Binder, aggregation: *select_module.Aggregation, terms: []*Expr, result: []const ast.ResultColumn) Error!void {
+    /// 番号か別名で指定された結果の列の位置を、キーごとに返す
+    fn bindGroupBy(self: *Binder, scope: *Scope, aggregation: *select_module.Aggregation, terms: []*Expr, result: []const ast.ResultColumn) Error![]?usize {
         aggregation.keys = try self.arena.alloc(*Expr, terms.len);
         aggregation.key_collations = try self.arena.alloc(value_module.Collation, terms.len);
-        for (terms, aggregation.keys, aggregation.key_collations, 1..) |term, *key, *collation, number| {
+        aggregation.key_values = try self.arena.alloc(value_module.Value, terms.len);
+        const positions = try self.arena.alloc(?usize, terms.len);
+        for (terms, aggregation.keys, aggregation.key_collations, positions, 1..) |term, *key, *collation, *key_position, number| {
             key.* = term;
+            key_position.* = try self.aliasPosition(scope, term, result);
             if (term.* == .literal and term.literal == .int) {
                 const position = term.literal.int;
                 if (position < 1 or position > result.len)
                     return self.ctx.fail("{d}{s} GROUP BY term out of range - should be between 1 and {d}", .{ number, ordinalSuffix(number), result.len });
-                key.* = try self.copyResult(result[@intCast(position - 1)]);
+                key_position.* = @intCast(position - 1);
             }
+            if (key_position.*) |position| key.* = try self.copyResult(result[position]);
             if (containsAggregate(key.*)) return self.ctx.fail("aggregate functions are not allowed in the GROUP BY clause", .{});
             try self.bind(key.*);
             collation.* = if (eval.collationOf(key.*)) |use| use.collation else .binary;
         }
+        return positions;
+    }
+
+    /// 同じ名前の列が表にあれば、そちらを優先する
+    fn aliasPosition(self: *Binder, scope: *Scope, term: *const Expr, result: []const ast.ResultColumn) Error!?usize {
+        if (term.* != .name or term.name.table != null) return null;
+        if (try self.findInSources(scope.sources, null, term.name.column) != null) return null;
+        for (result, 0..) |column, i| {
+            if (std.ascii.eqlIgnoreCase(column.alias orelse continue, term.name.column)) return i;
+        }
+        return null;
+    }
+
+    /// 式をもう一度計算すると random() などの値が変わるので、グループのキーを使う
+    fn useGroupKey(self: *Binder, scope: *Scope, expr: *Expr, value: *value_module.Value) Error!void {
+        if (expr.* == .group_value) return;
+        expr.* = try self.afterWindows(scope, .{ .group_value = .{
+            .value = value,
+            .affinity = eval.affinityOf(expr),
+            .collation = eval.collationOf(expr),
+        } });
     }
 
     fn sortKeys(self: *Binder, select: *ast.Select, result: []const ast.ResultColumn, columns: []const ColumnInfo) Error![]select_module.SortKey {

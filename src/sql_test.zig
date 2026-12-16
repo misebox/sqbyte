@@ -80,6 +80,7 @@ test "集約と並べ替え" {
     const setup = "CREATE TABLE t(g, v); INSERT INTO t VALUES('a', 1), ('a', 3), ('b', NULL), ('b', 5), ('c', 'x');";
     try expectFresh(setup ++ "SELECT g, count(v), sum(v), avg(v), max(v) FROM t GROUP BY g ORDER BY g", "a|2|4|2|3\nb|1|5|5|5\nc|1|0|0|x");
     try expectFresh(setup ++ "SELECT g FROM t GROUP BY g HAVING count(v) > 1", "a");
+    try expectFresh("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 999) SELECT abs(random()) % 3 AS r FROM n GROUP BY r HAVING r > 0", "1\n2");
     try expectFresh(setup ++ "SELECT group_concat(v, '-'), count(DISTINCT g) FROM t WHERE v > 0", "1-3-5-x|3");
     try expectFresh(setup ++ "SELECT DISTINCT g FROM t ORDER BY g DESC LIMIT 1 OFFSET 1", "b");
     try expectFresh(setup ++ "SELECT v FROM t ORDER BY v DESC NULLS FIRST LIMIT 3", "NULL\nx\n5");

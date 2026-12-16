@@ -209,6 +209,7 @@ pub fn nextToken(sql: []const u8, position: usize) Token {
 /// 最初の文が `;` で終わっていれば、その直後の位置。CREATE TRIGGER の本体の `;` では終わらない
 pub fn statementEnd(sql: []const u8) ?usize {
     const first = nextToken(sql, 0);
+    if (first.tag != .CREATE) return semicolonEnd(sql);
     const second = nextToken(sql, first.end);
     const is_temporary = second.tag == .TEMP or second.tag == .TEMPORARY;
     const object = if (is_temporary) nextToken(sql, second.end) else second;
@@ -220,6 +221,27 @@ pub fn statementEnd(sql: []const u8) ?usize {
         const closes_body = previous[0] == .semicolon and previous[1] == .END;
         if (token.tag == .semicolon and (!is_trigger or closes_body)) return token.end;
         previous = .{ previous[1], token.tag };
+    }
+    return null;
+}
+
+/// 文字列、引用符付きの名前、注釈の外にある最初の `;` の直後。nextToken で分けたときと同じ位置になる
+fn semicolonEnd(sql: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < sql.len) {
+        const closing: u8 = switch (sql[i]) {
+            ';' => return i + 1,
+            '\'', '"', '`' => |quote| quote,
+            '[' => ']',
+            '-' => if (i + 1 < sql.len and sql[i + 1] == '-') '\n' else 0,
+            '/' => {
+                const is_comment = sql.len - i > 2 and sql[i + 1] == '*';
+                i = if (is_comment) (std.mem.findPos(u8, sql, i + 2, "*/") orelse return null) + 2 else i + 1;
+                continue;
+            },
+            else => 0,
+        };
+        i = if (closing == 0) i + 1 else (std.mem.findScalarPos(u8, sql, i + 1, closing) orelse return null) + 1;
     }
     return null;
 }
@@ -358,6 +380,9 @@ fn scanWord(text: []const u8) Scanned {
 test "文の終わり" {
     try std.testing.expectEqual(9, statementEnd("SELECT 1; SELECT 2"));
     try std.testing.expectEqual(null, statementEnd("SELECT ';'"));
+    try std.testing.expectEqual(null, statementEnd("SELECT 'it''s;', \";\", `;`, [;] -- ;\n /* ; */ 'open;"));
+    try std.testing.expectEqual(25, statementEnd("SELECT 1 -- ;\n /*;*/ - 2; SELECT 3;"));
+    try std.testing.expectEqual(1, statementEnd("; SELECT 1;"));
     const trigger = "CREATE TRIGGER a AFTER INSERT ON t BEGIN SELECT 1; SELECT 2; END;";
     try std.testing.expectEqual(trigger.len, statementEnd(trigger ++ " SELECT 3;"));
 }

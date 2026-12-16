@@ -73,6 +73,7 @@ test "結合" {
     try expectFresh(setup ++ "SELECT n, x, y FROM a FULL JOIN b USING(n) ORDER BY n, x", "NULL|3|NULL\np|1|1\nq|2|9\nr|NULL|1");
     try expectFresh(setup ++ "SELECT x, y, b.n FROM a RIGHT JOIN b ON y = x WHERE y > 1 OR b.n = 'r' ORDER BY y", "1|1|r\nNULL|9|q");
     try expectFresh(setup ++ "CREATE INDEX i ON b(y); SELECT a.x, y, c.x FROM a FULL JOIN b ON y = a.x RIGHT JOIN a c ON c.x = y + 1 ORDER BY c.x", "NULL|NULL|1\n1|1|2\n1|1|2\nNULL|NULL|3");
+    try expectFresh(setup ++ "CREATE INDEX i ON b(y); SELECT x, b.n FROM a JOIN b ON x = y WHERE x < 3 AND y > 0 ORDER BY b.n", "1|p\n1|r");
     try expectFresh(setup ++ "SELECT c.x, b.n FROM a c LEFT JOIN (a JOIN b ON y = x) ON a.x = c.x ORDER BY c.x, b.n", "1|p\n1|r\n2|NULL\n3|NULL");
 }
 

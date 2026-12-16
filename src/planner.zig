@@ -19,6 +19,8 @@ pub const Term = struct {
     /// この条件より前にある最後の RIGHT JOIN の位置。その結合が終わるまで行を除けない。なければ 0
     right_join: usize,
     is_used: bool = false,
+    /// 他の条件から導いた条件か。経路にだけ使い、行ごとには評価しない
+    is_derived: bool = false,
 
     fn canRestrict(self: *const Term, position: usize) bool {
         return self.mask & bit(position) != 0 and (self.right_join == 0 or position > self.right_join);
@@ -264,7 +266,7 @@ const Planner = struct {
     }
 
     fn isHashable(constraint: *const Constraint, placed: u64) bool {
-        return constraint.kind == .equal and !constraint.equality.matches_null and isAvailable(constraint, placed);
+        return constraint.kind == .equal and !constraint.equality.matches_null and !constraint.term.is_derived and isAvailable(constraint, placed);
     }
 
     fn chooseIndex(self: *Planner, position: usize, placed: u64, index: *const schema.Index) ?Choice {
@@ -506,9 +508,45 @@ fn shortenExtreme(aggregation: *select_module.Aggregation, core: *select_module.
     core.stops_after_match = true;
 }
 
+/// a = b AND a < 5 から b < 5 を導く
+fn deriveTerms(arena: Allocator, sources: []const *Source, terms: *std.ArrayList(Term)) Error!void {
+    const given = try arena.dupe(Term, terms.items);
+    for (given) |link| {
+        if (link.expr.* != .binary) continue;
+        const equality = link.expr.binary;
+        if (equality.op != .equal or equality.left.* != .column or equality.right.* != .column) continue;
+        const a = equality.left.column;
+        const b = equality.right.column;
+        // 型か照合順序が違う列では、等しい値でも定数との比較結果が変わりうる
+        if (a.source == b.source or a.source.columnAffinity(a.index) != b.source.columnAffinity(b.index)) continue;
+        if (a.source.columnCollation(a.index) != b.source.columnCollation(b.index)) continue;
+        for (given) |known| {
+            if (known.expr.* != .binary) continue;
+            const condition = known.expr.binary;
+            const is_supported = switch (condition.op) {
+                .equal, .less, .less_equal, .greater, .greater_equal => true,
+                else => false,
+            };
+            if (!is_supported or condition.left.* != .column) continue;
+            if (condition.right.* != .literal and condition.right.* != .parameter) continue;
+            const column = condition.left.column;
+            const other = if (column.source == a.source and column.index == a.index)
+                equality.right
+            else if (column.source == b.source and column.index == b.index)
+                equality.left
+            else
+                continue;
+            const derived = try arena.create(Expr);
+            derived.* = .{ .binary = .{ .op = condition.op, .left = other, .right = condition.right, .comparison = condition.comparison } };
+            try terms.append(arena, .{ .expr = derived, .mask = maskOf(sources, other), .right_join = 0, .is_derived = true });
+        }
+    }
+}
+
 /// 結合順と各表の経路を決め、残った条件を評価する場所へ割り当てる
 pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.Core, filters: *Filters, has_limit: bool) Error!void {
     const sources = core.sources;
+    if (sources.len > 1 and filters.right_join == 0) try deriveTerms(arena, sources, &filters.terms);
     const constraints = try arena.alloc(std.ArrayList(Constraint), sources.len);
     @memset(constraints, .empty);
     const planner = try arena.create(Planner);
@@ -564,7 +602,7 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
 fn takeTerms(arena: Allocator, terms: []Term, placed: u64) Error![]const *Expr {
     var taken: std.ArrayList(*Expr) = .empty;
     for (terms) |*term| {
-        if (term.is_used or term.mask & ~placed != 0) continue;
+        if (term.is_used or term.is_derived or term.mask & ~placed != 0) continue;
         term.is_used = true;
         try taken.append(arena, term.expr);
     }

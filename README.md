@@ -1,0 +1,91 @@
+# sqbyte
+
+SQLite の主要機能を Zig で実装した、組み込み SQL データベース。SQLite 3 と同じファイル形式を読み書きする。
+
+## ビルド
+
+Zig 0.17.1 が必要。
+
+```sh
+zig build -Doptimize=fast                  # CLI と C ライブラリ (速度優先)
+zig build -Doptimize=small -Dstrip=true    # CLI と C ライブラリ (サイズ優先)
+zig build wasm                             # zig-out/wasm/ に sqbyte.wasm と sqbyte.js
+zig build test
+```
+
+macOS では、動的ライブラリに `strip -x` を実行するとさらに約 40 KB 減る。
+
+## CLI
+
+```sh
+sqbyte app.db "SELECT * FROM users"
+sqbyte -header app.db < script.sql
+```
+
+## Zig
+
+```zig
+// build.zig.zon に依存を追加し、build.zig で module("sqbyte") を import する
+const sqbyte = @import("sqbyte");
+
+const db = try sqbyte.Database.open(allocator, "app.db", .{});
+defer db.close();
+try db.exec("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, name TEXT)");
+
+const statement = try db.prepare("SELECT id, name FROM t");
+defer statement.deinit();
+while (try statement.step()) {
+    const id = statement.column(0).int;
+    _ = id;
+}
+```
+
+## C
+
+API は [`include/sqbyte.h`](include/sqbyte.h) にある。SQLite の C API との互換性はない。
+
+```c
+sqbyte_db *db;
+sqbyte_open("app.db", &db);
+sqbyte_exec(db, "INSERT INTO t(name) VALUES('a')");
+sqbyte_close(db);
+```
+
+## JavaScript (WASM)
+
+メモリ上の DB だけを扱う。保存には `serialize()` のバイト列を使う。
+
+```js
+import { load } from "./sqbyte.js";
+
+const { open } = await load(await (await fetch("sqbyte.wasm")).arrayBuffer());
+const db = open();
+db.exec("CREATE TABLE t(a)");
+db.query("SELECT * FROM t WHERE a > ?", [1]);
+const bytes = db.serialize();
+```
+
+## 対応範囲
+
+- 表、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`AUTOINCREMENT`
+- `INNER` / `LEFT` / `CROSS` / `NATURAL JOIN`、副問い合わせ、複合 SELECT、CTE (再帰を含む)、集約
+- UPSERT、`RETURNING`、`UPDATE FROM`、セーブポイント
+- 文字列・数値・日付関数
+- ロールバックジャーナルによる復旧、複数プロセスからの利用 (ロックも SQLite と互換)
+- `VACUUM`、`auto_vacuum` (`NONE` / `FULL` / `INCREMENTAL`)、`incremental_vacuum`
+
+`auto_vacuum` の既定値は `NONE`。最初の表を作る前に `PRAGMA auto_vacuum = FULL` を実行すると有効になる。既存の DB では、続けて `VACUUM` を実行する。
+
+未対応の機能は [`docs/milestones.md`](docs/milestones.md) にまとめている。
+
+## サイズと速度
+
+macOS (Apple Silicon)、SQLite 3.55.0 と比較。
+
+| | sqbyte | SQLite |
+| --- | --- | --- |
+| 動的ライブラリ (サイズ優先) | 371 KB | 911 KB |
+| WASM | 364 KB (gzip 後 147 KB) | - |
+| ソースコード | 約 14,000 行 | 約 128,000 行 |
+
+18 種類のクエリの合計時間は SQLite (`-O2`) の 1.0〜1.15 倍。`GROUP BY`、並べ替え、大量の削除は SQLite より速く、全件の `UPDATE` は 3〜4 倍、単純な結合や挿入は 1.5〜2.5 倍かかる。

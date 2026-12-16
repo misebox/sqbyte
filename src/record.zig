@@ -135,6 +135,29 @@ pub fn compare(bytes: []const u8, key: []const Value, parts: []const KeyPart) Er
     return .eq;
 }
 
+/// 整数か文字列の先頭の列だけで順序が決まればその順序を返す
+pub inline fn compareFirst(bytes: []const u8, expected: *const Value, part: KeyPart) ?std.math.Order {
+    if (bytes.len < 2 or bytes[0] >= 0x80 or bytes[1] >= 0x80) return null;
+    const serial_type = bytes[1];
+    const start: usize = bytes[0];
+    const end = start + serialSize(serial_type);
+    if (end > bytes.len) return null;
+    const order = switch (expected.*) {
+        .int => |int| switch (serial_type) {
+            1...6 => std.math.order(decodeInt(serial_type, bytes[start..end]), int),
+            8, 9 => std.math.order(serial_type - 8, int),
+            else => return null,
+        },
+        .text => |text| if (serial_type >= 13 and serial_type & 1 == 1 and part.collation == .binary)
+            value_module.orderBytes(bytes[start..end], text)
+        else
+            return null,
+        else => return null,
+    };
+    if (order == .eq) return null;
+    return if (part.descending) order.invert() else order;
+}
+
 fn serialType(value: Value) u64 {
     return switch (value) {
         .null => 0,

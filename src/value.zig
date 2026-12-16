@@ -80,7 +80,7 @@ pub fn compare(a: Value, b: Value, collation: Collation) Order {
         .int => |x| compareIntReal(x, b.real),
         .real => |x| if (b == .int) compareIntReal(b.int, x).invert() else std.math.order(x, b.real),
         .text => |x| compareText(x, b.text, collation),
-        .blob => |x| std.mem.order(u8, x, b.blob),
+        .blob => |x| orderBytes(x, b.blob),
     };
 }
 
@@ -93,9 +93,22 @@ fn compareIntReal(int: i64, real: f64) Order {
     return std.math.order(0.0, real - @trunc(real));
 }
 
+/// std.mem.order と同じ結果を、8 バイトずつ比べて返す
+pub fn orderBytes(a: []const u8, b: []const u8) Order {
+    const shared = @min(a.len, b.len);
+    var position: usize = 0;
+    while (position + 8 <= shared) : (position += 8) {
+        const x = std.mem.readInt(u64, a[position..][0..8], .big);
+        const y = std.mem.readInt(u64, b[position..][0..8], .big);
+        if (x != y) return std.math.order(x, y);
+    }
+    for (a[position..shared], b[position..shared]) |x, y| if (x != y) return std.math.order(x, y);
+    return std.math.order(a.len, b.len);
+}
+
 pub fn compareText(a: []const u8, b: []const u8, collation: Collation) Order {
     return switch (collation) {
-        .binary => std.mem.order(u8, a, b),
+        .binary => orderBytes(a, b),
         .nocase => std.ascii.orderIgnoreCase(a, b),
         .rtrim => std.mem.order(u8, std.mem.trimEnd(u8, a, " "), std.mem.trimEnd(u8, b, " ")),
     };

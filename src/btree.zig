@@ -692,8 +692,11 @@ pub const Cursor = struct {
             var high: usize = cellCount(page);
             while (low < high) {
                 const middle = (low + high) / 2;
-                const cell = try cellAt(self.pager, page, middle);
-                const is_before = switch (try self.comparePayload(&cell.payload, key)) {
+                const order = self.compareFirst(page, middle, key) orelse slow: {
+                    const cell = try cellAt(self.pager, page, middle);
+                    break :slow try self.comparePayload(&cell.payload, key);
+                };
+                const is_before = switch (order) {
                     .lt => true,
                     .gt => false,
                     .eq => bias == .after_equal,
@@ -704,6 +707,17 @@ pub const Cursor = struct {
             if (isLeaf(page)) return;
             try self.pushPage(childOfCell(page, low));
         }
+    }
+
+    /// 短いセルで、先頭の列だけで順序が決まればその順序を返す
+    inline fn compareFirst(self: *const Cursor, page: *const Page, index: usize, key: []const Value) ?std.math.Order {
+        // 最小のページでもオーバーフローしない長さ
+        const max_size = 100;
+        const offset = cellOffset(page, index) + @as(usize, if (isLeaf(page)) 0 else 4);
+        if (key.len == 0 or offset + 1 + max_size > self.pager.usable_size) return null;
+        const size = page.data[offset];
+        if (size > max_size) return null;
+        return record.compareFirst(page.data[offset + 1 ..][0..size], &key[0], if (self.keys.len > 0) self.keys[0] else .{});
     }
 
     pub fn comparePayload(self: *Cursor, found: *const Payload, key: []const Value) Error!std.math.Order {

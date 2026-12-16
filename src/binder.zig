@@ -417,6 +417,7 @@ pub const Binder = struct {
 
     /// 値が必ず JSON の文字列か NULL になる式か
     fn isJson(expr: *const Expr) bool {
+        if (!build_options.json) return false;
         return switch (expr.*) {
             .literal => |literal| literal == .null,
             .column => |column| column.index != rowid_column and column.source.columns[column.index].is_json,
@@ -429,7 +430,7 @@ pub const Binder = struct {
 
     /// JSON に埋め込むため、JSON の文字列か NULL を返す式に直す
     fn toJson(self: *Binder, expr: *Expr) Error!*Expr {
-        if (isJson(expr)) return expr;
+        if (!build_options.json or isJson(expr)) return expr;
         switch (expr.*) {
             .column => |column| if (column.source.scan == .rows and column.source.scan.rows.function != null) {
                 if (column.index == @intFromEnum(json.RowColumn.value)) return self.columnExpr(column.source, @intFromEnum(json.RowColumn.raw));

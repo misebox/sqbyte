@@ -95,4 +95,4 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 | WASM | 452 KB (gzip 後 182 KB) | - |
 | ソースコード | 約 18,000 行 | 約 128,000 行 |
 
-18 種類のクエリの合計時間は SQLite (`-O2`) の 0.75〜0.85 倍。`GROUP BY`、並べ替え、`CREATE INDEX`、大量の削除は SQLite より速い。全件の `UPDATE` は CPU 時間で約 2.5 倍、走査・結合・挿入は 1.2〜2.2 倍かかる。
+18 種類のクエリの合計時間は SQLite (`-O2`) の 0.75〜0.8 倍。`GROUP BY`、並べ替え、`CREATE INDEX`、大量の削除は SQLite より速い。走査と結合は 1.0〜1.8 倍、挿入と全件の `UPDATE` は 1.3〜2.2 倍かかる。

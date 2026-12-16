@@ -57,8 +57,23 @@ fn setContentStart(page: *Page, start: usize) void {
     page.writeInt(u16, headerOffset(page) + 5, @truncate(start));
 }
 
-fn freeSpace(page: *const Page) usize {
+/// セルの領域の手前にある、続けて使える空き
+fn gapSize(page: *const Page) usize {
     return contentStart(page) - (pointerArray(page) + 2 * @as(usize, cellCount(page)));
+}
+
+/// 空きブロックと断片も含めた空き
+fn freeSpace(page: *const Page) usize {
+    const header = headerOffset(page);
+    var space = gapSize(page) + page.data[header + 7];
+    var block: usize = page.readInt(u16, header + 1);
+    while (block != 0 and block + 4 <= page.data.len) {
+        space += page.readInt(u16, block + 2);
+        const next = page.readInt(u16, block);
+        if (next <= block) break;
+        block = next;
+    }
+    return space;
 }
 
 pub fn childOfCell(page: *const Page, index: usize) u32 {
@@ -171,20 +186,16 @@ fn initPage(pager: *const Pager, page: *Page, page_type: u8) void {
 }
 
 // ---- ページ内の編集 ----
-// 書き込むページには空きブロックと断片を作らず、空き領域を常に 1 か所にまとめる。
+// 削除したセルは空きブロックとして残し、挿入で続きの空きが足りなくなったときにまとめて詰める。
 
 fn makeWritable(pager: *Pager, page: *Page) Error!void {
     try pager.write(page);
-    const header = headerOffset(page);
-    const has_holes = page.readInt(u16, header + 1) != 0 or page.data[header + 7] != 0;
-    if (has_holes or contentStart(page) > pager.usable_size) try defragment(pager, page);
+    if (contentStart(page) > pager.usable_size) try defragment(pager, page);
     if (contentStart(page) < pointerArray(page) + 2 * @as(usize, cellCount(page))) return error.Corrupt;
 }
 
 fn defragment(pager: *Pager, page: *Page) Error!void {
-    const copy = try pager.gpa.dupe(u8, page.data);
-    defer pager.gpa.free(copy);
-    const original: Page = .{ .data = copy, .number = page.number };
+    const original: Page = .{ .data = try pager.scratchCopy(page.data), .number = page.number };
     var start: usize = pager.usable_size;
     const floor = pointerArray(page) + 2 * @as(usize, cellCount(page));
     for (0..cellCount(page)) |i| {
@@ -213,22 +224,88 @@ fn insertInPage(page: *Page, index: usize, bytes: []const u8) void {
     setCellCount(page, count + 1);
 }
 
-fn removeFromPage(pager: *Pager, page: *Page, index: usize) Error!void {
+/// needs_gap なら、できるだけ続きの空きを広げる
+fn removeFromPage(pager: *Pager, page: *Page, index: usize, needs_gap: bool) Error!void {
     const offset = cellOffset(page, index);
     const size = (try cellBytes(pager, page, index)).len;
-    const start = contentStart(page);
-    if (offset < start) return error.Corrupt;
-    @memmove(page.data[start + size ..][0 .. offset - start], page.data[start..][0 .. offset - start]);
-    setContentStart(page, start + size);
+    if (offset < contentStart(page)) return error.Corrupt;
     const count: usize = cellCount(page);
     const pointers = page.data[pointerArray(page)..];
     @memmove(pointers[2 * index ..][0 .. 2 * (count - index - 1)], pointers[2 * index + 2 ..][0 .. 2 * (count - index - 1)]);
     setCellCount(page, count - 1);
+    const header = headerOffset(page);
+    const has_holes = page.readInt(u16, header + 1) != 0 or page.data[header + 7] != 0;
+    if (has_holes or !needs_gap) return addFreeBlock(pager, page, offset, offset + size);
+    // 穴がなければ、手前のセルをずらすだけで続きの空きにできる
+    const start = contentStart(page);
+    @memmove(page.data[start + size ..][0 .. offset - start], page.data[start..][0 .. offset - start]);
+    setContentStart(page, start + size);
     for (0..count - 1) |i| {
         const pointer = pointers[2 * i ..][0..2];
         const value = std.mem.readInt(u16, pointer, .big);
         if (value < offset) std.mem.writeInt(u16, pointer, @intCast(value + size), .big);
     }
+}
+
+/// index 番目のセルを、それ以下の長さの bytes で上書きできたら true
+fn overwriteInPage(pager: *Pager, page: *Page, index: usize, bytes: []const u8) Error!bool {
+    const offset = cellOffset(page, index);
+    const old_size = (try cellBytes(pager, page, index)).len;
+    const size = @max(bytes.len, min_cell_size);
+    if (size > old_size) return false;
+    const rest = old_size - size;
+    const header = headerOffset(page);
+    const max_fragments = 60;
+    if (rest > 0 and rest < 4 and page.data[header + 7] + rest > max_fragments) return false;
+    @memcpy(page.data[offset..][0..bytes.len], bytes);
+    @memset(page.data[offset + bytes.len ..][0 .. size - bytes.len], 0);
+    if (rest >= 4) try addFreeBlock(pager, page, offset + size, offset + old_size) else page.data[header + 7] += @intCast(rest);
+    return true;
+}
+
+/// start から end までを空きにする。空きブロックは位置の順に並べ、間が 3 バイト以下の隣とはつなげる
+fn addFreeBlock(pager: *const Pager, page: *Page, block_start: usize, block_end: usize) Error!void {
+    const header = headerOffset(page);
+    var start = block_start;
+    var end = block_end;
+    var fragments: usize = page.data[header + 7];
+    // 新しいブロックを指すことになるリンクと、その持ち主のブロック
+    var link = header + 1;
+    var previous: usize = 0;
+    var previous_link = link;
+    var next: usize = page.readInt(u16, link);
+    while (next != 0 and next < start) {
+        if (next <= previous or next + 4 > pager.usable_size) return error.Corrupt;
+        previous_link = link;
+        previous = next;
+        link = next;
+        next = page.readInt(u16, next);
+    }
+    if (next != 0 and end + 3 >= next) {
+        if (next < end or next + 4 > pager.usable_size or fragments < next - end) return error.Corrupt;
+        fragments -= next - end;
+        end = next + page.readInt(u16, next + 2);
+        next = page.readInt(u16, next);
+    }
+    if (previous != 0) {
+        const previous_end = previous + page.readInt(u16, previous + 2);
+        if (previous_end + 3 >= start) {
+            if (previous_end > start or fragments < start - previous_end) return error.Corrupt;
+            fragments -= start - previous_end;
+            start = previous;
+            link = previous_link;
+        }
+    }
+    if (end > pager.usable_size) return error.Corrupt;
+    page.data[header + 7] = @intCast(fragments);
+    if (start == contentStart(page)) {
+        page.writeInt(u16, link, @intCast(next));
+        setContentStart(page, end);
+        return;
+    }
+    page.writeInt(u16, link, @intCast(start));
+    page.writeInt(u16, start, @intCast(next));
+    page.writeInt(u16, start + 2, @intCast(end - start));
 }
 
 // ---- フリーリスト ----
@@ -396,6 +473,7 @@ const Edit = struct {
     insert: []const []const u8 = &.{},
 
     fn appliesInPlace(edit: Edit, pager: *Pager, page: *const Page) Error!bool {
+        if (edit.insert.len == 0) return true;
         var space = freeSpace(page);
         for (edit.start..edit.start + edit.remove) |i| space += 2 + (try cellBytes(pager, page, i)).len;
         for (edit.insert) |cell| {
@@ -407,7 +485,12 @@ const Edit = struct {
     }
 
     fn apply(edit: Edit, pager: *Pager, page: *Page) Error!void {
-        for (0..edit.remove) |_| try removeFromPage(pager, page, edit.start);
+        if (edit.remove == 1 and edit.insert.len == 1 and try overwriteInPage(pager, page, edit.start, edit.insert[0])) return;
+        var needed: usize = 0;
+        for (edit.insert) |cell| needed += 2 + @max(cell.len, min_cell_size);
+        // セルの配列は、削除した数だけ縮む
+        for (0..edit.remove) |_| try removeFromPage(pager, page, edit.start, needed > gapSize(page) + 2 * edit.remove);
+        if (needed > gapSize(page)) try defragment(pager, page);
         for (edit.insert, edit.start..) |cell, i| insertInPage(page, i, cell);
     }
 };
@@ -889,8 +972,9 @@ pub const Cursor = struct {
         try edit.apply(self.pager, page);
         try auto_vacuum.recordCells(self.pager, page, edit.start, edit.insert.len);
         if (level == 0) return self.collapseRoot();
+        if (edit.remove <= edit.insert.len) return;
         const is_underfull = freeSpace(page) > self.pager.usable_size * 2 / 3;
-        if (edit.remove > edit.insert.len and is_underfull) try self.balance(level, .{});
+        if (is_underfull) try self.balance(level, .{});
     }
 
     /// 子が 1 つだけになった根に、その子の内容を移して木を低くする
@@ -1091,7 +1175,7 @@ pub const Cursor = struct {
             // インデックスでは、区切りも要素の 1 つになる
             @memcpy(buffer[4..][0..last_cell.len], last_cell);
             const moved = buffer[0 .. 4 + last_cell.len];
-            try removeFromPage(self.pager, page, last_index);
+            try removeFromPage(self.pager, page, last_index, false);
             break :divider moved;
         };
         const position = cellCount(parent);

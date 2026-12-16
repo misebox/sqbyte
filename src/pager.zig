@@ -107,6 +107,8 @@ pub const Pager = struct {
     buckets: []?*Page = &.{},
     pages: std.ArrayList(*Page) = .empty,
     clock_hand: usize = 0,
+    /// ページを組み直すときに、元の内容を置く領域
+    scratch: []u8 = &.{},
     dirty_pages: std.ArrayList(*Page) = .empty,
     savepoints: std.ArrayList(Savepoint) = .empty,
     next_savepoint_id: u64 = 1,
@@ -131,6 +133,13 @@ pub const Pager = struct {
         };
     }
 
+    /// 次に呼ぶまで有効な、bytes の複製を返す
+    pub fn scratchCopy(self: *Pager, bytes: []const u8) Error![]u8 {
+        if (self.scratch.len < bytes.len) self.scratch = try self.gpa.realloc(self.scratch, bytes.len);
+        @memcpy(self.scratch[0..bytes.len], bytes);
+        return self.scratch[0..bytes.len];
+    }
+
     pub fn close(self: *Pager) void {
         if (self.in_write) self.rollback();
         if (self.activeWal()) |wal| {
@@ -140,6 +149,7 @@ pub const Pager = struct {
         self.dropAllPages();
         self.pages.deinit(self.gpa);
         self.gpa.free(self.buckets);
+        self.gpa.free(self.scratch);
         self.dirty_pages.deinit(self.gpa);
         self.savepoints.deinit(self.gpa);
         if (self.file) |file| file.close();

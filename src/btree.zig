@@ -787,7 +787,7 @@ pub const Cursor = struct {
             var high: usize = cellCount(page);
             while (low < high) {
                 const middle = (low + high) / 2;
-                const order = self.compareFirst(page, middle, key) orelse slow: {
+                const order = self.compareSimple(page, middle, key) orelse slow: {
                     const cell = try cellAt(self.pager, page, middle);
                     break :slow try self.comparePayload(&cell.payload, key);
                 };
@@ -804,15 +804,14 @@ pub const Cursor = struct {
         }
     }
 
-    /// 短いセルで、先頭の列だけで順序が決まればその順序を返す
-    inline fn compareFirst(self: *const Cursor, page: *const Page, index: usize, key: []const Value) ?std.math.Order {
+    /// 短いセルの、整数と文字列だけのキーなら、セルを解析せずに順序を返す
+    inline fn compareSimple(self: *const Cursor, page: *const Page, index: usize, key: []const Value) ?std.math.Order {
         // 最小のページでもオーバーフローしない長さ
         const max_size = 100;
         const offset = cellOffset(page, index) + @as(usize, if (isLeaf(page)) 0 else 4);
-        if (key.len == 0 or offset + 1 + max_size > self.pager.usable_size) return null;
         const size = page.data[offset];
-        if (size > max_size) return null;
-        return record.compareFirst(page.data[offset + 1 ..][0..size], &key[0], if (self.keys.len > 0) self.keys[0] else .{});
+        if (size > max_size or offset + 1 + size > self.pager.usable_size) return null;
+        return record.compareSimple(page.data[offset + 1 ..][0..size], key, self.keys);
     }
 
     pub fn comparePayload(self: *Cursor, found: *const Payload, key: []const Value) Error!std.math.Order {

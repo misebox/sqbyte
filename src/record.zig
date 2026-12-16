@@ -135,27 +135,34 @@ pub fn compare(bytes: []const u8, key: []const Value, parts: []const KeyPart) Er
     return .eq;
 }
 
-/// 整数か文字列の先頭の列だけで順序が決まればその順序を返す
-pub inline fn compareFirst(bytes: []const u8, expected: *const Value, part: KeyPart) ?std.math.Order {
-    if (bytes.len < 2 or bytes[0] >= 0x80 or bytes[1] >= 0x80) return null;
-    const serial_type = bytes[1];
-    const start: usize = bytes[0];
-    const end = start + serialSize(serial_type);
-    if (end > bytes.len) return null;
-    const order = switch (expected.*) {
-        .int => |int| switch (serial_type) {
-            1...6 => std.math.order(decodeInt(serial_type, bytes[start..end]), int),
-            8, 9 => std.math.order(serial_type - 8, int),
+/// compare と同じ結果を、整数と文字列だけの短いレコードに限って速く求める。扱えない形なら null
+pub inline fn compareSimple(bytes: []const u8, key: []const Value, parts: []const KeyPart) ?std.math.Order {
+    if (bytes.len == 0 or bytes[0] >= 0x80 or bytes[0] > bytes.len) return null;
+    const header_size: usize = bytes[0];
+    var start = header_size;
+    for (key, 0..) |*expected, i| {
+        if (i + 1 >= header_size) return null;
+        const serial_type = bytes[i + 1];
+        if (serial_type >= 0x80) return null;
+        const end = start + serialSize(serial_type);
+        if (end > bytes.len) return null;
+        const part: KeyPart = if (i < parts.len) parts[i] else .{};
+        const order = switch (expected.*) {
+            .int => |int| switch (serial_type) {
+                1...6 => std.math.order(decodeInt(serial_type, bytes[start..end]), int),
+                8, 9 => std.math.order(serial_type - 8, int),
+                else => return null,
+            },
+            .text => |text| if (serial_type >= 13 and serial_type & 1 == 1 and part.collation == .binary)
+                value_module.orderBytes(bytes[start..end], text)
+            else
+                return null,
             else => return null,
-        },
-        .text => |text| if (serial_type >= 13 and serial_type & 1 == 1 and part.collation == .binary)
-            value_module.orderBytes(bytes[start..end], text)
-        else
-            return null,
-        else => return null,
-    };
-    if (order == .eq) return null;
-    return if (part.descending) order.invert() else order;
+        };
+        if (order != .eq) return if (part.descending) order.invert() else order;
+        start = end;
+    }
+    return .eq;
 }
 
 fn serialType(value: Value) u64 {

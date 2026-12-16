@@ -602,7 +602,7 @@ pub const Statement = struct {
                 try query.open();
             },
             .mutation => |mutation| {
-                try self.write(mutation.needs_savepoint);
+                try self.write();
                 self.rows = mutation.results.items;
             },
             .command => |command| {
@@ -624,19 +624,19 @@ pub const Statement = struct {
             .pragma => |definition| {
                 const is_write = pragma.isWrite(definition.name, definition.argument != null) or
                     try pragma.changesAutoVacuum(&db.pager, definition.name, definition.argument != null);
-                if (is_write) return self.write(true);
+                if (is_write) return self.write();
                 self.rows = try pragma.run(&self.ctx, definition.name, definition.argument);
             },
-            else => try self.write(true),
+            else => try self.write(),
         }
     }
 
     /// 文全体が成功するか、何も変わらないかのどちらかにする
-    fn write(self: *Statement, needs_savepoint: bool) Error!void {
+    fn write(self: *Statement) Error!void {
         const db = self.db;
         try db.beginWrite();
-        const depth = if (db.in_transaction and needs_savepoint) try db.pager.pushSavepoint() else null;
-        self.perform() catch |err| {
+        var depth: ?usize = null;
+        self.performIn(&depth) catch |err| {
             self.closeCursors();
             // FAIL で残す行も、外部キーには違反できない
             if (self.ctx.raised == .fail) db.verify(&self.ctx, &db.immediate_checks) catch {
@@ -648,6 +648,14 @@ pub const Statement = struct {
         self.closeCursors();
         if (depth) |known| try db.pager.releaseSavepoint(known);
         try db.autocommit(&self.ctx);
+    }
+
+    /// depth には、作ったセーブポイントの深さを書く
+    fn performIn(self: *Statement, depth: *?usize) Error!void {
+        const db = self.db;
+        const is_needed = self.action != .mutation or try self.action.mutation.collectTargets();
+        if (db.in_transaction and is_needed) depth.* = try db.pager.pushSavepoint();
+        return self.perform();
     }
 
     fn perform(self: *Statement) Error!void {

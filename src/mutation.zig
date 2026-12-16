@@ -61,6 +61,8 @@ pub const Mutation = struct {
     columns: []select_module.ColumnInfo = &.{},
     /// 途中で失敗しうる変更が 2 つ以上あるか
     needs_savepoint: bool = true,
+    /// collectTargets が集めた、UPDATE / DELETE の対象の行
+    found: ?[]const []const Value = null,
 
     results: std.ArrayList([]const Value) = .empty,
     result_storage: std.heap.ArenaAllocator.State = .init,
@@ -339,7 +341,19 @@ pub const Mutation = struct {
         self.results = .empty;
     }
 
+    /// 書き込みの前に呼ぶ。文の途中で失敗したときに、取り消す変更がありうるなら true。
+    /// 制約は行ごとに書き込みの前に調べるので、対象が 1 行なら取り消すものがない
+    pub fn collectTargets(self: *Mutation) Error!bool {
+        if (self.event == .insert) return self.needs_savepoint or self.returning.len > 0;
+        const has_side_effects = self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active;
+        if (self.clears_table or self.is_view or has_side_effects or self.canReplace() or self.returning.len > 0) return true;
+        const found = try self.source.?.materialize();
+        self.found = found;
+        return found.len > 1;
+    }
+
     pub fn run(self: *Mutation) Error!void {
+        defer self.found = null;
         if (self.clears_table) return self.clearTable();
         const mark = self.ctx.temp.mark();
         defer self.ctx.temp.release(mark);
@@ -351,7 +365,7 @@ pub const Mutation = struct {
             defer arena_state.deinit();
             const row_mark = self.ctx.temp.mark();
             const identity_len = self.writer.table.identity.len;
-            for (try self.source.?.materialize()) |found| {
+            for (self.found orelse try self.source.?.materialize()) |found| {
                 defer self.ctx.temp.release(row_mark);
                 // UPDATE FROM の RIGHT JOIN では、対象のない行も返る
                 if (!self.is_view and found[0] == .null) continue;

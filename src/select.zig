@@ -286,7 +286,8 @@ fn lessThanSorted(sort_keys: []const SortKey, a: SortRow, b: SortRow) bool {
 const Sorter = struct {
     keys: []const SortKey,
     limit: ?usize,
-    rows: std.ArrayList(SortRow) = .empty,
+    gpa: std.mem.Allocator,
+    rows: *std.ArrayList(SortRow),
     sequence: usize = 0,
     /// これ以上の行は結果に入らない
     cutoff: ?[]const Value = null,
@@ -296,11 +297,13 @@ const Sorter = struct {
     fn add(self: *Sorter, arena: std.mem.Allocator, keys: []const Value, row: []const Value) Error!void {
         if (self.limit == 0) return;
         if (self.cutoff) |cutoff| if (compareKeys(self.keys, keys, cutoff) != .lt) return;
-        try self.rows.append(arena, .{
-            .keys = try rowmap.dupeRow(arena, keys),
-            .values = try rowmap.dupeRow(arena, row),
-            .sequence = self.sequence,
-        });
+        const values = try rowmap.dupeRow(arena, row);
+        const kept_keys = try arena.alloc(Value, keys.len);
+        // 結果の列をそのまま使うキーは、複製した行の値を指す
+        for (self.keys, keys, kept_keys) |sort_key, key, *kept| {
+            kept.* = if (sort_key.column) |column| values[column] else try key.dupe(arena);
+        }
+        try self.rows.append(self.gpa, .{ .keys = kept_keys, .values = values, .sequence = self.sequence });
         self.sequence += 1;
         const limit = self.limit orelse return;
         if (self.rows.items.len < @max(limit *| 2, min_buffered_rows)) return;
@@ -413,6 +416,8 @@ pub const Query = struct {
     to_skip: u64 = 0,
     /// 並べ替えや集合演算のために溜めた行
     buffered: ?[]const SortRow = null,
+    /// buffered の置き場所。伸びるたびに古い領域を返せるよう、アリーナではなく gpa に置く
+    sort_rows: std.ArrayList(SortRow) = .empty,
     buffer_position: usize = 0,
     materialized: ?[]const []const Value = null,
     materialized_run: u64 = 0,
@@ -423,6 +428,8 @@ pub const Query = struct {
         }
         self.storage.deinit();
         self.cache_storage.deinit();
+        self.sort_rows.deinit(self.ctx.gpa);
+        self.distinct.entries.deinit(self.ctx.gpa);
     }
 
     /// カーソルを閉じ、ページのピンを外す
@@ -432,6 +439,7 @@ pub const Query = struct {
 
     pub fn open(self: *Query) Error!void {
         self.storage.release(.{});
+        self.sort_rows.clearRetainingCapacity();
         self.buffered = null;
         self.buffer_position = 0;
         self.core_position = 0;
@@ -494,14 +502,20 @@ pub const Query = struct {
     }
 
     fn openCore(self: *Query, core: *Core) Error!void {
-        self.distinct = .init(self.collations);
+        self.distinct.entries.clearRetainingCapacity();
+        self.distinct.context = .{ .collations = self.collations };
         try core.open(self.ctx, self.storage.allocator());
     }
 
     fn nextOfCore(self: *Query, core: *Core) Error!bool {
         while (try core.advance(self.ctx)) {
             try core.evalColumns(self.ctx, self.row);
-            if (!core.is_distinct or try self.distinct.insert(self.storage.allocator(), self.row)) return true;
+            if (!core.is_distinct) return true;
+            // 表は大きくなるたびに作り直すので、古い領域をすぐ返せる gpa に置く
+            const entry = try self.distinct.getOrPut(self.ctx.gpa, self.row);
+            if (entry.found_existing) continue;
+            entry.key_ptr.* = try rowmap.dupeRow(self.storage.allocator(), self.row);
+            return true;
         }
         return false;
     }
@@ -509,7 +523,7 @@ pub const Query = struct {
     fn sortRows(self: *Query) Error!void {
         const arena = self.storage.allocator();
         const limit: ?usize = if (self.remaining) |remaining| std.math.cast(usize, remaining +| self.to_skip) else null;
-        var sorter: Sorter = .{ .keys = self.sort_keys, .limit = limit };
+        var sorter: Sorter = .{ .keys = self.sort_keys, .limit = limit, .gpa = self.ctx.gpa, .rows = &self.sort_rows };
         const keys = try arena.alloc(Value, self.sort_keys.len);
         const mark = self.ctx.temp.mark();
         for (self.cores) |*core| {
@@ -530,7 +544,8 @@ pub const Query = struct {
     /// UNION / INTERSECT / EXCEPT を左から順に適用する
     fn combine(self: *Query) Error!void {
         const arena = self.storage.allocator();
-        var rows: std.ArrayList(SortRow) = .empty;
+        const gpa = self.ctx.gpa;
+        const rows = &self.sort_rows;
         const column_keys = try arena.alloc(SortKey, self.columns.len);
         for (column_keys, self.collations, 0..) |*key, collation, i| {
             key.* = .{ .column = i, .expr = null, .collation = collation, .is_descending = false, .nulls_first = true };
@@ -545,16 +560,16 @@ pub const Query = struct {
                     _ = try arriving.insert(arena, self.row);
                 } else {
                     const copy = try rowmap.dupeRow(arena, self.row);
-                    try rows.append(arena, .{ .keys = copy, .values = copy, .sequence = rows.items.len });
+                    try rows.append(gpa, .{ .keys = copy, .values = copy, .sequence = rows.items.len });
                 }
             }
             core.reset();
             self.ctx.temp.release(mark);
             switch (core.op) {
                 .none, .union_all => {},
-                .@"union" => dedupe(&rows, column_keys, arriving_start),
+                .@"union" => dedupe(rows, column_keys, arriving_start),
                 .intersect, .except => {
-                    dedupe(&rows, column_keys, arriving_start);
+                    dedupe(rows, column_keys, arriving_start);
                     var kept: usize = 0;
                     for (rows.items[0..@min(arriving_start, rows.items.len)]) |row| {
                         if ((arriving.get(row.values) != null) != (core.op == .intersect)) continue;

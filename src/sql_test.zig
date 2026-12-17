@@ -183,6 +183,13 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "列制約の DEFERRABLE は直前の外部キーに付く" {
+    const setup = "PRAGMA foreign_keys = ON; CREATE TABLE p(x PRIMARY KEY); CREATE TABLE c(a REFERENCES p, b NOT NULL DEFERRABLE INITIALLY DEFERRED); CREATE TABLE d(a REFERENCES p DEFERRABLE INITIALLY DEFERRED NOT DEFERRABLE);";
+    try expectFresh(setup ++ "BEGIN; INSERT INTO c VALUES(1, 2); SELECT 'deferred'", "deferred");
+    try expectFresh(setup ++ "BEGIN; INSERT INTO d VALUES(1)", "error: FOREIGN KEY constraint failed");
+    try expectFresh(setup ++ "CREATE TABLE e(a, UNIQUE(a) DEFERRABLE)", "error: near \"DEFERRABLE\": syntax error");
+}
+
 test "複合 SELECT は、最初に照合順序を持つ SELECT の照合順序で並べる" {
     const setup = "CREATE TABLE t(a TEXT, n TEXT COLLATE NOCASE); INSERT INTO t VALUES('a','x'),('B','X'),('b','y');";
     try expectFresh(setup ++ "SELECT a||'' FROM t UNION ALL SELECT n FROM t ORDER BY 1", "a\nB\nb\nx\nX\ny");

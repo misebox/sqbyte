@@ -54,6 +54,20 @@ pub const Temp = struct {
 
     fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
         const self: *Temp = @ptrCast(@alignCast(context));
+        if (self.current < self.chunks.items.len) {
+            const chunk = self.chunks.items[self.current];
+            const address = alignment.forward(@intFromPtr(chunk.ptr) + self.offset);
+            const start = address - @intFromPtr(chunk.ptr);
+            if (start + len <= chunk.len) {
+                self.offset = start + len;
+                return chunk.ptr + start;
+            }
+        }
+        return self.allocBeyondChunk(len, alignment);
+    }
+
+    /// 現在のチャンクに入らない確保。alloc を短く保つために分けてある
+    noinline fn allocBeyondChunk(self: *Temp, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
         while (self.current < self.chunks.items.len) {
             const chunk = self.chunks.items[self.current];
             const address = alignment.forward(@intFromPtr(chunk.ptr) + self.offset);
@@ -69,7 +83,7 @@ pub const Temp = struct {
         const size = @max(previous_size * 2, len + alignment.toByteUnits());
         self.chunks.ensureUnusedCapacity(self.gpa, 1) catch return null;
         self.chunks.appendAssumeCapacity(self.gpa.alloc(u8, size) catch return null);
-        return alloc(context, len, alignment, 0);
+        return self.allocBeyondChunk(len, alignment);
     }
 
     fn resize(context: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {

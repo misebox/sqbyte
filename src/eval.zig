@@ -39,7 +39,8 @@ pub fn evalInto(ctx: *Context, expr: *const Expr, result: *Value) Error!void {
             var left: Value = undefined;
             var right: Value = undefined;
             try evalInto(ctx, binary.left, &left);
-            try evalInto(ctx, binary.right, &right);
+            // 右辺は定数のことが多い
+            if (binary.right.* == .literal) right = binary.right.literal else try evalInto(ctx, binary.right, &right);
             if (left == .int and right == .int) {
                 if (intOperation(binary, left.int, right.int)) |int| {
                     result.* = .{ .int = int };
@@ -59,6 +60,9 @@ inline fn intOperation(binary: anytype, a: i64, b: i64) ?i64 {
         .add => @addWithOverflow(a, b),
         .subtract => @subWithOverflow(a, b),
         .multiply => @mulWithOverflow(a, b),
+        // 0 での除算と、あふれる minInt / -1 は一般の経路に任せる
+        .divide => return if (b == 0 or b == -1) null else @divTrunc(a, b),
+        .remainder => return if (b == 0 or b == -1) null else @rem(a, b),
         .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {
             if (binary.comparison.conversion == .to_text) return null;
             return @intFromBool(satisfies(binary.op, std.math.order(a, b)));

@@ -155,6 +155,7 @@ pub const Mutation = struct {
             const targets = try binder.arena.alloc(?usize, definition.columns.len);
             for (definition.columns, targets) |name, *target| {
                 target.* = table.columnPosition(name);
+                if (ctx.column_mentions) |mentions| try mentions.note(binder.arena, table, target.*, name);
                 if (target.* == null and (!table.hasRowidNamed(name) or self.is_view))
                     return ctx.fail("table {s} has no column named {s}", .{ table.name, name });
                 if (target.*) |position| if (table.columns[position].generated != null)
@@ -248,6 +249,7 @@ pub const Mutation = struct {
             if (exprs.len != definition.columns.len) return self.ctx.fail("{d} columns assigned {d} values", .{ definition.columns.len, exprs.len });
             for (definition.columns, exprs) |name, expr| {
                 const position = table.columnPosition(name);
+                if (self.ctx.column_mentions) |mentions| try mentions.note(binder.arena, table, position, name);
                 if (position == null and (!table.hasRowidNamed(name) or self.is_view)) return self.ctx.fail("no such column: {s}", .{name});
                 if (position) |i| if (table.columns[i].generated != null) return self.ctx.fail("cannot UPDATE generated column \"{s}\"", .{table.columns[i].name});
                 try assignments.append(binder.arena, .{ .position = position, .expr = expr });

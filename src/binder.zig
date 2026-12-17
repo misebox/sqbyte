@@ -158,6 +158,14 @@ pub const Binder = struct {
         return std.ascii.eqlIgnoreCase(if (source.is_group) column.table else source.alias, table);
     }
 
+    fn tableOf(source: *const Source) ?*const schema.Table {
+        return switch (source.scan) {
+            .table => |scan| scan.table,
+            .row => |row| row.table,
+            .rows => null,
+        };
+    }
+
     fn findVisibleColumn(source: *const Source, name: []const u8) ?u16 {
         for (source.columns, 0..) |column, i| {
             if (!column.is_hidden and std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
@@ -181,6 +189,7 @@ pub const Binder = struct {
         var current = self.scope;
         while (current) |scope| : (current = scope.parent) {
             if (try self.findInSources(scope.sources, name.table, name.column)) |found| {
+                if (self.ctx.column_mentions) |mentions| try mentions.note(self.arena, tableOf(scope.sources[found.source_position]), found.index, name.column);
                 self.markCorrelated(scope);
                 if (name.table != null or found.index == rowid_column) {
                     expr.* = try self.columnOf(scope, found.source_position, found.index);
@@ -507,6 +516,11 @@ pub const Binder = struct {
                 if (binary.op.isComparison()) binary.comparison = try self.compare(binary.left, binary.right);
             },
             .in_list => |*in| {
+                // SQLite は空の IN の左辺を解決しない。存在しない列を書いてもエラーにならない
+                if (in.list.len == 0) {
+                    expr.* = .{ .literal = .{ .int = @intFromBool(in.is_negated) } };
+                    return;
+                }
                 try self.bind(in.operand);
                 try self.bindAll(in.list);
                 if (in.operand.* == .row) return self.expandRowIn(expr);
@@ -697,7 +711,7 @@ pub const Binder = struct {
     pub fn rowSource(self: *Binder, table: *const schema.Table, alias: []const u8) Error!*Source {
         const source = try self.tableSource(table, alias);
         _ = self.read_tables.pop();
-        source.scan = .{ .row = .{ .rowid_alias = table.rowid_alias } };
+        source.scan = .{ .row = .{ .rowid_alias = table.rowid_alias, .table = table } };
         return source;
     }
 
@@ -944,6 +958,11 @@ pub const Binder = struct {
                 return self.ctx.fail("cannot join using column {s} - column not present in both tables", .{name});
             const left = scope.sources[found.?.source_position];
             const left_index = found.?.index;
+            if (self.ctx.column_mentions) |mentions| {
+                const is_left = tableOf(left) == mentions.table and left_index == mentions.column;
+                const is_right = tableOf(right) == mentions.table and right_index.? == mentions.column;
+                if (is_left or is_right) mentions.join = if (item.is_natural) .natural else .using;
+            }
             right.columns[right_index.?].is_hidden = true;
             const equal = try self.create(.{ .binary = .{
                 .op = .equal,

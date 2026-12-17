@@ -103,7 +103,6 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 
 - WAL モードの DB を、`-shm` ファイルに書き込めない環境で開くこと
 - `ALTER TABLE ... ADD / DROP CONSTRAINT`、`ALTER COLUMN`
-- 列の名前変更と削除に伴う、ビューとトリガーの本体の書き換え。参照が壊れる変更はエラーにする。表の名前変更では書き換える
 - 副問い合わせから外側の問い合わせの集約を参照する式
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計

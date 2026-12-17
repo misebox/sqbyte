@@ -664,6 +664,7 @@ pub const SingleRow = struct {
     values: []const Value = &.{},
     rowid: i64 = 0,
     rowid_alias: ?usize = null,
+    table: ?*const schema.Table = null,
 
     pub fn show(self: *SingleRow, rowid: i64, values: []const Value) void {
         self.rowid = rowid;

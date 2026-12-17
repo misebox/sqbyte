@@ -966,7 +966,14 @@ pub const Binder = struct {
             core.op = definition.op;
             columns.* = try self.compileCore(query, core, definition, if (select.cores.len == 1) select else null);
             if (i == 0) try self.setColumns(query, columns.*) else if (columns.len != query.columns.len) return self.compoundMismatch(definition.op);
-            for (query.columns, columns.*) |*column, own| column.is_json = column.is_json and own.is_json;
+            // 並べ替えと重複の判定には、左から見て最初に照合順序を持つ SELECT の照合順序を使う。
+            // 外から見た列の照合順序は、最初の SELECT のままにする
+            for (query.columns, columns.*, query.collations) |*column, own, *collation| {
+                column.is_json = column.is_json and own.is_json;
+                if (column.has_collation or !own.has_collation) continue;
+                column.has_collation = true;
+                collation.* = own.collation;
+            }
         }
         if (select.cores.len > 1) query.sort_keys = try self.compoundSortKeys(query, select, core_columns);
         const saved_scope = self.scope;
@@ -1093,7 +1100,10 @@ pub const Binder = struct {
                 return self.ctx.fail("sub-select returns {d} columns - expected 1", .{column.expr.scalar_select.query.?.columns.len});
             info.affinity = eval.affinityOf(column.expr);
             info.is_json = build_options.json and isJson(column.expr);
-            if (eval.collationOf(column.expr)) |use| info.collation = use.collation;
+            if (eval.collationOf(column.expr)) |use| {
+                info.collation = use.collation;
+                info.has_collation = true;
+            }
             expr.* = column.expr;
         }
         for (key_positions, 0..) |key_position, i| {

@@ -132,9 +132,22 @@ fn flag(value: bool) Value {
     return .{ .int = @intFromBool(value) };
 }
 
+/// pragma_table_info のように、表として読める PRAGMA の名前か。スキーマを読むだけのものに限る
+pub fn isTableFunction(name: []const u8) bool {
+    return switch (kindOf(name) orelse return false) {
+        .table_info, .table_xinfo, .table_list, .index_list, .index_info, .foreign_key_list, .database_list => true,
+        else => false,
+    };
+}
+
 /// 行は次の文の実行まで有効
 pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const []const Value {
-    var report: Report = .{ .ctx = ctx, .arena = ctx.arena() };
+    return runInto(ctx, ctx.arena(), name, argument);
+}
+
+/// 行を arena に置く
+pub fn runInto(ctx: *Context, arena: Allocator, name: []const u8, argument: ?[]const u8) Error![]const []const Value {
+    var report: Report = .{ .ctx = ctx, .arena = arena };
     const kind = kindOf(name) orelse return &.{};
     const db = ctx.db;
     const pager = &db.pager;
@@ -201,7 +214,7 @@ pub fn run(ctx: *Context, name: []const u8, argument: ?[]const u8) Error![]const
             try report.add(&.{ flag(result.is_busy), .{ .int = result.log_frames }, .{ .int = result.backfilled_frames } });
         },
         .database_list => try report.add(&.{ .{ .int = 0 }, .{ .text = "main" }, .{ .text = if (pager.file == null) "" else pager.path } }),
-        .table_list => try report.tableList(),
+        .table_list => try report.tableList(argument),
         .table_info, .table_xinfo => if (argument) |table| try report.tableInfo(table, kind == .table_xinfo),
         .index_list => if (argument) |table| try report.indexList(table),
         .index_info => if (argument) |index| try report.indexInfo(index),
@@ -227,14 +240,21 @@ const Report = struct {
         try self.add(&.{.{ .int = number }});
     }
 
-    fn tableList(self: *Report) Error!void {
+    fn tableList(self: *Report, wanted: ?[]const u8) Error!void {
         for (self.ctx.db.schema.tables.items) |table| {
             const name = if (table.root == schema.schema_root) "sqlite_schema" else table.name;
+            if (wanted) |only| if (!std.ascii.eqlIgnoreCase(only, name)) continue;
             try self.add(&.{ .{ .text = "main" }, .{ .text = name }, .{ .text = "table" }, .{ .int = @intCast(table.columns.len) }, flag(table.clustered != null), flag(table.is_strict) });
         }
         for (self.ctx.db.schema.views.items) |view| {
-            try self.add(&.{ .{ .text = "main" }, .{ .text = view.name }, .{ .text = "view" }, .{ .int = @intCast(view.columns.len) }, flag(false), flag(false) });
+            if (wanted) |only| if (!std.ascii.eqlIgnoreCase(only, view.name)) continue;
+            var parameters: Parameters = .{};
+            var binder: Binder = .{ .ctx = self.ctx, .arena = self.ctx.program_arena, .schema = self.ctx.db.schema, .parameters = &parameters };
+            const column_count = (try binder.compileView(view)).columns.len;
+            try self.add(&.{ .{ .text = "main" }, .{ .text = view.name }, .{ .text = "view" }, .{ .int = @intCast(column_count) }, flag(false), flag(false) });
         }
+        // 一時データベースは持たないが、SQLite と同じ行を返す
+        if (wanted == null) try self.add(&.{ .{ .text = "temp" }, .{ .text = "sqlite_temp_schema" }, .{ .text = "table" }, .{ .int = 5 }, flag(false), flag(false) });
     }
 
     /// 生成列は table_xinfo だけに現れる

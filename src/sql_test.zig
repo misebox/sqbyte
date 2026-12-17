@@ -183,6 +183,15 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "スキーマを読む PRAGMA を表として読む" {
+    const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
+    try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");
+    try expectFresh(setup ++ "SELECT strict FROM pragma_table_list('t'); SELECT count(*) FROM pragma_table_info('nosuch')", "1\n0");
+    try expectFresh(setup ++ "SELECT m.name, i.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS i WHERE m.type = 'table' ORDER BY 1, i.cid", "t|a\nt|b\nu|c");
+    try expectFresh(setup ++ "SELECT * FROM pragma_page_size", "error: no such table: pragma_page_size");
+    try expectFresh(setup ++ "CREATE TABLE pragma_table_list(z); INSERT INTO pragma_table_list VALUES(42); SELECT * FROM pragma_table_list", "42");
+}
+
 test "列制約の DEFERRABLE は直前の外部キーに付く" {
     const setup = "PRAGMA foreign_keys = ON; CREATE TABLE p(x PRIMARY KEY); CREATE TABLE c(a REFERENCES p, b NOT NULL DEFERRABLE INITIALLY DEFERRED); CREATE TABLE d(a REFERENCES p DEFERRABLE INITIALLY DEFERRED NOT DEFERRABLE);";
     try expectFresh(setup ++ "BEGIN; INSERT INTO c VALUES(1, 2); SELECT 'deferred'", "deferred");

@@ -106,7 +106,7 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - 列の名前変更と削除に伴う、ビューとトリガーの本体の書き換え。参照が壊れる変更はエラーにする。表の名前変更では書き換える
 - 副問い合わせから外側の問い合わせの集約を参照する式
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
-- `json_each` / `json_tree` 以外のテーブル値関数 (`pragma_table_info()` など)、`EXPLAIN`、`ANALYZE` の統計
+- スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
 - `PRAGMA recursive_triggers`、`VACUUM INTO`、`VACUUM` によるページサイズの変更
 
 ## 対象外

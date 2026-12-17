@@ -6,6 +6,7 @@ const btree = @import("btree.zig");
 const eval = @import("eval.zig");
 const functions = @import("functions.zig");
 const json = @import("json.zig");
+const pragma = @import("pragma.zig");
 const os = @import("os.zig");
 const parser_module = @import("parser.zig");
 const planner = @import("planner.zig");
@@ -708,7 +709,26 @@ pub const Binder = struct {
     }
 
     /// 引数は、FROM 句の全ての表が揃ってから解決する
+    fn pragmaName(name: []const u8) ?[]const u8 {
+        const prefix = "pragma_";
+        if (!std.ascii.startsWithIgnoreCase(name, prefix)) return null;
+        return if (pragma.isTableFunction(name[prefix.len..])) name[prefix.len..] else null;
+    }
+
+    fn pragmaSource(self: *Binder, pragma_name: []const u8, args: []*Expr, alias: []const u8) Error!*Source {
+        if (args.len > 2) return self.ctx.fail("too many arguments on pragma_{s}() - max 2", .{pragma_name});
+        const function = try self.arena.create(source_module.TableFunction);
+        function.* = .{ .args = args, .pragma_name = pragma_name, .storage = .init(self.ctx.gpa) };
+        const names = pragma.columnNames(pragma_name, true);
+        const columns = try self.arena.alloc(ColumnInfo, names.len);
+        for (names, columns) |name, *info| info.* = .{ .name = name, .affinity = null };
+        const source = try self.arena.create(Source);
+        source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .rows = .{ .function = function } } };
+        return source;
+    }
+
     fn functionSource(self: *Binder, name: []const u8, args: []*Expr, alias: []const u8) Error!*Source {
+        if (pragmaName(name)) |pragma_name| return self.pragmaSource(pragma_name, args, alias);
         const is_tree = std.ascii.eqlIgnoreCase(name, "json_tree");
         if (!build_options.json or !is_tree and !std.ascii.eqlIgnoreCase(name, "json_each")) return self.ctx.fail("no such table: {s}", .{name});
         if (args.len == 0 or args.len > 2) return self.ctx.fail("wrong number of arguments to {s}()", .{name});
@@ -769,6 +789,7 @@ pub const Binder = struct {
             try self.checkIndexHint(null, item.indexed_by);
             return self.querySource(try self.compileView(view), alias);
         }
+        if (pragmaName(item.name)) |pragma_name| return self.pragmaSource(pragma_name, &.{}, alias);
         return self.ctx.fail("no such table: {s}", .{item.name});
     }
 

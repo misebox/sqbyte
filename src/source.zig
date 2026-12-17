@@ -5,6 +5,7 @@ const btree = @import("btree.zig");
 const eval = @import("eval.zig");
 const json = @import("json.zig");
 const os = @import("os.zig");
+const pragma = @import("pragma.zig");
 const record = @import("record.zig");
 const schema = @import("schema.zig");
 const value_module = @import("value.zig");
@@ -589,12 +590,20 @@ const HashIndex = struct {
 /// 開くたびに引数を評価し、全ての行を作る
 pub const TableFunction = struct {
     args: []*Expr,
-    is_recursive: bool,
+    is_recursive: bool = false,
+    /// pragma_table_info なら "table_info"。null なら json_each / json_tree
+    pragma_name: ?[]const u8 = null,
     storage: std.heap.ArenaAllocator,
 
     fn run(self: *TableFunction, ctx: *Context) Error![]const []const Value {
-        if (!build_options.json) unreachable;
         _ = self.storage.reset(.retain_capacity);
+        if (self.pragma_name) |name| {
+            const arena = self.storage.allocator();
+            const argument: Value = if (self.args.len > 0) try eval.eval(ctx, self.args[0]) else .null;
+            // 引数が要る PRAGMA に NULL を渡したら、引数なしと同じく行を返さない
+            return pragma.runInto(ctx, arena, name, if (argument == .null) null else try value_module.toText(argument, arena));
+        }
+        if (!build_options.json) unreachable;
         var builder: json.RowBuilder = .{ .ctx = ctx, .arena = self.storage.allocator(), .is_recursive = self.is_recursive };
         try builder.build(try eval.evalRow(ctx, self.args));
         return builder.rows.items;

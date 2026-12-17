@@ -54,7 +54,13 @@ const CteScope = struct {
     parent: ?*const CteScope,
     tables: []const ast.CommonTable,
     /// 解決中の再帰 CTE
-    recursion: ?struct { name: []const u8, rows: *const []const []const value_module.Value, columns: []ColumnInfo } = null,
+    recursion: ?struct { name: []const u8, rows: *const []const []const value_module.Value, columns: []ColumnInfo, uses: *usize } = null,
+};
+
+/// 定義を解決している途中の CTE。自分を参照する定義を見つけるためにたどる
+const ResolvingCte = struct {
+    table: *const ast.CommonTable,
+    parent: ?*const ResolvingCte,
 };
 
 pub const Binder = struct {
@@ -64,6 +70,7 @@ pub const Binder = struct {
     parameters: *parser_module.Parameters,
     scope: ?*Scope = null,
     ctes: ?*const CteScope = null,
+    resolving_ctes: ?*const ResolvingCte = null,
     nesting: u32 = 0,
     /// 文が読み取るテーブル
     read_tables: std.ArrayList(*const schema.Table) = .empty,
@@ -734,12 +741,17 @@ pub const Binder = struct {
         while (current) |ctes| : (current = ctes.parent) {
             if (ctes.recursion) |recursion| if (std.ascii.eqlIgnoreCase(recursion.name, item.name)) {
                 try self.checkIndexHint(null, item.indexed_by);
+                recursion.uses.* += 1;
                 const source = try self.arena.create(Source);
                 source.* = .{ .ctx = self.ctx, .alias = alias, .columns = try self.arena.dupe(ColumnInfo, recursion.columns), .scan = .{ .rows = .{ .shared = recursion.rows } } };
                 return source;
             };
             for (ctes.tables) |*table| {
                 if (!std.ascii.eqlIgnoreCase(table.name, item.name)) continue;
+                var resolving = self.resolving_ctes;
+                while (resolving) |entry| : (resolving = entry.parent) {
+                    if (entry.table == table) return self.ctx.fail("circular reference: {s}", .{table.name});
+                }
                 try self.checkIndexHint(null, item.indexed_by);
                 return self.querySource(try self.compileCte(ctes, table), alias);
             }
@@ -791,45 +803,50 @@ pub const Binder = struct {
     fn compileCte(self: *Binder, ctes: *const CteScope, table: *const ast.CommonTable) Error!*Query {
         const saved_ctes = self.ctes;
         const count = self.parameters.count;
+        const resolving: ResolvingCte = .{ .table = table, .parent = self.resolving_ctes };
         defer {
             self.ctes = saved_ctes;
+            self.resolving_ctes = resolving.parent;
             self.parameters.count = count;
         }
         self.parameters.count = table.first_parameter;
         const select = try self.parseSelect(table.text);
         self.parameters.count = count;
+        self.ctes = ctes;
+        self.resolving_ctes = &resolving;
 
         const is_shadowed = if (select.with) |with| for (with.tables) |inner| {
             if (std.ascii.eqlIgnoreCase(inner.name, table.name)) break true;
         } else false else false;
         const first_recursive = for (select.cores, 0..) |core, i| {
-            if (!is_shadowed and referencesTable(core, table.name)) break i;
+            if (!is_shadowed and referenceCount(core, table.name) > 0) break i;
         } else {
-            // 再帰でなければ、自分自身の名前は外側の表を指す
-            const position = (@intFromPtr(table) - @intFromPtr(ctes.tables.ptr)) / @sizeOf(ast.CommonTable);
-            const before: CteScope = .{ .parent = ctes.parent, .tables = ctes.tables[0..position] };
-            const after: CteScope = .{ .parent = &before, .tables = ctes.tables[position + 1 ..] };
-            self.ctes = &after;
             const query = try self.compileSelect(select);
             try self.renameColumns(query, table.name, table.columns);
             return query;
         };
-        self.ctes = ctes;
         return self.compileRecursion(select, first_recursive, table);
     }
 
-    fn referencesTable(core: ast.SelectCore, name: []const u8) bool {
-        for (core.from) |item| if (item.select == null and !item.is_qualified and std.ascii.eqlIgnoreCase(item.name, name)) return true;
-        return false;
+    /// FROM 句に、修飾のない name がいくつあるか
+    fn referenceCount(core: ast.SelectCore, name: []const u8) usize {
+        var count: usize = 0;
+        for (core.from) |item| {
+            if (item.select == null and !item.is_qualified and std.ascii.eqlIgnoreCase(item.name, name)) count += 1;
+        }
+        return count;
     }
 
     fn compileRecursion(self: *Binder, select: *ast.Select, first_recursive: usize, table: *const ast.CommonTable) Error!*Query {
         const op = select.cores[first_recursive].op;
         // 再帰する SELECT は末尾にまとまり、同じ演算子でつながっていなければならない
         const is_valid = (op == .@"union" or op == .union_all) and for (select.cores[first_recursive..]) |core| {
-            if (core.op != op or !referencesTable(core, table.name)) break false;
+            if (core.op != op or referenceCount(core, table.name) == 0) break false;
         } else true;
         if (!is_valid) return self.ctx.fail("circular reference: {s}", .{table.name});
+        for (select.cores[first_recursive..]) |core| {
+            if (referenceCount(core, table.name) > 1) return self.ctx.fail("multiple references to recursive table: {s}", .{table.name});
+        }
         const initial_select = try self.arena.create(ast.Select);
         initial_select.* = .{ .with = select.with, .cores = select.cores[0..first_recursive] };
         const step_select = try self.arena.create(ast.Select);
@@ -839,26 +856,35 @@ pub const Binder = struct {
         const recursion = try self.arena.create(select_module.Recursion);
         step_select.cores[0].op = .none;
         const initial = try self.compileSelect(initial_select);
+        // ORDER BY は、CTE の列名ではなく、中の SELECT の列名で解決する
+        const initial_names = try self.arena.dupe(ColumnInfo, initial.columns);
         try self.renameColumns(initial, table.name, table.columns);
 
+        var uses: usize = 0;
         const scope: CteScope = .{ .parent = self.ctes, .tables = &.{}, .recursion = .{
             .name = table.name,
             .rows = &recursion.current,
             .columns = initial.columns,
+            .uses = &uses,
         } };
         const saved = self.ctes;
         self.ctes = &scope;
         for (initial.columns) |*column| column.is_json = false;
         const step = try self.compileSelect(step_select);
         self.ctes = saved;
+        // FROM 句の参照は SELECT ごとに 1 つなので、それより多ければ副問い合わせからも参照している
+        if (uses > step_select.cores.len) return self.ctx.fail("multiple recursive references: {s}", .{table.name});
         if (step.columns.len != initial.columns.len) return self.compoundMismatch(op);
-        for (step.cores) |core| if (core.windows != null) return self.ctx.fail("cannot use window functions in recursive queries", .{});
+        for (step.cores) |core| {
+            if (core.windows != null) return self.ctx.fail("cannot use window functions in recursive queries", .{});
+            if (core.aggregation != null) return self.ctx.fail("recursive aggregate queries not supported", .{});
+        }
 
         recursion.* = .{ .initial = initial, .step = step, .is_distinct = op == .@"union" };
         query.recursion = recursion;
         try self.setColumns(query, initial.columns);
         query.is_correlated = initial.is_correlated or step.is_correlated;
-        query.sort_keys = try self.compoundSortKeys(query, select, &.{query.columns});
+        query.sort_keys = try self.compoundSortKeys(query, select, &.{ initial_names, step.columns });
         query.limit = select.limit;
         query.offset = select.offset;
         if (query.limit) |limit| try self.bind(limit);

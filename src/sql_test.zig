@@ -183,6 +183,18 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "CTE の定義の検査" {
+    const setup = "CREATE TABLE t(a); INSERT INTO t VALUES(7); CREATE TABLE tree(i, p); INSERT INTO tree VALUES(1,NULL),(2,1),(4,2);";
+    try expectFresh(setup ++ "WITH t AS (SELECT a FROM (SELECT * FROM t)) SELECT * FROM t", "error: circular reference: t");
+    try expectFresh(setup ++ "WITH u AS (SELECT * FROM v), v AS (SELECT * FROM u) SELECT * FROM v", "error: circular reference: v");
+    try expectFresh(setup ++ "WITH t AS (SELECT * FROM main.t) SELECT * FROM t; WITH u AS (SELECT * FROM t), t AS (SELECT 5 AS a) SELECT * FROM u", "7\n5");
+    try expectFresh(setup ++ "WITH u(x) AS (VALUES(2) UNION ALL SELECT i FROM tree, u WHERE p = x AND p IN (SELECT x FROM u)) SELECT x FROM u", "error: multiple recursive references: u");
+    try expectFresh(setup ++ "WITH u(x) AS (VALUES(2) UNION ALL SELECT i FROM tree, u, u AS u2 WHERE p = u.x) SELECT x FROM u", "error: multiple references to recursive table: u");
+    try expectFresh(setup ++ "WITH u(x) AS (VALUES(1) UNION SELECT count(*) FROM u) SELECT * FROM u", "error: recursive aggregate queries not supported");
+    try expectFresh(setup ++ "WITH u(x,y) AS (SELECT 1, 2 AS b UNION ALL SELECT x+1, y*2 AS c FROM u WHERE x<5 ORDER BY c DESC LIMIT 3) SELECT * FROM u", "1|2\n2|4\n3|8");
+    try expectFresh(setup ++ "WITH u(x) AS (SELECT 1 AS b UNION ALL SELECT x+1 FROM u WHERE x<5 ORDER BY x) SELECT * FROM u", "error: 1st ORDER BY term does not match any column in the result set");
+}
+
 test "集約の引数を ORDER BY の順に渡す" {
     const setup = "CREATE TABLE t(g, a, b, c TEXT COLLATE NOCASE); INSERT INTO t VALUES(1,'x',3,'b'),(1,'y',1,'A'),(1,'z',2,'a'),(2,'p',NULL,'C'),(2,'q',5,'c'),(2,'p',4,NULL),(1,'x',0,'B');";
     try expectFresh(setup ++ "SELECT g, group_concat(a ORDER BY b DESC), string_agg(a, '-' ORDER BY b NULLS LAST) FROM t GROUP BY g", "1|x,z,y,x|x-y-z-x\n2|q,p,p|p-q-p");

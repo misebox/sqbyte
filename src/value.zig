@@ -116,19 +116,22 @@ pub fn compareText(a: []const u8, b: []const u8, collation: Collation) Order {
 
 /// compare で等しい値は同じハッシュになる
 pub fn hash(seed: u64, value: Value, collation: Collation) u64 {
-    var hasher: std.hash.Wyhash = .init(seed);
-    switch (value) {
-        .null => hasher.update(&.{0}),
-        .int => |number| hasher.update(std.mem.asBytes(&@as(f64, @floatFromInt(number)))),
-        .real => |number| hasher.update(std.mem.asBytes(&@as(f64, if (number == 0) 0 else number))),
-        .blob => |blob| hasher.update(blob),
+    const Wyhash = std.hash.Wyhash;
+    return switch (value) {
+        .null => Wyhash.hash(seed, &.{0}),
+        .int => |number| Wyhash.hash(seed, std.mem.asBytes(&@as(f64, @floatFromInt(number)))),
+        .real => |number| Wyhash.hash(seed, std.mem.asBytes(&@as(f64, if (number == 0) 0 else number))),
+        .blob => |blob| Wyhash.hash(seed, blob),
         .text => |text| switch (collation) {
-            .binary => hasher.update(text),
-            .rtrim => hasher.update(std.mem.trimEnd(u8, text, " ")),
-            .nocase => for (text) |byte| hasher.update(&.{std.ascii.toLower(byte)}),
+            .binary => Wyhash.hash(seed, text),
+            .rtrim => Wyhash.hash(seed, std.mem.trimEnd(u8, text, " ")),
+            .nocase => lowered: {
+                var hasher: Wyhash = .init(seed);
+                for (text) |byte| hasher.update(&.{std.ascii.toLower(byte)});
+                break :lowered hasher.final();
+            },
         },
-    }
-    return hasher.final();
+    };
 }
 
 // ---- 文字列から数値への変換 ----

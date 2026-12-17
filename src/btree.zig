@@ -757,50 +757,12 @@ pub const Cursor = struct {
         return true;
     }
 
-    const Whereabouts = enum {
-        /// あるとすれば、今いる葉の中
-        within_leaf,
-        /// 木の最後の行より後ろ。今いる葉が末尾の葉
-        past_last_row,
-        elsewhere,
-    };
-
-    /// 今いる葉から見て、rowid がどこにありうるか
-    fn locate(self: *const Cursor, rowid: i64) Error!Whereabouts {
-        if (!self.isOnLeaf()) return .elsewhere;
-        const page = self.top();
-        if (rowid > try rowidAt(self.pager, page, cellCount(page) - 1, true)) {
-            return if (self.isOnRightEdge()) .past_last_row else .elsewhere;
-        }
-        return if (rowid >= try rowidAt(self.pager, page, 0, true)) .within_leaf else .elsewhere;
-    }
-
     /// 一致する行があれば true。なければ挿入位置を指す
     pub fn seekRowid(self: *Cursor, rowid: i64) Error!bool {
-        // 葉の両端を読むより先に、既に読んである現在位置を確かめる
-        const is_here = self.isOnLeaf() and self.topIndex().* < cellCount(self.top()) and
-            try rowidAt(self.pager, self.top(), self.topIndex().*, true) == rowid;
-        if (is_here) {
-            self.state = .valid;
-            return true;
+        if (self.isOnLeaf()) {
+            if (try self.seekRowidInLeaf(rowid)) |is_match| return is_match;
         }
-        switch (try self.locate(rowid)) {
-            .past_last_row => {
-                self.topIndex().* = cellCount(self.top());
-                return false;
-            },
-            .within_leaf => {
-                const index = self.topIndex().*;
-                const end = @min(index + 2, cellCount(self.top()));
-                for (index..@max(index, end)) |nearby| {
-                    if (try rowidAt(self.pager, self.top(), nearby, true) != rowid) continue;
-                    self.topIndex().* = nearby;
-                    self.state = .valid;
-                    return true;
-                }
-            },
-            .elsewhere => if (!try self.openRoot()) return false,
-        }
+        if (!try self.openRoot()) return false;
         while (true) {
             const page = self.top();
             const is_leaf = isLeaf(page);
@@ -814,19 +776,60 @@ pub const Cursor = struct {
         }
     }
 
+    /// 今いる葉だけを調べて位置を決める。この葉からは決められなければ null
+    fn seekRowidInLeaf(self: *Cursor, rowid: i64) Error!?bool {
+        const page = self.top();
+        const count = cellCount(page);
+        const index = self.topIndex();
+        // 同じ行か、その次の行を続けて探すことが多い
+        if (index.* < count) {
+            const here_key = try rowidAt(self.pager, page, index.*, true);
+            const is_following = rowid > here_key and index.* + 1 < count and
+                try rowidAt(self.pager, page, index.* + 1, true) == rowid;
+            if (is_following) index.* += 1;
+            if (rowid == here_key or is_following) {
+                self.state = .valid;
+                return true;
+            }
+        }
+        const last_key = try rowidAt(self.pager, page, count - 1, true);
+        if (rowid > last_key) {
+            // 木の最後の行より後ろなら、末尾の葉の終わりが挿入位置
+            if (!self.isOnRightEdge()) return null;
+            index.* = count;
+            return false;
+        }
+        const first_key = try rowidAt(self.pager, page, 0, true);
+        if (rowid < first_key) return null;
+        const found: SearchResult = if (rowid == first_key)
+            .{ .index = 0, .is_match = true }
+        else
+            try self.searchBetween(page, rowid, true, 0, first_key, count - 1, last_key);
+        index.* = found.index;
+        if (found.is_match) self.state = .valid;
+        return found.is_match;
+    }
+
     const SearchResult = struct { index: usize, is_match: bool };
 
-    /// rowid 以上の最初のセルを探す。rowid は連番に近いことが多いので、予測が当たる間は両端の値から位置を決める
+    /// rowid 以上の最初のセルを探す
     fn searchRowid(self: *const Cursor, page: *const Page, rowid: i64, is_leaf: bool) Error!SearchResult {
         const count = cellCount(page);
         if (count == 0) return .{ .index = 0, .is_match = false };
-        var low: usize = 0;
-        var high: usize = count - 1;
-        var high_key = try rowidAt(self.pager, page, high, is_leaf);
+        const high_key = try rowidAt(self.pager, page, count - 1, is_leaf);
         if (rowid > high_key) return .{ .index = count, .is_match = false };
-        var low_key = try rowidAt(self.pager, page, low, is_leaf);
+        const low_key = try rowidAt(self.pager, page, 0, is_leaf);
         if (rowid <= low_key) return .{ .index = 0, .is_match = rowid == low_key };
-        // low のキー < rowid <= high のキー
+        return self.searchBetween(page, rowid, is_leaf, 0, low_key, count - 1, high_key);
+    }
+
+    /// start のキー < rowid <= end のキー の範囲で、rowid 以上の最初のセルを探す。
+    /// rowid は連番に近いことが多いので、予測が当たる間は両端の値から位置を決める
+    inline fn searchBetween(self: *const Cursor, page: *const Page, rowid: i64, is_leaf: bool, start: usize, start_key: i64, end: usize, end_key: i64) Error!SearchResult {
+        var low = start;
+        var low_key = start_key;
+        var high = end;
+        var high_key = end_key;
         // 範囲を狭めた後の予測はほぼ当たる。偏った並びでは二分探索に切り替える
         var predictions_left: u8 = 4;
         while (high - low > 1) {

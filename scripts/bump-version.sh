@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-    echo "usage: bin/semver major|minor|patch" >&2
+    echo "usage: scripts/bump-version.sh major|minor|patch" >&2
     exit 2
 }
 

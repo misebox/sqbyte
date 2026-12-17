@@ -450,8 +450,11 @@ pub const TableWriter = struct {
         } else false;
         if (keeps_identity and !changes_keys) return .written;
         if (try self.findUpsert(own, keys, upserts)) |outcome| return outcome;
+        // 1 巡目は行を消さないので、rowid の重複は 2 巡目も同じ。先に 1 度だけ調べる
+        const clashes_on_rowid = own == .rowid and own.rowid != self.fresh_rowid and
+            (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own);
         for ([_]bool{ false, true }) |is_replacing| {
-            if (own == .rowid and own.rowid != self.fresh_rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own)) {
+            if (clashes_on_rowid) {
                 const action = conflict orelse self.table.rowid_conflict orelse .abort;
                 if ((action == .replace) == is_replacing) {
                     const outcome = try self.resolveClash(.{ .identity = own, .index = null }, action, upserts);

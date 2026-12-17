@@ -91,7 +91,7 @@ pub const State = struct {
             if (entry.found_existing) return false;
             entry.key_ptr.* = try rowmap.dupeRow(arena, args);
         }
-        return self.accumulate(ctx, arena, kind, args, call.collation);
+        return @call(.always_inline, accumulate, .{ self, ctx, arena, kind, args, call.collation });
     }
 
     pub fn accumulate(self: *State, ctx: *Context, arena: Allocator, kind: Kind, args: []const Value, collation: value_module.Collation) Error!bool {

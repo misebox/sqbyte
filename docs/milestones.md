@@ -109,7 +109,6 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - `json_each` / `json_tree` 以外のテーブル値関数 (`pragma_table_info()` など)、`EXPLAIN`、`ANALYZE` の統計
 - `PRAGMA recursive_triggers`、`VACUUM INTO`、`VACUUM` によるページサイズの変更
 - 式を対象にした UPSERT
-- 再帰 CTE の `ORDER BY` で、中の `SELECT` の列名を使うこと
 
 ## 対象外
 

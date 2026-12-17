@@ -189,6 +189,7 @@ test "集約の引数を ORDER BY の順に渡す" {
     try expectFresh(setup ++ "SELECT group_concat(a ORDER BY c, b DESC) FILTER (WHERE g = 1), sum(b ORDER BY a), min(a ORDER BY b) FROM t", "z,y,x,x|15|p");
     try expectFresh(setup ++ "SELECT group_concat(DISTINCT a ORDER BY b), group_concat(DISTINCT c ORDER BY c), count(ORDER BY nosuch) FROM t", "p,y,z,x,q|a,B,c|7");
     try expectFresh(setup ++ "SELECT group_concat(a ORDER BY b) FROM t WHERE 0", "NULL");
+    try expectFresh(setup ++ "SELECT min(DISTINCT a ORDER BY a), max(DISTINCT a ORDER BY a) FROM t", "p|z");
     try expectFresh(setup ++ "SELECT abs(b ORDER BY a) FROM t", "error: ORDER BY may not be used with non-aggregate abs()");
     try expectFresh(setup ++ "SELECT group_concat(a ORDER BY b) OVER () FROM t", "error: ORDER BY may not be used with non-aggregate group_concat()");
     try expectFresh(setup ++ "SELECT group_concat(a ORDER BY count(*)) FROM t", "error: misuse of aggregate function count()");

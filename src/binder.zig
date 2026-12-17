@@ -626,7 +626,10 @@ pub const Binder = struct {
             };
         }
         // min / max の結果は、引数を渡す順序によらない
-        if (kind == .min or kind == .max) item.call.order_by = &.{} else item.order_keys = order_keys;
+        if (kind == .min or kind == .max) {
+            item.call.order_by = &.{};
+            item.call.orders_by_argument = false;
+        } else item.order_keys = order_keys;
         const query = scope.query.?;
         const saved_mask = scope.used_mask;
         const was_correlated = query.is_correlated;

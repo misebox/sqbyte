@@ -78,7 +78,7 @@ const RowDecoder = struct {
     header_end: usize = 0,
     body_position: usize = 0,
 
-    const Field = struct { serial_type: u64, offset: usize };
+    const Field = struct { serial_type: u64, offset: usize, end: usize };
 
     inline fn load(self: *RowDecoder, cursor: *const btree.Cursor) Error!void {
         self.parsed = 0;
@@ -103,24 +103,38 @@ const RowDecoder = struct {
         self.bytes = self.full.items;
     }
 
+    /// index 番目までの列の位置を調べる。レコードがそこまでなければ false。
+    /// 位置は self に書き戻すまでローカル変数に置く。fields への書き込みのたびに self を読み直さずに済む
+    inline fn parseThrough(self: *RowDecoder, index: usize) Error!bool {
+        const header = self.bytes[0..self.header_end];
+        const fields = self.fields;
+        var parsed = self.parsed;
+        var header_position = self.header_position;
+        var body_position = self.body_position;
+        const is_found = while (parsed <= index) : (parsed += 1) {
+            if (header_position >= header.len or parsed >= fields.len) break false;
+            const serial_type = record.readVarint(header[header_position..]) orelse return error.Corrupt;
+            header_position += serial_type.len;
+            const offset = body_position;
+            body_position +|= record.serialSize(serial_type.value);
+            fields[parsed] = .{ .serial_type = serial_type.value, .offset = offset, .end = body_position };
+        } else true;
+        self.parsed = parsed;
+        self.header_position = header_position;
+        self.body_position = body_position;
+        return is_found;
+    }
+
     /// レコードに含まれない列なら false
     fn column(self: *RowDecoder, ctx: *Context, index: usize, result: *Value) Error!bool {
         if (self.header_position == 0) try self.readHeader(ctx);
-        while (self.parsed <= index) {
-            if (self.header_position >= self.header_end or self.parsed >= self.fields.len) return false;
-            const serial_type = record.readVarint(self.bytes[self.header_position..self.header_end]) orelse return error.Corrupt;
-            self.header_position += serial_type.len;
-            self.fields[self.parsed] = .{ .serial_type = serial_type.value, .offset = self.body_position };
-            self.body_position +|= record.serialSize(serial_type.value);
-            self.parsed += 1;
-        }
+        if (self.parsed <= index and !try self.parseThrough(index)) return false;
         const field = self.fields[index];
-        const end = field.offset +| record.serialSize(field.serial_type);
-        if (end > self.bytes.len) {
-            if (end > self.cell.payload.total) return error.Corrupt;
+        if (field.end > self.bytes.len) {
+            if (field.end > self.cell.payload.total) return error.Corrupt;
             try self.assemble(ctx);
         }
-        result.* = record.decode(field.serial_type, self.bytes[field.offset..end]);
+        result.* = @call(.always_inline, record.decode, .{ field.serial_type, self.bytes[field.offset..field.end] });
         return true;
     }
 };

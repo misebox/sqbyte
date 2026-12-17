@@ -149,6 +149,33 @@ fn readCellAt(pager: *const Pager, page: *const Page, index: usize, cell: *Cell)
     return parseCell(pager, pageType(page), page.data[offset..pager.usable_size], cell);
 }
 
+/// 葉にある 127 バイト以下のレコードなら、cell に読んで true を返す。
+/// 走査で最も多い形のセルを parseCell を呼ばずに読む。読めたときの結果は parseCell と同じ
+inline fn readShortCell(pager: *const Pager, page: *const Page, index: usize, cell: *Cell) bool {
+    const page_type = pageType(page);
+    if (page_type & 8 == 0) return false;
+    const offset = cellOffset(page, index);
+    if (offset >= pager.usable_size) return false;
+    const bytes = page.data[offset..pager.usable_size];
+    const total: usize = bytes[0];
+    const kind: TreeKind = if (page_type == leaf_table) .table else .index;
+    if (total >= 0x80 or localPayloadSize(pager.usable_size, kind, total) != total) return false;
+    var start: usize = 1;
+    var rowid: i64 = 0;
+    if (kind == .table) {
+        const stored = record.readVarint(bytes[1..]) orelse return false;
+        rowid = @bitCast(stored.value);
+        start += stored.len;
+    }
+    if (start + total > bytes.len) return false;
+    cell.* = .{
+        .rowid = rowid,
+        .payload = .{ .local = bytes[start..][0..total], .total = total, .overflow = 0 },
+        .size = @max(start + total, min_cell_size),
+    };
+    return true;
+}
+
 fn cellBytes(pager: *const Pager, page: *const Page, index: usize) Error![]const u8 {
     const cell = try cellAt(pager, page, index);
     const offset = cellOffset(page, index);
@@ -930,9 +957,12 @@ pub const Cursor = struct {
         return cell.payload;
     }
 
-    pub fn readCell(self: *const Cursor, cell: *Cell) Error!void {
+    pub inline fn readCell(self: *const Cursor, cell: *Cell) Error!void {
         if (self.state != .valid) return error.Corrupt;
-        return readCellAt(self.pager, self.top(), self.indexes[self.depth - 1], cell);
+        const page = self.top();
+        const index = self.indexes[self.depth - 1];
+        if (readShortCell(self.pager, page, index, cell)) return;
+        return readCellAt(self.pager, page, index, cell);
     }
 
     // ---- 変更 ----

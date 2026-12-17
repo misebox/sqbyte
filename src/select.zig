@@ -461,6 +461,12 @@ pub const Query = struct {
         try self.openCore(&self.cores[0]);
     }
 
+    /// 表を走査している間は true。行ごとの一時領域は、次の行へ進むときに Source が解放する。
+    /// 呼び出し側が open の直後の位置まで解放すると、内側の表を開いたときの値まで失う
+    pub fn releasesRowsLate(self: *const Query) bool {
+        return self.buffered == null and self.cores.len > 0 and self.cores[self.core_position].loops.len > 0;
+    }
+
     fn evalLimit(self: *Query, expr: *const Expr) Error!i64 {
         const value = try value_module.applyAffinity(try eval.eval(self.ctx, expr), .integer, self.ctx.arena());
         return if (value == .int) value.int else self.ctx.db.fail(error.Sql, "datatype mismatch", .{});

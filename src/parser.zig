@@ -1165,7 +1165,9 @@ pub const Parser = struct {
             .text = "",
         };
         if (self.accept(.AS)) {
+            const start = self.token.start;
             table.as_select = try self.select();
+            table.as_select_text = self.textSince(start);
             return table;
         }
         try self.expect(.left_paren);

@@ -320,6 +320,7 @@ pub const CreateTable = struct {
     is_without_rowid: bool,
     is_strict: bool,
     as_select: ?*Select,
+    as_select_text: []const u8 = "",
     /// 最後の列定義が終わる位置。表制約はこの後に続く
     columns_end: u32 = 0,
     text: []const u8,

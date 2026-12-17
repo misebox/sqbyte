@@ -91,7 +91,7 @@ pub const Binder = struct {
         return expr;
     }
 
-    fn parseSelect(self: *Binder, text: []const u8) Error!*ast.Select {
+    pub fn parseSelect(self: *Binder, text: []const u8) Error!*ast.Select {
         var parser = parser_module.Parser.init(self.arena, text, self.parameters);
         return parser.select() catch |err| self.ctx.parseFailure(&parser, err);
     }

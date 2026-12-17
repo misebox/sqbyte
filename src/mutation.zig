@@ -434,9 +434,7 @@ pub const Mutation = struct {
             const row_mark = self.ctx.temp.mark();
             while (try source.next()) {
                 try self.insertOne(source.row);
-                // 表を走査しているときは、次の行へ進むときに Source が解放する
-                const is_scanning = source.buffered == null and source.cores.len > 0 and source.cores[source.core_position].loops.len > 0;
-                if (!is_scanning) self.ctx.temp.release(row_mark);
+                if (!source.releasesRowsLate()) self.ctx.temp.release(row_mark);
             }
             source.reset();
         } else for (try source.materialize()) |row| {

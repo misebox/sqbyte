@@ -145,11 +145,15 @@ const Editor = struct {
         const select = requested.as_select orelse return self.addTable(requested);
 
         var compiler = self.binder();
-        const query = try compiler.compileSelect(select);
-        const text = try self.describeQuery(requested.name, query.columns);
-        const rows = try query.materialize();
-        var parser = parser_module.Parser.init(self.arena, text, &self.parameters);
-        const statement = parser.statement() catch |err| return self.ctx.parseFailure(&parser, err);
+        const described = try compiler.compileSelect(select);
+        const text = try self.describeQuery(requested.name, described.columns);
+        // sqlite_schema を読む SELECT は、作る表の行を含めないよう、表を作る前に全て読む
+        const reads_schema = for (compiler.read_tables.items) |table| {
+            if (table.root == schema.schema_root) break true;
+        } else false;
+        const rows: ?[]const []const Value = if (reads_schema) try described.materialize() else null;
+        var definition_parser = parser_module.Parser.init(self.arena, text, &self.parameters);
+        const statement = definition_parser.statement() catch |err| return self.ctx.parseFailure(&definition_parser, err);
         try self.addTable(&statement.create_table);
 
         const changes = self.db.changes;
@@ -161,9 +165,24 @@ const Editor = struct {
         const writer = try self.openWriter(self.db.schema.findTable(requested.name).?);
         defer writer.reset();
         const mark = self.ctx.temp.mark();
-        for (rows) |row| {
-            defer self.ctx.temp.release(mark);
-            _ = try writer.insertRow(try self.ctx.arena().dupe(Value, row), null, null, &.{});
+        if (rows) |known| {
+            for (known) |row| {
+                defer self.ctx.temp.release(mark);
+                _ = try writer.insertRow(try self.ctx.arena().dupe(Value, row), null, null, &.{});
+            }
+            return;
+        }
+        // 行をメモリーに溜めず、読みながら挿入する。
+        // スキーマを読み直すと described の指す表は無効になるので、新しいスキーマで作り直す
+        var compiler_after = self.binder();
+        const query = try compiler_after.compileSelect(try compiler_after.parseSelect(requested.as_select_text));
+        try query.open();
+        defer query.reset();
+        const row_mark = self.ctx.temp.mark();
+        while (try query.next()) {
+            _ = try writer.insertRow(try self.ctx.arena().dupe(Value, query.row), null, null, &.{});
+            if (query.releasesRowsLate()) continue;
+            self.ctx.temp.release(row_mark);
         }
     }
 

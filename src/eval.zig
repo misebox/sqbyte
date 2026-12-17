@@ -47,6 +47,12 @@ pub fn evalInto(ctx: *Context, expr: *const Expr, result: *Value) Error!void {
                     return;
                 }
             }
+            if (isNumber(&left) and isNumber(&right)) {
+                if (numberOperation(binary, &left, &right)) |value| {
+                    result.* = value;
+                    return;
+                }
+            }
             result.* = try evalOperands(ctx, binary, &left, &right);
         },
         .call => |*call| result.* = try evalCall(ctx, call),
@@ -70,6 +76,37 @@ inline fn intOperation(binary: anytype, a: i64, b: i64) ?i64 {
         else => return null,
     };
     return if (sum[1] == 0) sum[0] else null;
+}
+
+/// 数値どうしの演算と比較。ここで計算できなければ null。
+/// evalInto に展開すると、数値を扱わない式でも evalInto の呼び出しが遅くなる
+noinline fn numberOperation(binary: anytype, left: *const Value, right: *const Value) ?Value {
+    switch (binary.op) {
+        .add, .subtract, .multiply => {
+            if (left.* == .int and right.* == .int) return arithmetic(binary.op, left.*, right.*);
+            const a = realOf(left);
+            const b = realOf(right);
+            return .fromReal(switch (binary.op) {
+                .add => a + b,
+                .subtract => a - b,
+                else => a * b,
+            });
+        },
+        .divide, .remainder => return arithmetic(binary.op, left.*, right.*),
+        .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {
+            if (binary.comparison.conversion == .to_text) return null;
+            const order = if (left.* == .real and right.* == .real)
+                std.math.order(left.real, right.real)
+            else
+                value_module.compare(left.*, right.*, .binary);
+            return .fromBool(satisfies(binary.op, order));
+        },
+        else => return null,
+    }
+}
+
+inline fn realOf(number: *const Value) f64 {
+    return if (number.* == .int) @floatFromInt(number.int) else number.real;
 }
 
 noinline fn evalOther(ctx: *Context, expr: *const Expr) Error!Value {
@@ -153,12 +190,6 @@ noinline fn evalLogical(ctx: *Context, binary: anytype) Error!Value {
 noinline fn evalOperands(ctx: *Context, binary: anytype, left_operand: *const Value, right_operand: *const Value) Error!Value {
     const left = left_operand.*;
     const right = right_operand.*;
-    if (isNumber(&left) and isNumber(&right)) switch (binary.op) {
-        .add, .subtract, .multiply, .divide, .remainder => return arithmetic(binary.op, left, right),
-        .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => if (binary.comparison.conversion != .to_text)
-            return .fromBool(satisfies(binary.op, value_module.compare(left, right, .binary))),
-        else => {},
-    };
     if (binary.op.isComparison()) {
         return if (try compareWith(ctx, binary.op, left, right, binary.comparison)) |result| .fromBool(result) else .null;
     }

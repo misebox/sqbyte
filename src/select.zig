@@ -24,6 +24,8 @@ pub const ColumnInfo = source_module.ColumnInfo;
 pub const AggregateCall = struct {
     kind: aggregate.Kind,
     call: ast.Call,
+    /// call.order_by の比較方法
+    order_keys: []const SortKey = &.{},
     result: Value = .null,
 };
 
@@ -144,7 +146,10 @@ pub const Aggregation = struct {
         if (self.position == self.groups.items.len) return false;
         const group = self.groups.items[self.position];
         self.position += 1;
-        for (self.calls.items, group.states) |call, *state| call.result = try state.finish(ctx, call.kind);
+        for (self.calls.items, group.states) |call, *state| {
+            if (call.order_keys.len > 0) try state.accumulateOrdered(ctx, call.kind, call.order_keys, call.call.collation);
+            call.result = try state.finish(ctx, call.kind);
+        }
         for (self.bare.items, group.bare) |bare, value| bare.value = value;
         @memcpy(self.key_values, group.keys);
         return true;
@@ -274,7 +279,12 @@ pub const SortKey = struct {
     nulls_first: bool,
 };
 
-const SortRow = struct { keys: []const Value, values: []const Value, sequence: usize };
+pub const SortRow = struct { keys: []const Value, values: []const Value, sequence: usize };
+
+/// キーが等しい行は sequence の順に並べる
+pub fn sortByKeys(rows: []SortRow, keys: []const SortKey) void {
+    std.mem.sortUnstable(SortRow, rows, keys, lessThanSorted);
+}
 
 pub fn compareKeys(sort_keys: []const SortKey, a: []const Value, b: []const Value) std.math.Order {
     for (sort_keys, a, b) |key, x, y| {
@@ -327,7 +337,7 @@ const Sorter = struct {
     }
 
     fn sort(self: *Sorter) void {
-        std.mem.sortUnstable(SortRow, self.rows.items, self.keys, lessThanSorted);
+        sortByKeys(self.rows.items, self.keys);
     }
 };
 
@@ -607,14 +617,14 @@ pub const Query = struct {
                 row.keys = keys;
                 row.sequence = i;
             }
-            std.mem.sortUnstable(SortRow, rows.items, self.sort_keys, lessThanSorted);
+            sortByKeys(rows.items, self.sort_keys);
         }
         self.buffered = rows.items;
     }
 
     /// 1 と 1.0 のように表記の異なる等しい行は、右側の SELECT の行を残す。同じ側なら先の行を残す
     fn dedupe(rows: *std.ArrayList(SortRow), column_keys: []const SortKey, arriving_start: usize) void {
-        std.mem.sortUnstable(SortRow, rows.items, column_keys, lessThanSorted);
+        sortByKeys(rows.items, column_keys);
         var kept: usize = 0;
         for (rows.items) |row| {
             if (kept == 0 or compareKeys(column_keys, rows.items[kept - 1].keys, row.keys) != .eq) {

@@ -307,6 +307,7 @@ pub const Binder = struct {
             if (functions.find(call.name, call.args.len) == .missing) return self.ctx.fail("no such function: {s}", .{call.name});
             return self.ctx.fail("{s}() may not be used as a window function", .{call.name});
         };
+        if (call.order_by.len > 0) return self.ctx.fail("ORDER BY may not be used with non-aggregate {s}()", .{call.name});
         const scope = self.scope orelse return self.ctx.fail("misuse of window function {s}()", .{call.name});
         const stage = scope.windows orelse return self.ctx.fail("misuse of window function {s}()", .{call.name});
         if (scope.is_before_windows or scope.is_in_aggregate) return self.ctx.fail("misuse of window function {s}()", .{call.name});
@@ -585,6 +586,7 @@ pub const Binder = struct {
             .wrong_argument_count => return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name}),
             .missing => return self.ctx.fail("no such function: {s}", .{call.name}),
         }
+        if (call.order_by.len > 0) return self.ctx.fail("ORDER BY may not be used with non-aggregate {s}()", .{call.name});
         if (call.is_star) return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
         if (self.scope) |scope| if (scope.restriction == .deterministic and !functions.isDeterministic(call.function.?))
             return self.ctx.fail("non-deterministic functions prohibited in table definitions", .{});
@@ -612,6 +614,22 @@ pub const Binder = struct {
         defer scope.is_in_aggregate = false;
         const item = try self.arena.create(select_module.AggregateCall);
         item.* = .{ .kind = kind, .call = call };
+        const order_keys = try self.arena.alloc(select_module.SortKey, call.order_by.len);
+        for (call.order_by, order_keys) |term, *key| {
+            try self.bind(term.expr);
+            key.* = .{
+                .column = null,
+                .expr = term.expr,
+                .collation = if (eval.collationOf(term.expr)) |use| use.collation else .binary,
+                .is_descending = term.is_descending,
+                .nulls_first = term.nullsComeFirst(),
+            };
+        }
+        // min / max の結果は、引数を渡す順序によらない
+        if (kind == .min or kind == .max) {
+            item.call.order_by = &.{};
+            item.call.orders_by_argument = false;
+        } else item.order_keys = order_keys;
         const query = scope.query.?;
         const saved_mask = scope.used_mask;
         const was_correlated = query.is_correlated;

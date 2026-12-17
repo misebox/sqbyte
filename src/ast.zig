@@ -88,6 +88,10 @@ pub const Call = struct {
     args: []*Expr,
     is_star: bool = false,
     is_distinct: bool = false,
+    /// 集約に引数を渡す順序
+    order_by: []OrderTerm = &.{},
+    /// DISTINCT の引数と同じ式だけで並べるか
+    orders_by_argument: bool = false,
     filter: ?*Expr = null,
     over: ?*const Window = null,
     function: ?*const functions.Function = null,

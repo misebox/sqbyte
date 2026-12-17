@@ -7,6 +7,7 @@ const eval = @import("eval.zig");
 const value_module = @import("value.zig");
 const Context = @import("context.zig").Context;
 const rowmap = @import("rowmap.zig");
+const select_module = @import("select.zig");
 const Allocator = std.mem.Allocator;
 const Error = os.Error;
 const Value = value_module.Value;
@@ -61,8 +62,22 @@ pub const State = struct {
     has_overflow: bool = false,
     best: Value = .null,
     text: std.ArrayList(u8) = .empty,
-    /// DISTINCT のときだけ作る。グループごとの大きさを抑えるため、別に確保する
-    seen: ?*rowmap.RowMap = null,
+    /// DISTINCT か ORDER BY のときだけ作る。グループごとの大きさを抑えるため、別に確保する
+    extra: ?*Extra = null,
+
+    const Extra = struct {
+        seen: rowmap.RowMap = .init(&.{}),
+        /// ORDER BY のある集約の引数。グループの行を全て読んでから、並べ替えて集約する
+        ordered: std.ArrayList(select_module.SortRow) = .empty,
+    };
+
+    fn extraState(self: *State, arena: Allocator) Error!*Extra {
+        if (self.extra) |extra| return extra;
+        const created = try arena.create(Extra);
+        created.* = .{};
+        self.extra = created;
+        return created;
+    }
 
     /// min / max の値が更新されたら true
     pub inline fn step(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
@@ -80,18 +95,40 @@ pub const State = struct {
         for (call.args, args) |expr, *arg| try eval.evalInto(ctx, expr, arg);
         if (call.is_distinct) {
             if (args[0] == .null and kind != .json_group_array) return false;
-            const seen = self.seen orelse created: {
-                const created = try arena.create(rowmap.RowMap);
-                created.* = .init(&.{});
-                self.seen = created;
-                break :created created;
-            };
-            seen.context.collations = @as(*const [1]value_module.Collation, &call.collation);
-            const entry = try seen.getOrPut(arena, args);
-            if (entry.found_existing) return false;
+            const extra = try self.extraState(arena);
+            extra.seen.context.collations = @as(*const [1]value_module.Collation, &call.collation);
+            const entry = try extra.seen.getOrPut(arena, args);
+            if (entry.found_existing) {
+                // SQLite と同じく、引数そのもので並べるときは、等しい値のうち最後のものを残す
+                if (call.orders_by_argument) {
+                    const row = &extra.ordered.items[entry.value_ptr.*];
+                    row.* = try orderedRow(ctx, arena, call, args, row.sequence);
+                }
+                return false;
+            }
             entry.key_ptr.* = try rowmap.dupeRow(arena, args);
+            entry.value_ptr.* = @intCast(extra.ordered.items.len);
+        }
+        if (call.order_by.len > 0) {
+            const ordered = &(try self.extraState(arena)).ordered;
+            try ordered.append(arena, try orderedRow(ctx, arena, call, args, ordered.items.len));
+            return false;
         }
         return @call(.always_inline, accumulate, .{ self, ctx, arena, kind, args, call.collation });
+    }
+
+    noinline fn orderedRow(ctx: *Context, arena: Allocator, call: *const ast.Call, args: []const Value, sequence: usize) Error!select_module.SortRow {
+        const keys = try arena.alloc(Value, call.order_by.len);
+        for (call.order_by, keys) |term, *key| key.* = try (try eval.eval(ctx, term.expr)).dupe(arena);
+        return .{ .keys = keys, .values = try rowmap.dupeRow(arena, args), .sequence = sequence };
+    }
+
+    /// ORDER BY のために溜めた引数を、keys の順に集約する。結果は ctx.arena() に置く
+    pub fn accumulateOrdered(self: *State, ctx: *Context, kind: Kind, keys: []const select_module.SortKey, collation: value_module.Collation) Error!void {
+        const extra = self.extra orelse return;
+        select_module.sortByKeys(extra.ordered.items, keys);
+        for (extra.ordered.items) |row| _ = try self.accumulate(ctx, ctx.arena(), kind, row.values, collation);
+        extra.ordered = .empty;
     }
 
     pub fn accumulate(self: *State, ctx: *Context, arena: Allocator, kind: Kind, args: []const Value, collation: value_module.Collation) Error!bool {

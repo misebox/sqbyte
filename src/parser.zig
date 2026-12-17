@@ -618,7 +618,16 @@ pub const Parser = struct {
         } else if (!self.at(.right_paren)) {
             call.is_distinct = self.accept(.DISTINCT);
             if (!call.is_distinct) _ = self.accept(.ALL);
-            call.args = try self.expressionList();
+            const args_start = self.token.start;
+            if (!self.at(.ORDER)) call.args = try self.expressionList();
+            const args_text = self.textSince(args_start);
+            if (self.accept(.ORDER)) {
+                try self.expect(.BY);
+                const terms = try self.orderTerms();
+                // SQLite と同じく、引数のない関数の ORDER BY は読み捨てる
+                if (call.args.len > 0) call.order_by = terms;
+                call.orders_by_argument = call.is_distinct and terms.len == 1 and std.ascii.eqlIgnoreCase(terms[0].text, args_text);
+            }
         }
         try self.expect(.right_paren);
         if (self.at(.FILTER) and self.peekAfter() == .left_paren) {

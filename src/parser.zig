@@ -1354,7 +1354,9 @@ pub const Parser = struct {
                     const key = try self.arena.dupe(ast.KeyColumn, &.{.{ .name = column_name }});
                     try builder.uniques.append(self.arena, .{ .columns = key, .is_primary = false, .conflict = try self.onConflict() });
                 },
-                .NOT => {
+                // SQLite と同じく、列制約として書いた DEFERRABLE は、表の直前の外部キーに付く
+                .DEFERRABLE => try self.deferLastForeignKey(builder),
+                .NOT => if (self.peekAfter() == .DEFERRABLE) try self.deferLastForeignKey(builder) else {
                     self.advance();
                     try self.expect(.NULL);
                     column.is_not_null = true;
@@ -1447,16 +1449,25 @@ pub const Parser = struct {
                 _ = try self.name();
             } else break;
         }
+        if (try self.deferClause()) |is_deferred| key.is_deferred = is_deferred;
+        return key;
+    }
+
+    fn deferLastForeignKey(self: *Parser, builder: *TableBuilder) Error!void {
+        const is_deferred = try self.deferClause() orelse return;
+        const keys = builder.foreign_keys.items;
+        if (keys.len > 0) keys[keys.len - 1].is_deferred = is_deferred;
+    }
+
+    /// [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE] を読み、遅延するなら true。句がなければ null
+    fn deferClause(self: *Parser) Error!?bool {
         const is_negated = self.at(.NOT) and self.peekAfter() == .DEFERRABLE;
         if (is_negated) self.advance();
-        if (self.accept(.DEFERRABLE)) {
-            if (self.accept(.INITIALLY)) {
-                const is_deferred = self.accept(.DEFERRED);
-                if (!is_deferred) try self.expect(.IMMEDIATE);
-                key.is_deferred = is_deferred and !is_negated;
-            }
-        }
-        return key;
+        if (!self.accept(.DEFERRABLE)) return null;
+        if (!self.accept(.INITIALLY)) return false;
+        const is_deferred = self.accept(.DEFERRED);
+        if (!is_deferred) try self.expect(.IMMEDIATE);
+        return is_deferred and !is_negated;
     }
 
     fn foreignKeyAction(self: *Parser) Error!ast.ForeignKeyAction {

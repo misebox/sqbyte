@@ -183,6 +183,17 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "集約の引数を ORDER BY の順に渡す" {
+    const setup = "CREATE TABLE t(g, a, b, c TEXT COLLATE NOCASE); INSERT INTO t VALUES(1,'x',3,'b'),(1,'y',1,'A'),(1,'z',2,'a'),(2,'p',NULL,'C'),(2,'q',5,'c'),(2,'p',4,NULL),(1,'x',0,'B');";
+    try expectFresh(setup ++ "SELECT g, group_concat(a ORDER BY b DESC), string_agg(a, '-' ORDER BY b NULLS LAST) FROM t GROUP BY g", "1|x,z,y,x|x-y-z-x\n2|q,p,p|p-q-p");
+    try expectFresh(setup ++ "SELECT group_concat(a ORDER BY c, b DESC) FILTER (WHERE g = 1), sum(b ORDER BY a), min(a ORDER BY b) FROM t", "z,y,x,x|15|p");
+    try expectFresh(setup ++ "SELECT group_concat(DISTINCT a ORDER BY b), group_concat(DISTINCT c ORDER BY c), count(ORDER BY nosuch) FROM t", "p,y,z,x,q|a,B,c|7");
+    try expectFresh(setup ++ "SELECT group_concat(a ORDER BY b) FROM t WHERE 0", "NULL");
+    try expectFresh(setup ++ "SELECT abs(b ORDER BY a) FROM t", "error: ORDER BY may not be used with non-aggregate abs()");
+    try expectFresh(setup ++ "SELECT group_concat(a ORDER BY b) OVER () FROM t", "error: ORDER BY may not be used with non-aggregate group_concat()");
+    try expectFresh(setup ++ "SELECT group_concat(a ORDER BY count(*)) FROM t", "error: misuse of aggregate function count()");
+}
+
 test "SQLite が拒否する定義と問い合わせ" {
     const setup = "CREATE TABLE t(a, b); CREATE TABLE u(a, c); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT * FROM t;";
     try expectFresh(setup ++ "WITH q AS (SELECT 1), Q AS (SELECT 2) SELECT * FROM q", "error: duplicate WITH table name: Q");

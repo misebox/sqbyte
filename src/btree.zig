@@ -1060,6 +1060,10 @@ pub const Cursor = struct {
         try auto_vacuum.recordCells(self.pager, page, edit.start, edit.insert.len);
         if (level == 0) return self.collapseRoot();
         if (edit.remove <= edit.insert.len) return;
+        // 空きの合計は空きブロックを全てたどって求める。セルの多いページでは 4 回に 1 回だけ調べ、
+        // 併合を最大 3 回の削除だけ遅らせる
+        const count = cellCount(page);
+        if (count >= 8 and count % 4 != 0) return;
         const is_underfull = freeSpace(page) > self.pager.usable_size * 2 / 3;
         if (is_underfull) try self.balance(level, .{});
     }

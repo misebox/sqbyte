@@ -200,7 +200,8 @@ test "SQLite が拒否する定義と問い合わせ" {
     try expectFresh(setup ++ "CREATE INDEX j ON t(b DESC NULLS LAST)", "error: unsupported use of NULLS LAST");
     try expectFresh(setup ++ "CREATE TABLE s(x INT) STRICT; ALTER TABLE s ADD COLUMN y VARCHAR", "error: error in table s after add column: unknown datatype for s.y: \"VARCHAR\"");
     try expectFresh(setup ++ "ALTER TABLE t DROP COLUMN a", "error: error in index i after drop column: no such column: a");
-    try expectFresh(setup ++ "CREATE TABLE c(x, y REFERENCES t(a)); ALTER TABLE c DROP COLUMN y", "error: error in table c after drop column: unknown column \"y\" in foreign key definition");
+    try expectFresh(setup ++ "CREATE TABLE c(x, y, FOREIGN KEY(y) REFERENCES t(a)); ALTER TABLE c DROP COLUMN y", "error: error in table c after drop column: unknown column \"y\" in foreign key definition");
+    try expectFresh(setup ++ "CREATE TABLE c(x, y REFERENCES t(a)); ALTER TABLE c DROP COLUMN y; SELECT sql FROM sqlite_schema WHERE name = 'c'", "CREATE TABLE c(x)");
 }
 
 test "表の名前を変えると、ほかの定義の中の参照も変わる" {

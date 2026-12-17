@@ -520,30 +520,55 @@ pub const TableWriter = struct {
     }
 
     fn targets(self: *const TableWriter, upsert: *const ast.Upsert, index: ?*const schema.Index) bool {
+        _ = self;
         if (upsert.target.len == 0) return true;
-        const known = index orelse {
-            const expr = upsert.target[0].expr;
-            return upsert.target.len == 1 and expr.* == .name and self.table.findColumn(expr.name.column) == rowid_column;
-        };
-        if (known.columns.len != upsert.target.len) return false;
-        for (upsert.target) |term| {
-            const expr = if (term.expr.* == .collate) term.expr.collate.operand else term.expr;
-            if (expr.* != .name) return false;
-            const wanted = self.table.findColumn(expr.name.column) orelse return false;
-            const is_found = for (known.columns) |column| {
-                if (column.column == wanted and (expr == term.expr or column.collation == term.expr.collate.collation)) break true;
-            } else false;
-            if (!is_found) return false;
-        }
-        return true;
+        return if (index) |known| upsert.target_index == known else upsert.targets_rowid;
     }
 
-    /// ON CONFLICT の対象が、実在する一意制約を指しているか
-    pub fn checkUpsertTarget(self: *const TableWriter, upsert: *const ast.Upsert) Error!void {
-        if (self.targets(upsert, null)) return;
-        for (self.table.indexes) |index| if (index.is_unique and self.targets(upsert, index)) return;
-        return self.ctx.fail("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint", .{});
+    /// ON CONFLICT の対象が指す一意制約を決める。名前解決の前に呼ぶ。指す制約がなければ false
+    pub fn resolveUpsertTarget(self: *const TableWriter, binder: *Binder, upsert: *ast.Upsert) Error!bool {
+        if (upsert.target.len == 0) return true;
+        const first = upsert.target[0].expr;
+        upsert.targets_rowid = upsert.target.len == 1 and first.* == .name and self.table.findColumn(first.name.column) == rowid_column;
+        if (upsert.targets_rowid) return true;
+        for (self.table.indexes) |index| {
+            if (!index.is_unique or !try self.isTargetOf(binder, upsert, index)) continue;
+            upsert.target_index = index;
+            return true;
+        }
+        return false;
     }
+
+    /// 部分インデックスは、同じ条件を書いたときだけ対象になる。
+    /// 列は順不同で、インデックスの列と対象の項が互いに全て対応していなければならない
+    fn isTargetOf(self: *const TableWriter, binder: *Binder, upsert: *const ast.Upsert, index: *const schema.Index) Error!bool {
+        if (index.columns.len != upsert.target.len) return false;
+        if (index.where_text) |text| {
+            const where = upsert.target_where orelse return false;
+            if (!ast.isSameExpr(where, try binder.parseExpression(text))) return false;
+        }
+        var matched_terms: u64 = 0;
+        for (index.columns) |column| {
+            const parsed = if (column.column == null) try binder.parseExpression(column.text) else null;
+            var is_matched = false;
+            for (upsert.target, 0..) |term, i| {
+                // 対象に COLLATE を書いたら、インデックスの列の照合順序と同じでなければならない
+                const expr = if (term.expr.* == .collate) term.expr.collate.operand else term.expr;
+                if (expr != term.expr and column.collation != term.expr.collate.collation) continue;
+                const is_same = if (parsed) |indexed|
+                    ast.isSameExpr(expr, if (indexed.* == .collate) indexed.collate.operand else indexed)
+                else
+                    expr.* == .name and self.table.findColumn(expr.name.column) == column.column;
+                if (!is_same) continue;
+                is_matched = true;
+                if (i < 64) matched_terms |= @as(u64, 1) << @intCast(i);
+            }
+            if (!is_matched) return false;
+        }
+        const count = @min(upsert.target.len, 64);
+        return @popCount(matched_terms) == count;
+    }
+
 
     // ---- 書き込み ----
 

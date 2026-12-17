@@ -108,7 +108,6 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - `json_each` / `json_tree` 以外のテーブル値関数 (`pragma_table_info()` など)、`EXPLAIN`、`ANALYZE` の統計
 - `PRAGMA recursive_triggers`、`VACUUM INTO`、`VACUUM` によるページサイズの変更
-- 式を対象にした UPSERT
 
 ## 対象外
 

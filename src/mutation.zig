@@ -208,7 +208,9 @@ pub const Mutation = struct {
     fn compileUpserts(self: *Mutation, binder: *Binder, definition: *ast.Insert) Error!void {
         if (definition.upserts.len == 0) return;
         if (self.is_view) return self.ctx.fail("cannot UPSERT a view", .{});
-        const excluded = try binder.rowSource(self.writer.table, "excluded");
+        // 表を excluded という名前で書いていれば、その名前は表を指す
+        const is_shadowed = std.ascii.eqlIgnoreCase(self.current.alias, "excluded");
+        const excluded = try binder.rowSource(self.writer.table, if (is_shadowed) "" else "excluded");
         self.excluded = excluded;
         // 修飾のない列名は、既存の行を指す
         for (excluded.columns) |*column| column.is_hidden = true;
@@ -218,7 +220,14 @@ pub const Mutation = struct {
         binder.scope = &scope;
         self.upserts = try binder.arena.alloc(Upsert, definition.upserts.len);
         for (definition.upserts, self.upserts) |*item, *upsert| {
-            try self.writer.checkUpsertTarget(item);
+            const has_target = try self.writer.resolveUpsertTarget(binder, item);
+            // 対象は挿入先の表だけを見る
+            const sources = scope.sources;
+            scope.sources = sources[0..1];
+            for (item.target) |term| try binder.bind(term.expr);
+            if (item.target_where) |where| try binder.bind(where);
+            scope.sources = sources;
+            if (!has_target) return self.ctx.fail("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint", .{});
             upsert.* = .{
                 .definition = item,
                 .assignments = if (item.assignments) |assignments| try self.compileAssignments(binder, assignments) else &.{},

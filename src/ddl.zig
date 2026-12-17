@@ -411,15 +411,24 @@ const Editor = struct {
             const is_own = entry.has(Entry.table, table.name);
             const kind = entry.values[Entry.kind].text;
             const is_table = std.mem.eql(u8, kind, "table");
-            if (!is_own and !is_table) continue;
             if (entry.values[Entry.sql] == .text) {
-                const introducer: tokenizer.Tag = if (is_table) .TABLE else .ON;
-                entry.values[Entry.sql].text = try renameTableIn(self.arena, entry.values[Entry.sql].text, introducer, table.name, to);
+                const scope: RenameScope = if (std.mem.eql(u8, kind, "trigger") or std.mem.eql(u8, kind, "view"))
+                    .everything
+                else if (is_own)
+                    .own_definition
+                else if (is_table)
+                    .parents
+                else
+                    continue;
+                const sql = entry.values[Entry.sql].text;
+                const renamed = try self.renameTableIn(sql, scope, table.name, to);
+                if (!is_own and renamed.ptr == sql.ptr) continue;
+                entry.values[Entry.sql].text = renamed;
             } else if (is_own) {
                 const prefix = try std.fmt.allocPrint(self.arena, "sqlite_autoindex_{s}_", .{table.name});
                 const suffix = entry.values[Entry.name].text[prefix.len..];
                 entry.values[Entry.name].text = try std.fmt.allocPrint(self.arena, "sqlite_autoindex_{s}_{s}", .{ to, suffix });
-            }
+            } else continue;
             if (is_own) entry.values[Entry.table].text = to;
             if (is_own and is_table) entry.values[Entry.name].text = to;
             try self.storeEntry(entry);
@@ -428,6 +437,52 @@ const Editor = struct {
             try program.runNested(self.ctx, "UPDATE sqlite_sequence SET name=?2 WHERE name=?1", &.{ .{ .text = table.name }, .{ .text = to } });
         }
         try self.reload();
+    }
+
+    const RenameScope = enum {
+        /// トリガーとビュー: 本体の中の全ての参照
+        everything,
+        /// 名前を変える表とそのインデックス: 自分の名前と、式の中の `t.c`
+        own_definition,
+        /// ほかの表: REFERENCES の親だけ
+        parents,
+    };
+
+    /// 定義の SQL の中で表 from を指す名前を、引用符で囲んだ to に書き換える。変わらなければ sql をそのまま返す。
+    /// 名前を解決しないので、同じ名前の CTE があれば FROM の中を、同じ名前の別名があれば `t.c` の `t` を書き換えない。
+    /// その結果 from への参照が残れば、後の検証がエラーにする
+    fn renameTableIn(self: *Editor, sql: []const u8, scope: RenameScope, from: []const u8, to: []const u8) Error![]const u8 {
+        var mentions: std.ArrayList(parser_module.TableMention) = .empty;
+        var parser = parser_module.Parser.init(self.arena, sql, &self.parameters);
+        parser.mentions = &mentions;
+        _ = parser.statement() catch |err| return self.ctx.parseFailure(&parser, err);
+
+        var is_alias = false;
+        var is_common_table = false;
+        for (mentions.items) |item| {
+            if (!isNamed(sql[item.start..item.end], from)) continue;
+            if (item.kind == .alias) is_alias = true;
+            if (item.kind == .common_table) is_common_table = true;
+        }
+        const quoted = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try std.mem.replaceOwned(u8, self.arena, to, "\"", "\"\"")});
+        var output: std.ArrayList(u8) = .empty;
+        var copied: usize = 0;
+        for (mentions.items) |item| {
+            const is_renamed = switch (item.kind) {
+                .target => scope != .parents,
+                .source => scope == .everything and !is_common_table,
+                .parent => scope != .everything,
+                .qualifier => scope != .parents and !is_alias,
+                .alias, .common_table => false,
+            };
+            if (!is_renamed or !isNamed(sql[item.start..item.end], from)) continue;
+            try output.appendSlice(self.arena, sql[copied..item.start]);
+            try output.appendSlice(self.arena, quoted);
+            copied = item.end;
+        }
+        if (copied == 0) return sql;
+        try output.appendSlice(self.arena, sql[copied..]);
+        return output.items;
     }
 
     fn renameColumn(self: *Editor, table: *const schema.Table, from: []const u8, to: []const u8) Error!void {
@@ -680,17 +735,10 @@ const Rewriter = struct {
     }
 };
 
-/// 定義の対象を示す introducer の直後と、REFERENCES の直後にある表の名前を書き換える
-fn renameTableIn(arena: Allocator, sql: []const u8, introducer: tokenizer.Tag, from: []const u8, to: []const u8) Error![]const u8 {
-    var rewriter: Rewriter = .init(sql);
-    var is_introduced = false;
-    while (rewriter.token.tag != .end) : (rewriter.advance()) {
-        const is_target = rewriter.previous == introducer and !is_introduced;
-        if (is_target) is_introduced = true;
-        const is_reference = introducer == .TABLE and rewriter.previous == .REFERENCES;
-        if ((is_target or is_reference) and rewriter.isNamed(from)) try rewriter.replace(arena, to);
-    }
-    return rewriter.finish(arena);
+/// 引用符で囲んであってもなくても、書かれた名前 written が name を指すか
+fn isNamed(written: []const u8, name: []const u8) bool {
+    const is_quoted = written.len >= 2 and (written[0] == '"' or written[0] == '\'' or written[0] == '`' or written[0] == '[');
+    return std.ascii.eqlIgnoreCase(if (is_quoted) written[1 .. written.len - 1] else written, name);
 }
 
 /// is_own でなければ、この表を指す REFERENCES の列だけを書き換える

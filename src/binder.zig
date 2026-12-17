@@ -636,8 +636,12 @@ pub const Binder = struct {
         scope.used_mask = 0;
         query.is_correlated = false;
         try self.bindAll(call.args);
+        if (call.args.len > 0) if (eval.collationOf(call.args[0])) |use| {
+            item.call.collation = use.collation;
+        };
         if (kind.returnsJson()) {
             const embedded = &call.args[call.args.len - 1];
+            if (call.is_distinct) item.call.distinct_by = embedded.*;
             embedded.* = try self.toJson(embedded.*);
         }
         // SQL の規則では外側の SELECT の集約になる
@@ -645,9 +649,6 @@ pub const Binder = struct {
         scope.used_mask |= saved_mask;
         query.is_correlated = query.is_correlated or was_correlated;
         if (call.filter) |filter| try self.bind(filter);
-        if (call.args.len > 0) if (eval.collationOf(call.args[0])) |use| {
-            item.call.collation = use.collation;
-        };
         try scope.aggregation.?.calls.append(self.arena, item);
         expr.* = try self.afterWindows(scope, .{ .group_value = .{
             .value = &item.result,

@@ -65,7 +65,15 @@ pub const State = struct {
     seen: ?*rowmap.RowMap = null,
 
     /// min / max の値が更新されたら true
-    pub fn step(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
+    pub inline fn step(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
+        if (call.args.len == 0 and call.filter == null) {
+            self.count += 1;
+            return false;
+        }
+        return self.stepWithArguments(ctx, arena, kind, call);
+    }
+
+    fn stepWithArguments(self: *State, ctx: *Context, arena: Allocator, kind: Kind, call: *const ast.Call) Error!bool {
         if (call.filter) |filter| if (!try eval.isTrue(ctx, filter)) return false;
         var buffer: [2]Value = undefined;
         const args = buffer[0..call.args.len];

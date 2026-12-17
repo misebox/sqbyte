@@ -79,6 +79,12 @@ pub const Aggregation = struct {
                 for (group.states) |*state| state.count = @intCast(count);
                 return;
             }
+            if (self.countsRowsOnly()) {
+                var count: i64 = 0;
+                while (try core.nextCombination(ctx)) count += 1;
+                for (group.states) |*state| state.count = count;
+                return;
+            }
             var is_first = true;
             while (try core.nextCombination(ctx)) : (is_first = false) {
                 try self.stepGroup(ctx, arena, group, is_first);
@@ -101,6 +107,14 @@ pub const Aggregation = struct {
             try self.stepGroup(ctx, arena, self.groups.items[slot.value_ptr.*], !slot.found_existing);
         }
         std.mem.sortUnstable(*Group, self.groups.items, self, lessThanByKeys);
+    }
+
+    /// 引数も FILTER もない count(*) だけで、行の値を何も読まないか
+    fn countsRowsOnly(self: *const Aggregation) bool {
+        for (self.calls.items) |call| {
+            if (call.call.args.len != 0 or call.call.filter != null) return false;
+        }
+        return self.bare.items.len == 0;
     }
 
     fn lessThanByKeys(self: *Aggregation, a: *Group, b: *Group) bool {

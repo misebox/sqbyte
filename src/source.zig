@@ -23,6 +23,8 @@ pub const ColumnInfo = struct {
     name: []const u8,
     affinity: ?value_module.Affinity,
     collation: value_module.Collation = .binary,
+    /// 結果の列で、式が照合順序を持つか。列の参照と COLLATE は持ち、それ以外の式は持たない
+    has_collation: bool = false,
     type_name: []const u8 = "",
     /// USING / NATURAL で左側の列にまとめられた列
     is_hidden: bool = false,

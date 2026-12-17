@@ -1,3 +1,5 @@
+const std = @import("std");
+const schema = @import("schema.zig");
 const value_module = @import("value.zig");
 const select_module = @import("select.zig");
 const eval = @import("eval.zig");
@@ -82,6 +84,28 @@ pub const Expr = union(enum) {
 };
 
 pub const Branch = struct { when: *Expr, then: *Expr, comparison: Comparison = .{} };
+
+/// 名前解決の前の式が、同じ形か。副問い合わせを含む式は、同じとみなさない
+pub fn isSameExpr(a: *const Expr, b: *const Expr) bool {
+    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+    return switch (a.*) {
+        .literal => |x| std.meta.activeTag(x) == std.meta.activeTag(b.literal) and value_module.compare(x, b.literal, .binary) == .eq,
+        .name => |x| std.ascii.eqlIgnoreCase(x.column, b.name.column),
+        .unary => |x| x.op == b.unary.op and isSameExpr(x.operand, b.unary.operand),
+        .binary => |x| x.op == b.binary.op and isSameExpr(x.left, b.binary.left) and isSameExpr(x.right, b.binary.right),
+        .in_list => |x| x.is_negated == b.in_list.is_negated and isSameExpr(x.operand, b.in_list.operand) and isSameList(x.list, b.in_list.list),
+        .cast => |x| x.affinity == b.cast.affinity and isSameExpr(x.operand, b.cast.operand),
+        .collate => |x| x.collation == b.collate.collation and isSameExpr(x.operand, b.collate.operand),
+        .call => |x| std.ascii.eqlIgnoreCase(x.name, b.call.name) and x.is_star == b.call.is_star and isSameList(x.args, b.call.args),
+        else => false,
+    };
+}
+
+fn isSameList(a: []const *Expr, b: []const *Expr) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!isSameExpr(x, y)) return false;
+    return true;
+}
 
 pub const Call = struct {
     name: []const u8,
@@ -240,6 +264,10 @@ pub const Assignment = struct { columns: []const []const u8, expr: *Expr };
 pub const Upsert = struct {
     target: []OrderTerm,
     target_where: ?*Expr,
+    /// target が指す一意インデックス。束縛のときに決まる
+    target_index: ?*const schema.Index = null,
+    /// target が rowid を指すか
+    targets_rowid: bool = false,
     /// null なら DO NOTHING
     assignments: ?[]Assignment,
     where: ?*Expr,

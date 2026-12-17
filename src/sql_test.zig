@@ -183,6 +183,23 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "UPSERT の対象が指す一意制約" {
+    const setup = "CREATE TABLE t(x, y TEXT COLLATE NOCASE, z); CREATE UNIQUE INDEX t1 ON t('x' || x); CREATE UNIQUE INDEX t2 ON t(y) WHERE x = 'p'; CREATE UNIQUE INDEX t3 ON t(z, lower(y)); INSERT INTO t VALUES('p', 'one', 10);";
+    const mismatch = "error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint";
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'two', 11) ON CONFLICT (('X' || x)) DO NOTHING", mismatch);
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'two', 11) ON CONFLICT ('x' || X) DO UPDATE SET z = 20; SELECT z FROM t", "20");
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'ONE', 11) ON CONFLICT (y) DO NOTHING", mismatch);
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'ONE', 11) ON CONFLICT (y) WHERE x = 'p' COLLATE binary DO NOTHING", mismatch);
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'ONE', 11) ON CONFLICT (y COLLATE binary) WHERE x = 'p' DO NOTHING", mismatch);
+    try expectFresh(setup ++ "INSERT INTO t VALUES('p', 'ONE', 11) ON CONFLICT (y) WHERE X = 'p' DO UPDATE SET z = 30; SELECT z FROM t", "30");
+    try expectFresh(setup ++ "INSERT INTO t VALUES('q', 'ONE', 10) ON CONFLICT (lower(y), z) DO UPDATE SET z = 40; SELECT z FROM t", "40");
+    try expectFresh(setup ++ "INSERT INTO t VALUES('q', 'ONE', 10) ON CONFLICT (z, z) DO NOTHING", mismatch);
+    try expectFresh(setup ++ "INSERT INTO t VALUES('q', 'ONE', 10) ON CONFLICT (nosuch) DO NOTHING", "error: no such column: nosuch");
+    try expectFresh(setup ++ "INSERT INTO t VALUES('q', 'ONE', 10) ON CONFLICT (z, lower(y)) WHERE nosuch = 1 DO NOTHING", "error: no such column: nosuch");
+    try expectFresh("CREATE TABLE k(p INTEGER PRIMARY KEY, q UNIQUE, r); INSERT INTO k VALUES(1, 'q', 0); INSERT INTO k VALUES(5, 'q', 0) ON CONFLICT(q) DO UPDATE SET r = rowid + excluded.rowid; SELECT r FROM k", "6");
+    try expectFresh("CREATE TABLE excluded(a UNIQUE, c DEFAULT 0); INSERT INTO excluded(a) VALUES(1),(1),(1) ON CONFLICT(a) DO UPDATE SET c = excluded.c + 1; SELECT c FROM excluded", "2");
+}
+
 test "CTE の定義の検査" {
     const setup = "CREATE TABLE t(a); INSERT INTO t VALUES(7); CREATE TABLE tree(i, p); INSERT INTO tree VALUES(1,NULL),(2,1),(4,2);";
     try expectFresh(setup ++ "WITH t AS (SELECT a FROM (SELECT * FROM t)) SELECT * FROM t", "error: circular reference: t");

@@ -142,6 +142,11 @@ pub const Binder = struct {
         for (sources, 0..) |source, position| {
             if (table) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, source.alias)) continue;
             if (!source.has_rowid) continue;
+            // UPSERT の excluded のように列が全て隠れている表は、修飾なしでは指せない
+            const is_reachable = table != null or for (source.columns) |column| {
+                if (!column.is_hidden) break true;
+            } else false;
+            if (!is_reachable) continue;
             if (found != null) return self.ctx.fail("ambiguous column name: {s}", .{name});
             found = .{ .source_position = position, .index = rowid_column };
         }

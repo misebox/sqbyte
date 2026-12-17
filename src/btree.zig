@@ -1040,11 +1040,11 @@ pub const Cursor = struct {
     /// 現在の行の内容を同じ rowid のまま置き換える
     pub fn replaceRow(self: *Cursor, rowid: i64, bytes: []const u8) Error!void {
         const page = self.top();
+        // 書き込み可能にするとセルが動くことがあるので、先に済ませてから読む
+        try makeWritable(self.pager, page);
         const old = (try cellAt(self.pager, page, self.topIndex().*)).payload;
         if (old.overflow == 0 and old.total == bytes.len) {
-            try makeWritable(self.pager, page);
-            const current = (try cellAt(self.pager, page, self.topIndex().*)).payload;
-            @memcpy(@constCast(current.local), bytes);
+            @memcpy(@constCast(old.local), bytes);
             return;
         }
         if (old.overflow != 0) try freeOverflow(self.pager, old.overflow);

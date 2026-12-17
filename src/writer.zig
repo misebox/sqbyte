@@ -275,8 +275,10 @@ pub const TableWriter = struct {
 
     pub fn currentRow(self: *TableWriter) Error!Row {
         const arena = self.ctx.arena();
-        const rowid = if (self.table.clustered == null) try self.cursor.rowidOfCurrent() else 0;
-        const payload = try self.cursor.payload();
+        var cell: btree.Cell = undefined;
+        try self.cursor.readCell(&cell);
+        const rowid = if (self.table.clustered == null) cell.rowid else 0;
+        const payload = cell.payload;
         const bytes = try arena.alloc(u8, payload.total);
         try btree.readPayload(&self.ctx.db.pager, payload, bytes);
         var fields = record.FieldIterator.init(bytes) orelse return error.Corrupt;
@@ -297,6 +299,7 @@ pub const TableWriter = struct {
     }
 
     fn computeGenerated(self: *TableWriter, row: Row, wanted: enum { all, unstored }) Error!void {
+        if (self.generated.items.len == 0) return;
         self.ctx.is_deterministic = true;
         defer self.ctx.is_deterministic = false;
         for (self.generated.items) |item| {

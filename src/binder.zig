@@ -714,17 +714,35 @@ pub const Binder = struct {
         var current = if (item.is_qualified) null else self.ctes;
         while (current) |ctes| : (current = ctes.parent) {
             if (ctes.recursion) |recursion| if (std.ascii.eqlIgnoreCase(recursion.name, item.name)) {
+                try self.checkIndexHint(null, item.indexed_by);
                 const source = try self.arena.create(Source);
                 source.* = .{ .ctx = self.ctx, .alias = alias, .columns = try self.arena.dupe(ColumnInfo, recursion.columns), .scan = .{ .rows = .{ .shared = recursion.rows } } };
                 return source;
             };
             for (ctes.tables) |*table| {
-                if (std.ascii.eqlIgnoreCase(table.name, item.name)) return self.querySource(try self.compileCte(ctes, table), alias);
+                if (!std.ascii.eqlIgnoreCase(table.name, item.name)) continue;
+                try self.checkIndexHint(null, item.indexed_by);
+                return self.querySource(try self.compileCte(ctes, table), alias);
             }
         }
-        if (self.schema.findTable(item.name)) |table| return self.tableSource(table, alias);
-        if (self.schema.findView(item.name)) |view| return self.querySource(try self.compileView(view), alias);
+        if (self.schema.findTable(item.name)) |table| {
+            try self.checkIndexHint(table, item.indexed_by);
+            return self.tableSource(table, alias);
+        }
+        if (self.schema.findView(item.name)) |view| {
+            try self.checkIndexHint(null, item.indexed_by);
+            return self.querySource(try self.compileView(view), alias);
+        }
         return self.ctx.fail("no such table: {s}", .{item.name});
+    }
+
+    /// INDEXED BY の名前が table のインデックスかを確かめる。表でないものにはインデックスがない
+    pub fn checkIndexHint(self: *Binder, table: ?*const schema.Table, indexed_by: ?[]const u8) Error!void {
+        const name = indexed_by orelse return;
+        if (table) |known| for (known.indexes) |index| {
+            if (std.ascii.eqlIgnoreCase(index.name, name)) return;
+        };
+        return self.ctx.fail("no such index: {s}", .{name});
     }
 
     pub fn compileView(self: *Binder, view: *schema.View) Error!*Query {

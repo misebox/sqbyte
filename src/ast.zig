@@ -169,6 +169,8 @@ pub const FromItem = struct {
     args: ?[]*Expr = null,
     select: ?*Select = null,
     alias: ?[]const u8 = null,
+    /// INDEXED BY の名前。存在を確かめるだけで、実行計画には使わない
+    indexed_by: ?[]const u8 = null,
     join: JoinKind = .inner,
     is_natural: bool = false,
     on: ?*Expr = null,
@@ -253,6 +255,7 @@ pub const Update = struct {
     with: ?*With = null,
     table: []const u8,
     alias: ?[]const u8 = null,
+    indexed_by: ?[]const u8 = null,
     assignments: []Assignment,
     from: []FromItem,
     where: ?*Expr,
@@ -264,6 +267,7 @@ pub const Delete = struct {
     with: ?*With = null,
     table: []const u8,
     alias: ?[]const u8 = null,
+    indexed_by: ?[]const u8 = null,
     where: ?*Expr,
     returning: []ResultColumn,
 };

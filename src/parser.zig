@@ -762,6 +762,9 @@ pub const Parser = struct {
         while (true) {
             const table_name = try self.name();
             try self.mention(.common_table);
+            for (tables.items) |table| {
+                if (std.ascii.eqlIgnoreCase(table.name, table_name)) return self.fail("duplicate WITH table name: {s}", .{table_name});
+            }
             const columns: []const []const u8 = if (self.at(.left_paren)) try self.parenthesizedNames() else &.{};
             try self.expect(.AS);
             _ = self.accept(.NOT);
@@ -850,6 +853,14 @@ pub const Parser = struct {
             try terms.append(self.arena, term);
             if (!self.accept(.comma)) return terms.items;
         }
+    }
+
+    /// キーの列の向きを読み、降順なら true。キーには NULLS FIRST / LAST を指定できない
+    fn keyDirection(self: *Parser) Error!bool {
+        const is_descending = self.accept(.DESC);
+        if (!is_descending) _ = self.accept(.ASC);
+        if (self.accept(.NULLS)) return self.fail("unsupported use of NULLS {s}", .{if (self.at(.FIRST)) "FIRST" else "LAST"});
+        return is_descending;
     }
 
     fn selectCore(self: *Parser) Error!ast.SelectCore {
@@ -961,21 +972,31 @@ pub const Parser = struct {
     fn joinOperator(self: *Parser) Error!?Join {
         if (self.accept(.comma)) return .{};
         var join: Join = .{};
-        var has_keyword = false;
-        while (self.token.tag.isJoinKeyword()) {
+        const start = self.token.start;
+        var word_count: usize = 0;
+        var is_inner = false;
+        var is_outer = false;
+        var is_unknown = false;
+        // SQLite と同じく、種類は 3 語まで。2 語目からは知らない語も種類の一部として読み、まとめてエラーにする
+        while (word_count < 3 and (self.token.tag.isJoinKeyword() or (word_count > 0 and self.at(.identifier)))) : (word_count += 1) {
             switch (self.token.tag) {
                 .NATURAL => join.is_natural = true,
                 .LEFT => join.kind = if (join.kind.keepsRight()) .full else .left,
                 .RIGHT => join.kind = if (join.kind.keepsLeft()) .full else .right,
                 .FULL => join.kind = .full,
                 .CROSS => join.kind = .cross,
-                else => {},
+                .INNER => is_inner = true,
+                .OUTER => is_outer = true,
+                else => is_unknown = true,
             }
-            has_keyword = true;
             self.advance();
         }
-        if (self.accept(.JOIN)) return join;
-        return if (has_keyword) self.syntaxError() else null;
+        if (!self.at(.JOIN)) return if (word_count > 0) self.syntaxError() else null;
+        const has_side = join.kind != .inner and join.kind != .cross;
+        if (is_unknown or (is_inner and (is_outer or has_side)) or (is_outer and !has_side))
+            return self.fail("unknown join type: {s}", .{self.textSince(start)});
+        self.advance();
+        return join;
     }
 
     fn fromItem(self: *Parser) Error!ast.FromItem {
@@ -1009,23 +1030,27 @@ pub const Parser = struct {
                 try self.expect(.right_paren);
             }
         }
-        item.alias = try self.optionalAliasOrIndexHint();
+        const suffix = try self.optionalAliasOrIndexHint();
+        item.alias = suffix.alias;
+        item.indexed_by = suffix.indexed_by;
         return item;
     }
 
-    fn optionalAliasOrIndexHint(self: *Parser) Error!?[]const u8 {
+    const AliasAndHint = struct { alias: ?[]const u8, indexed_by: ?[]const u8 = null };
+
+    fn optionalAliasOrIndexHint(self: *Parser) Error!AliasAndHint {
         const is_hint = self.at(.INDEXED) and self.peekAfter() == .BY;
-        const alias = if (is_hint) null else try self.optionalAlias();
-        if (alias != null) try self.mention(.alias);
+        var result: AliasAndHint = .{ .alias = if (is_hint) null else try self.optionalAlias() };
+        if (result.alias != null) try self.mention(.alias);
         if (self.at(.INDEXED) and self.peekAfter() == .BY) {
             self.advance();
             self.advance();
-            _ = try self.name();
+            result.indexed_by = try self.name();
         } else if (self.at(.NOT) and self.peekAfter() == .INDEXED) {
             self.advance();
             self.advance();
         }
-        return alias;
+        return result;
     }
 
     // ---- 変更文 ----
@@ -1088,6 +1113,11 @@ pub const Parser = struct {
             var upsert: ast.Upsert = .{ .target = &.{}, .target_where = null, .assignments = null, .where = null };
             if (self.accept(.left_paren)) {
                 upsert.target = try self.orderTerms();
+                for (upsert.target) |term| switch (term.nulls) {
+                    .default => {},
+                    .first => return self.fail("unsupported use of NULLS FIRST", .{}),
+                    .last => return self.fail("unsupported use of NULLS LAST", .{}),
+                };
                 try self.expect(.right_paren);
                 if (self.accept(.WHERE)) upsert.target_where = try self.expression();
             }
@@ -1121,13 +1151,14 @@ pub const Parser = struct {
         self.advance();
         const on_conflict = try self.orConflict();
         const table = try self.tableName(.target);
-        const alias = if (self.at(.SET)) null else try self.optionalAliasOrIndexHint();
+        const suffix: AliasAndHint = if (self.at(.SET)) .{ .alias = null } else try self.optionalAliasOrIndexHint();
         try self.expect(.SET);
         const assignments = try self.assignmentList();
         return .{ .update = .{
             .with = with,
             .table = table,
-            .alias = alias,
+            .alias = suffix.alias,
+            .indexed_by = suffix.indexed_by,
             .assignments = assignments,
             .from = if (self.accept(.FROM)) try self.fromClause() else &.{},
             .where = if (self.accept(.WHERE)) try self.expression() else null,
@@ -1140,10 +1171,12 @@ pub const Parser = struct {
         self.advance();
         try self.expect(.FROM);
         const table = try self.tableName(.target);
+        const suffix = try self.optionalAliasOrIndexHint();
         return .{ .delete = .{
             .with = with,
             .table = table,
-            .alias = try self.optionalAliasOrIndexHint(),
+            .alias = suffix.alias,
+            .indexed_by = suffix.indexed_by,
             .where = if (self.accept(.WHERE)) try self.expression() else null,
             .returning = try self.returningClause(),
         } };
@@ -1297,8 +1330,7 @@ pub const Parser = struct {
                     try self.expect(.KEY);
                     if (builder.has_primary_key) return self.fail("table \"{s}\" has more than one primary key", .{table_name});
                     builder.has_primary_key = true;
-                    const is_descending = self.accept(.DESC);
-                    if (!is_descending) _ = self.accept(.ASC);
+                    const is_descending = try self.keyDirection();
                     const conflict = try self.onConflict();
                     if (self.accept(.AUTOINCREMENT)) {
                         if (!std.ascii.eqlIgnoreCase(column.type_name, "INTEGER"))
@@ -1331,7 +1363,10 @@ pub const Parser = struct {
                 .CHECK => try builder.checks.append(self.arena, try self.checkConstraint(constraint_name)),
                 .REFERENCES => {
                     const columns = try self.arena.dupe([]const u8, &.{column_name});
-                    try builder.foreign_keys.append(self.arena, try self.references(columns));
+                    const key = try self.references(columns);
+                    if (key.parent_columns.len > 1)
+                        return self.fail("foreign key on {s} should reference only one column of table {s}", .{ column_name, key.parent });
+                    try builder.foreign_keys.append(self.arena, key);
                 },
                 .GENERATED, .AS => column.generated = try self.generatedValue(column_name),
                 else => break,
@@ -1443,8 +1478,7 @@ pub const Parser = struct {
                 while (true) {
                     var column: ast.KeyColumn = .{ .name = try self.name() };
                     if (self.accept(.COLLATE)) column.collation = try self.collationName();
-                    column.is_descending = self.accept(.DESC);
-                    if (!column.is_descending) _ = self.accept(.ASC);
+                    column.is_descending = try self.keyDirection();
                     try key.append(self.arena, column);
                     if (self.accept(.AUTOINCREMENT)) builder.is_autoincrement = true;
                     if (!self.accept(.comma)) break;
@@ -1458,7 +1492,10 @@ pub const Parser = struct {
                 try self.expect(.KEY);
                 const columns = try self.parenthesizedNames();
                 if (!self.at(.REFERENCES)) return self.syntaxError();
-                try builder.foreign_keys.append(self.arena, try self.references(columns));
+                const key = try self.references(columns);
+                if (key.parent_columns.len != 0 and key.parent_columns.len != columns.len)
+                    return self.fail("number of columns in foreign key does not match the number of columns in the referenced table", .{});
+                try builder.foreign_keys.append(self.arena, key);
             },
             else => return self.syntaxError(),
         }
@@ -1482,8 +1519,7 @@ pub const Parser = struct {
                 if (collation == null) collation = expr.collate.collation;
                 expr = expr.collate.operand;
             }
-            const is_descending = self.accept(.DESC);
-            if (!is_descending) _ = self.accept(.ASC);
+            const is_descending = try self.keyDirection();
             try columns.append(self.arena, .{
                 .name = switch (expr.*) {
                     .name => |column| if (column.table == null) column.column else null,

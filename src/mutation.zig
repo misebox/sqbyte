@@ -306,6 +306,7 @@ pub const Mutation = struct {
 
     fn compileUpdate(binder: *Binder, definition: *ast.Update) Error!*Mutation {
         const self = try create(binder, .update, definition.table, definition.alias, definition.assignments);
+        try binder.checkIndexHint(if (self.is_view) null else self.writer.table, definition.indexed_by);
         self.conflict = definition.on_conflict;
         self.takes_values_from_source = definition.from.len > 0 or self.is_view;
         const saved = binder.scope;
@@ -327,6 +328,7 @@ pub const Mutation = struct {
 
     fn compileDelete(binder: *Binder, definition: *ast.Delete) Error!*Mutation {
         const self = try create(binder, .delete, definition.table, definition.alias, &.{});
+        try binder.checkIndexHint(if (self.is_view) null else self.writer.table, definition.indexed_by);
         const saved = binder.scope;
         defer binder.scope = saved;
         var target = try self.openTargetQuery(binder, definition.alias, &.{});

@@ -183,6 +183,26 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "SQLite が拒否する定義と問い合わせ" {
+    const setup = "CREATE TABLE t(a, b); CREATE TABLE u(a, c); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT * FROM t;";
+    try expectFresh(setup ++ "WITH q AS (SELECT 1), Q AS (SELECT 2) SELECT * FROM q", "error: duplicate WITH table name: Q");
+    try expectFresh(setup ++ "SELECT * FROM t INNER OUTER JOIN u", "error: unknown join type: INNER OUTER");
+    try expectFresh(setup ++ "SELECT * FROM t LEFT BOGUS JOIN u", "error: unknown join type: LEFT BOGUS");
+    try expectFresh(setup ++ "SELECT * FROM t OUTER JOIN u", "error: unknown join type: OUTER");
+    try expectFresh(setup ++ "INSERT INTO t VALUES(1, 2); SELECT count(*) FROM t NATURAL LEFT OUTER JOIN u", "1");
+    try expectFresh(setup ++ "SELECT * FROM t INDEXED BY i WHERE a = 1; SELECT * FROM t INDEXED BY j", "error: no such index: j");
+    try expectFresh(setup ++ "SELECT * FROM v INDEXED BY i", "error: no such index: i");
+    try expectFresh(setup ++ "DELETE FROM t INDEXED BY j", "error: no such index: j");
+    try expectFresh(setup ++ "CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES t(a))", "error: number of columns in foreign key does not match the number of columns in the referenced table");
+    try expectFresh(setup ++ "CREATE TABLE c(x REFERENCES t(a, b))", "error: foreign key on x should reference only one column of table t");
+    try expectFresh(setup ++ "CREATE TABLE c(x, FOREIGN KEY(z) REFERENCES t(a))", "error: unknown column \"z\" in foreign key definition");
+    try expectFresh(setup ++ "CREATE TABLE sqlite_master(x)", "error: object name reserved for internal use: sqlite_master");
+    try expectFresh(setup ++ "CREATE INDEX j ON t(b DESC NULLS LAST)", "error: unsupported use of NULLS LAST");
+    try expectFresh(setup ++ "CREATE TABLE s(x INT) STRICT; ALTER TABLE s ADD COLUMN y VARCHAR", "error: error in table s after add column: unknown datatype for s.y: \"VARCHAR\"");
+    try expectFresh(setup ++ "ALTER TABLE t DROP COLUMN a", "error: error in index i after drop column: no such column: a");
+    try expectFresh(setup ++ "CREATE TABLE c(x, y REFERENCES t(a)); ALTER TABLE c DROP COLUMN y", "error: error in table c after drop column: unknown column \"y\" in foreign key definition");
+}
+
 test "表の名前を変えると、ほかの定義の中の参照も変わる" {
     const setup =
         \\CREATE TABLE t(a PRIMARY KEY, b, CHECK(t.a != t.b)); CREATE TABLE c(x REFERENCES t(a)); CREATE TABLE log(n);

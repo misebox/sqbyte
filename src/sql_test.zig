@@ -195,6 +195,12 @@ test "集約の引数を ORDER BY の順に渡す" {
     try expectFresh(setup ++ "SELECT group_concat(a ORDER BY count(*)) FROM t", "error: misuse of aggregate function count()");
 }
 
+test "json_group_array の DISTINCT は JSON にする前の値を比べる" {
+    if (!@import("build_options").json) return error.SkipZigTest;
+    const setup = "CREATE TABLE n(v); INSERT INTO n VALUES(1),(1.0),('1'),(2),(2.0),(NULL),(1);";
+    try expectFresh(setup ++ "SELECT json_group_array(DISTINCT v), json_group_array(DISTINCT v ORDER BY v) FROM n", "[1,\"1\",2,null]|[null,1,2.0,\"1\"]");
+}
+
 test "SQLite が拒否する定義と問い合わせ" {
     const setup = "CREATE TABLE t(a, b); CREATE TABLE u(a, c); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT * FROM t;";
     try expectFresh(setup ++ "WITH q AS (SELECT 1), Q AS (SELECT 2) SELECT * FROM q", "error: duplicate WITH table name: Q");

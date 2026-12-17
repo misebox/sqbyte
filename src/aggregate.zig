@@ -97,7 +97,10 @@ pub const State = struct {
             if (args[0] == .null and kind != .json_group_array) return false;
             const extra = try self.extraState(arena);
             extra.seen.context.collations = @as(*const [1]value_module.Collation, &call.collation);
-            const entry = try extra.seen.getOrPut(arena, args);
+            var plain: [1]Value = undefined;
+            if (call.distinct_by) |expr| try eval.evalInto(ctx, expr, &plain[0]);
+            const compared: []const Value = if (call.distinct_by != null) &plain else args;
+            const entry = try extra.seen.getOrPut(arena, compared);
             if (entry.found_existing) {
                 // SQLite と同じく、引数そのもので並べるときは、等しい値のうち最後のものを残す
                 if (call.orders_by_argument) {
@@ -106,7 +109,7 @@ pub const State = struct {
                 }
                 return false;
             }
-            entry.key_ptr.* = try rowmap.dupeRow(arena, args);
+            entry.key_ptr.* = try rowmap.dupeRow(arena, compared);
             entry.value_ptr.* = @intCast(extra.ordered.items.len);
         }
         if (call.order_by.len > 0) {

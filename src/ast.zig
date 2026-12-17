@@ -88,6 +88,8 @@ pub const Call = struct {
     args: []*Expr,
     is_star: bool = false,
     is_distinct: bool = false,
+    /// DISTINCT で比べる式。引数を JSON を返す式に包んだときの、包む前の式
+    distinct_by: ?*Expr = null,
     /// 集約に引数を渡す順序
     order_by: []OrderTerm = &.{},
     /// DISTINCT の引数と同じ式だけで並べるか

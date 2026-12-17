@@ -180,7 +180,28 @@ test "ALTER TABLE と AUTOINCREMENT" {
         \\INSERT INTO t(a) VALUES('x'), ('y'); DELETE FROM t WHERE id = 2; INSERT INTO t(a) VALUES('z');
         \\ALTER TABLE t ADD COLUMN c DEFAULT 4; ALTER TABLE t RENAME COLUMN a TO w; ALTER TABLE t DROP COLUMN b; ALTER TABLE t RENAME TO u;
         \\SELECT * FROM u WHERE w > 'x'; SELECT sql FROM sqlite_master WHERE name = 'i'; PRAGMA integrity_check;
-    , "3|z|4\nCREATE INDEX i ON u(w)\nok");
+    , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
+}
+
+test "表の名前を変えると、ほかの定義の中の参照も変わる" {
+    const setup =
+        \\CREATE TABLE t(a PRIMARY KEY, b, CHECK(t.a != t.b)); CREATE TABLE c(x REFERENCES t(a)); CREATE TABLE log(n);
+        \\CREATE VIEW v AS SELECT t.b, z.a FROM t, main.t AS z WHERE t.a IN (SELECT a FROM t);
+        \\CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log SELECT count(*) FROM t; UPDATE t SET b = t.b + 1 WHERE a = new.a; END;
+        \\ALTER TABLE t RENAME TO "new t";
+    ;
+    try expectFresh(setup ++ "INSERT INTO \"new t\" VALUES(1, 5); INSERT INTO c VALUES(1); SELECT * FROM v; SELECT n FROM log", "6|1\n1");
+    try expectFresh(setup ++ "SELECT sql FROM sqlite_schema WHERE type IN ('table', 'view') AND name <> 'log'",
+        \\CREATE TABLE "new t"(a PRIMARY KEY, b, CHECK("new t".a != "new t".b))
+        \\CREATE TABLE c(x REFERENCES "new t"(a))
+        \\CREATE VIEW v AS SELECT "new t".b, z.a FROM "new t", main."new t" AS z WHERE "new t".a IN (SELECT a FROM "new t")
+    );
+    // CTE と別名は、同じ名前の表を隠す
+    try expectFresh(
+        \\CREATE TABLE t(a); CREATE TABLE u(a);
+        \\CREATE VIEW v AS WITH t AS (SELECT 1 AS a) SELECT a FROM t; CREATE VIEW w AS SELECT t.a FROM u AS t;
+        \\ALTER TABLE t RENAME TO t2; SELECT sql FROM sqlite_schema WHERE type = 'view'
+    , "CREATE VIEW v AS WITH t AS (SELECT 1 AS a) SELECT a FROM t\nCREATE VIEW w AS SELECT t.a FROM u AS t");
 }
 
 test "トランザクション" {

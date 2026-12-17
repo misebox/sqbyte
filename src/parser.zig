@@ -23,6 +23,27 @@ pub const Parameters = struct {
     }
 };
 
+/// 定義の SQL の中で、表を指す名前か、それを隠す名前がある位置。
+/// ALTER TABLE ... RENAME TO が、名前を解決せずに SQL を書き換えるために使う
+pub const TableMention = struct {
+    start: u32,
+    end: u32,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// 作る表、書き込む表、トリガーやインデックスの対象。CTE や別名では隠れない
+        target,
+        /// FROM と IN の表。同じ名前の CTE があれば、そちらを指す
+        source,
+        /// REFERENCES の親
+        parent,
+        /// `t.c` の `t`。同じ名前の別名があれば、そちらを指す
+        qualifier,
+        alias,
+        common_table,
+    };
+};
+
 const max_expression_depth = 400;
 
 pub const Parser = struct {
@@ -35,6 +56,8 @@ pub const Parser = struct {
     depth: u32 = 0,
     parameters: *Parameters,
     error_message: []const u8 = "",
+    /// null でなければ、表を指す名前の位置を書かれた順に記録する
+    mentions: ?*std.ArrayList(TableMention) = null,
 
     pub fn init(arena: Allocator, sql: []const u8, parameters: *Parameters) Parser {
         return .{ .arena = arena, .sql = sql, .token = tokenizer.nextToken(sql, 0), .parameters = parameters };
@@ -118,6 +141,18 @@ pub const Parser = struct {
         self.name_start = self.token.start;
         self.advance();
         return if (is_quoted) self.unquote(raw) else raw;
+    }
+
+    /// 直前に読んだ名前を記録する
+    fn mention(self: *Parser, kind: TableMention.Kind) Error!void {
+        const mentions = self.mentions orelse return;
+        try mentions.append(self.arena, .{ .start = self.name_start, .end = self.previous_end, .kind = kind });
+    }
+
+    fn tableName(self: *Parser, kind: TableMention.Kind) Error![]const u8 {
+        const table = try self.objectName();
+        try self.mention(kind);
+        return table;
     }
 
     /// `main.t` の `main` は読み飛ばす
@@ -270,7 +305,7 @@ pub const Parser = struct {
 
     fn inExpression(self: *Parser, left: *Expr, is_negated: bool) Error!*Expr {
         if (!self.at(.left_paren)) {
-            const table = try self.objectName();
+            const table = try self.tableName(.source);
             const subquery = try self.subqueryOf(try self.selectAllFrom(table));
             return self.create(.{ .in_select = .{ .operand = left, .subquery = subquery, .is_negated = is_negated } });
         }
@@ -458,9 +493,17 @@ pub const Parser = struct {
         const is_quoted = self.at(.quoted_identifier);
         const first = try self.name();
         if (self.at(.left_paren) and !is_quoted) return self.callExpression(first);
-        if (!self.accept(.dot)) return self.create(.{ .name = .{ .table = null, .column = first, .is_quoted = is_quoted } });
+        if (!self.at(.dot)) return self.create(.{ .name = .{ .table = null, .column = first, .is_quoted = is_quoted } });
+        // `t.c` か `main.t.c` かは次の名前まで分からないので、両方の位置を覚えておく
+        const first_mention: TableMention = .{ .start = self.name_start, .end = self.previous_end, .kind = .qualifier };
+        self.advance();
         const second = try self.name();
-        if (!self.accept(.dot)) return self.create(.{ .name = .{ .table = first, .column = second, .is_quoted = false } });
+        if (!self.at(.dot)) {
+            if (self.mentions) |mentions| try mentions.append(self.arena, first_mention);
+            return self.create(.{ .name = .{ .table = first, .column = second, .is_quoted = false } });
+        }
+        try self.mention(.qualifier);
+        self.advance();
         return self.create(.{ .name = .{ .table = second, .column = try self.name(), .is_quoted = false } });
     }
 
@@ -718,6 +761,7 @@ pub const Parser = struct {
         var tables: std.ArrayList(ast.CommonTable) = .empty;
         while (true) {
             const table_name = try self.name();
+            try self.mention(.common_table);
             const columns: []const []const u8 = if (self.at(.left_paren)) try self.parenthesizedNames() else &.{};
             try self.expect(.AS);
             _ = self.accept(.NOT);
@@ -853,7 +897,9 @@ pub const Parser = struct {
         if (self.atName() and self.peekAfter() == .dot) {
             const saved = self.*;
             const table = try self.name();
+            const table_mention: TableMention = .{ .start = self.name_start, .end = self.previous_end, .kind = .qualifier };
             self.advance();
+            if (self.at(.star)) if (self.mentions) |mentions| try mentions.append(self.arena, table_mention);
             if (self.accept(.star)) return .{ .expr = try self.create(.{ .literal = .null }), .star = .table, .star_table = table };
             self.* = saved;
         }
@@ -943,7 +989,10 @@ pub const Parser = struct {
                 if (from.len == 1) {
                     try self.expect(.right_paren);
                     item = from[0];
-                    if (try self.optionalAlias()) |alias| item.alias = alias;
+                    if (try self.optionalAlias()) |alias| {
+                        item.alias = alias;
+                        try self.mention(.alias);
+                    }
                     return item;
                 }
                 item.select = try self.selectAllFrom("");
@@ -954,7 +1003,7 @@ pub const Parser = struct {
             try self.expect(.right_paren);
         } else {
             item.is_qualified = self.peekAfter() == .dot;
-            item.name = try self.objectName();
+            item.name = try self.tableName(.source);
             if (self.accept(.left_paren)) {
                 item.args = if (self.at(.right_paren)) &.{} else try self.expressionList();
                 try self.expect(.right_paren);
@@ -967,6 +1016,7 @@ pub const Parser = struct {
     fn optionalAliasOrIndexHint(self: *Parser) Error!?[]const u8 {
         const is_hint = self.at(.INDEXED) and self.peekAfter() == .BY;
         const alias = if (is_hint) null else try self.optionalAlias();
+        if (alias != null) try self.mention(.alias);
         if (self.at(.INDEXED) and self.peekAfter() == .BY) {
             self.advance();
             self.advance();
@@ -1008,8 +1058,9 @@ pub const Parser = struct {
         self.advance();
         const on_conflict = if (is_replace) .replace else try self.orConflict();
         try self.expect(.INTO);
-        const table = try self.objectName();
+        const table = try self.tableName(.target);
         const alias = if (self.accept(.AS)) try self.name() else null;
+        if (alias != null) try self.mention(.alias);
         const columns: []const []const u8 = if (self.at(.left_paren)) try self.parenthesizedNames() else &.{};
         var source: ?*ast.Select = null;
         if (self.accept(.DEFAULT)) {
@@ -1069,7 +1120,7 @@ pub const Parser = struct {
     fn update(self: *Parser, with: ?*ast.With) Error!ast.Statement {
         self.advance();
         const on_conflict = try self.orConflict();
-        const table = try self.objectName();
+        const table = try self.tableName(.target);
         const alias = if (self.at(.SET)) null else try self.optionalAliasOrIndexHint();
         try self.expect(.SET);
         const assignments = try self.assignmentList();
@@ -1088,7 +1139,7 @@ pub const Parser = struct {
     fn delete(self: *Parser, with: ?*ast.With) Error!ast.Statement {
         self.advance();
         try self.expect(.FROM);
-        const table = try self.objectName();
+        const table = try self.tableName(.target);
         return .{ .delete = .{
             .with = with,
             .table = table,
@@ -1149,7 +1200,7 @@ pub const Parser = struct {
 
     fn createTable(self: *Parser) Error!ast.CreateTable {
         const if_not_exists = try self.ifNotExists();
-        const table_name = try self.objectName();
+        const table_name = try self.tableName(.target);
         const name_start = self.name_start;
         var table: ast.CreateTable = .{
             .name = table_name,
@@ -1340,6 +1391,7 @@ pub const Parser = struct {
     fn references(self: *Parser, columns: []const []const u8) Error!ast.ForeignKey {
         self.advance();
         var key: ast.ForeignKey = .{ .columns = columns, .parent = try self.name(), .parent_columns = &.{} };
+        try self.mention(.parent);
         if (self.at(.left_paren)) key.parent_columns = try self.parenthesizedNames();
         while (true) {
             if (self.accept(.ON)) {
@@ -1418,6 +1470,7 @@ pub const Parser = struct {
         const name_start = self.name_start;
         try self.expect(.ON);
         const table = try self.name();
+        try self.mention(.target);
         try self.expect(.left_paren);
         var columns: std.ArrayList(ast.IndexedExpr) = .empty;
         while (true) {
@@ -1500,7 +1553,7 @@ pub const Parser = struct {
         self.advance();
         if (event == .update and self.accept(.OF)) update_columns = try self.nameList();
         try self.expect(.ON);
-        const table = try self.objectName();
+        const table = try self.tableName(.target);
         if (self.accept(.FOR)) {
             try self.expect(.EACH);
             try self.expect(.ROW);

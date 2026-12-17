@@ -120,6 +120,7 @@ const Editor = struct {
     /// 名前を使えるなら true。IF NOT EXISTS で何もしなくてよければ false
     fn claimName(self: *Editor, name: []const u8, kind: ast.ObjectKind, if_not_exists: bool) Error!bool {
         const known = self.db.schema;
+        if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) return self.ctx.fail("object name reserved for internal use: {s}", .{name});
         const holder: ?ast.ObjectKind = if (kind == .trigger)
             (if (known.findTrigger(name) != null) .trigger else null)
         else if (known.findTable(name) != null)
@@ -136,7 +137,6 @@ const Editor = struct {
             if (is_same_space) return self.ctx.fail("{s} {s} already exists", .{ @tagName(found), name });
             return self.ctx.fail("there is already {s} named {s}", .{ if (found == .index) "an index" else "a table", name });
         }
-        if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) return self.ctx.fail("object name reserved for internal use: {s}", .{name});
         return true;
     }
 
@@ -230,6 +230,7 @@ const Editor = struct {
                 if (unique.is_primary and found.generated != null) return self.ctx.fail("generated columns cannot be part of the PRIMARY KEY", .{});
             }
         }
+        if (unknownForeignKeyColumn(definition)) |name| return self.ctx.fail("unknown column \"{s}\" in foreign key definition", .{name});
         if (definition.is_strict) for (definition.columns) |column| try self.checkStrictColumn(definition.name, column);
         const pager = &self.db.pager;
         const root = try btree.createTree(pager, if (definition.is_without_rowid) .index else .table);
@@ -246,6 +247,16 @@ const Editor = struct {
         }
         // CHECK の式が正しいかを確かめる
         _ = try self.openWriter(self.db.schema.findTable(definition.name).?);
+    }
+
+    /// 外部キーの子の列のうち、表にない最初の列
+    fn unknownForeignKeyColumn(definition: *const ast.CreateTable) ?[]const u8 {
+        for (definition.foreign_keys) |key| for (key.columns) |name| {
+            for (definition.columns) |column| {
+                if (std.ascii.eqlIgnoreCase(column.name, name)) break;
+            } else return name;
+        };
+        return null;
     }
 
     fn checkStrictColumn(self: *Editor, table: []const u8, column: ast.ColumnDef) Error!void {
@@ -520,6 +531,10 @@ const Editor = struct {
         if (table.columnPosition(column.name) != null) return self.ctx.fail("duplicate column name: {s}", .{column.name});
         if (has_key) return self.ctx.fail("Cannot add a PRIMARY KEY or UNIQUE column", .{});
         const name = table.name;
+        if (table.is_strict) self.checkStrictColumn(name, column) catch |err| {
+            if (err != error.Sql) return err;
+            return self.ctx.fail("error in table {s} after add column: {s}", .{ name, try self.arena.dupe(u8, self.db.message.items) });
+        };
         const has_rows = try self.hasRows(table);
         if (column.generated) |generated| if (generated.is_stored and has_rows) return self.ctx.fail("cannot add a STORED column", .{});
         const default = if (column.default_text) |default_text| try schema.constantValue(self.arena, default_text, .blob) else Value.null;
@@ -553,13 +568,23 @@ const Editor = struct {
             for (unique.columns) |key| if (std.ascii.eqlIgnoreCase(key.name, name))
                 return self.ctx.fail("cannot drop {s} column: \"{s}\"", .{ if (unique.is_primary) "PRIMARY KEY" else "UNIQUE", name });
         }
+        // 列の名前だけのインデックスと外部キーは、列が消えてもスキーマの読み込みが通ってしまうので、ここで調べる
+        for (table.indexes) |index| for (index.columns) |column| {
+            if (column.column != null and column.column.? == position) return self.ctx.fail("error in index {s} after drop column: no such column: {s}", .{ index.name, name });
+        };
         const columns = definition.columns;
         // 前後どちらかのカンマも一緒に消す
         const start = if (position + 1 < columns.len) columns[position].start else columns[position - 1].end;
         const end = if (position + 1 < columns.len) columns[position + 1].start else columns[position].end;
         const name_of_table = table.name;
         const storage = table.columns[position].storage;
-        try self.replaceTableText(table, try std.mem.concat(self.arena, u8, &.{ table.text[0..start], table.text[end..] }));
+        const text = try std.mem.concat(self.arena, u8, &.{ table.text[0..start], table.text[end..] });
+        // 列に付いた REFERENCES は列と一緒に消える。残るのは表の制約として書いた外部キー
+        var parser = parser_module.Parser.init(self.arena, text, &self.parameters);
+        const remaining = (parser.statement() catch |err| return self.ctx.parseFailure(&parser, err)).create_table;
+        if (unknownForeignKeyColumn(&remaining)) |column|
+            return self.ctx.fail("error in table {s} after drop column: unknown column \"{s}\" in foreign key definition", .{ table.name, column });
+        try self.replaceTableText(table, text);
         const changed = self.db.schema.findTable(name_of_table) orelse return error.Corrupt;
         if (storage) |stored_position| try self.removeStoredColumn(changed, stored_position);
     }

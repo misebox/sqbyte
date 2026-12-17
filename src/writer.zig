@@ -495,7 +495,7 @@ pub const TableWriter = struct {
         switch (action) {
             .ignore => return .ignored,
             .replace => {
-                _ = try self.deleteRow(clash.identity, false);
+                _ = try self.deleteRow(clash.identity, false, false);
                 return .written;
             },
             else => {},
@@ -673,8 +673,16 @@ pub const TableWriter = struct {
         return true;
     }
 
-    /// 削除した行を返す。行がないか、トリガーが中止したら null
-    pub fn deleteRow(self: *TableWriter, identity: Identity, fires_triggers: bool) Error!?Row {
+    /// 削除した行を返す。行がないか、トリガーが中止したら null。
+    /// wants_row が false で、行の値を使う処理もない表では、値を読まずに削除して空の行を返す
+    pub fn deleteRow(self: *TableWriter, identity: Identity, fires_triggers: bool, wants_row: bool) Error!?Row {
+        const uses_values = wants_row or self.indexes.len > 0 or self.triggers.items.len > 0 or self.foreign_keys.is_active;
+        if (!uses_values) {
+            if (!try self.seek(identity)) return null;
+            try self.cursor.deleteCurrent();
+            if (fires_triggers) self.ctx.db.countChange();
+            return .{ .rowid = 0, .values = &.{} };
+        }
         const row = try self.load(identity) orelse return null;
         if (fires_triggers and self.triggers.has(.before, .delete)) {
             if (!try self.triggers.fire(.before, row, null)) return null;

@@ -406,7 +406,7 @@ pub const Mutation = struct {
                     continue;
                 }
                 const identity = self.writer.toIdentity(found[0..identity_len]);
-                if (self.event == .update) try self.updateOne(identity, found[identity_len..]) else if (try self.writer.deleteRow(identity, true)) |row| try self.addResult(row);
+                if (self.event == .update) try self.updateOne(identity, found[identity_len..]) else if (try self.writer.deleteRow(identity, true, self.returning.len > 0)) |row| try self.addResult(row);
             }
         }
         try self.writer.flushSequence();

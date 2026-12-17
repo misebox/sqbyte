@@ -386,13 +386,13 @@ pub const TableScan = struct {
     fn isWithinRange(self: *TableScan) Error!bool {
         const prefix = self.key[0..self.path.equalities.len];
         const payload = &self.index_row.cell.payload;
-        const edge = self.stop orelse return prefix.len == 0 or try self.index_cursor.comparePayload(payload, prefix) == .eq;
+        const edge = self.stop orelse return prefix.len == 0 or try self.index_cursor.compareCurrentTo(payload, prefix) == .eq;
         self.key[prefix.len] = edge.value;
-        const order = try self.index_cursor.comparePayload(payload, self.key);
+        const order = try self.index_cursor.compareCurrentTo(payload, self.key);
         if (order == .eq) return edge.is_inclusive;
         const is_before_stop = order == if (self.path.is_reverse) std.math.Order.gt else .lt;
         if (!is_before_stop or prefix.len == 0) return is_before_stop;
-        return try self.index_cursor.comparePayload(payload, prefix) == .eq;
+        return try self.index_cursor.compareCurrentTo(payload, prefix) == .eq;
     }
 
     fn currentRowid(self: *TableScan, ctx: *Context) Error!i64 {

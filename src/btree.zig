@@ -886,11 +886,18 @@ pub const Cursor = struct {
         if (!try self.openRoot()) return error.Corrupt;
         while (true) {
             const page = self.top();
+            const is_leaf = isLeaf(page);
+            // 二分探索の間は変わらない値。比較のたびにページのヘッダーから求め直さない
+            const data = page.data;
+            const pointers = data[pointerArray(page)..];
+            const record_offset: usize = if (is_leaf) 0 else 4;
             var low: usize = 0;
             var high: usize = cellCount(page);
             while (low < high) {
                 const middle = (low + high) / 2;
-                const is_before = switch (try self.compareAt(page, middle, key)) {
+                const offset = std.mem.readInt(u16, pointers[2 * middle ..][0..2], .big) + record_offset;
+                const order = self.compareSimple(data, offset, key) orelse try self.compareAt(page, middle, key);
+                const is_before = switch (order) {
                     .lt => true,
                     .gt => false,
                     .eq => bias == .after_equal,
@@ -898,26 +905,31 @@ pub const Cursor = struct {
                 if (is_before) low = middle + 1 else high = middle;
             }
             self.topIndex().* = low;
-            if (isLeaf(page)) return;
+            if (is_leaf) return;
             try self.pushPage(childOfCell(page, low));
         }
     }
 
-    fn compareAt(self: *Cursor, page: *const Page, index: usize, key: []const Value) Error!std.math.Order {
-        if (self.compareSimple(page, index, key)) |order| return order;
+    noinline fn compareAt(self: *Cursor, page: *const Page, index: usize, key: []const Value) Error!std.math.Order {
         const cell = try cellAt(self.pager, page, index);
         return self.comparePayload(&cell.payload, key);
     }
 
-    /// 短いセルの、整数と文字列だけのキーなら、セルを解析せずに順序を返す
-    inline fn compareSimple(self: *const Cursor, page: *const Page, index: usize, key: []const Value) ?std.math.Order {
+    /// data の offset から始まる短いレコードの、整数と文字列だけのキーなら、セルを解析せずに順序を返す
+    inline fn compareSimple(self: *const Cursor, data: []const u8, offset: usize, key: []const Value) ?std.math.Order {
         // 最小のページでもオーバーフローしない長さ
         const max_size = 100;
-        const offset = cellOffset(page, index) + @as(usize, if (isLeaf(page)) 0 else 4);
-        const size = page.data[offset];
+        const size = data[offset];
         // compareSimple は、レコードの後ろ 8 バイトまで読む
-        if (size > max_size or offset + 1 + size + 8 > page.data.len) return null;
-        return record.compareSimple(page.data[offset + 1 ..][0..size], key, self.keys);
+        if (size > max_size or offset + 1 + size + 8 > data.len) return null;
+        return record.compareSimple(data[offset + 1 ..][0..size], key, self.keys);
+    }
+
+    /// 現在の要素を key と比べる。found は現在の要素のペイロード
+    pub fn compareCurrentTo(self: *Cursor, found: *const Payload, key: []const Value) Error!std.math.Order {
+        const page = self.top();
+        const offset = cellOffset(page, self.indexes[self.depth - 1]) + @as(usize, if (isLeaf(page)) 0 else 4);
+        return self.compareSimple(page.data, offset, key) orelse self.comparePayload(found, key);
     }
 
     pub fn comparePayload(self: *Cursor, found: *const Payload, key: []const Value) Error!std.math.Order {

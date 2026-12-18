@@ -11,7 +11,7 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 | 動的ライブラリ (サイズ優先) | 数値目標なし | 494 KB (`strip -x` の後は 438 KB) | 911 KB (`-Os`) |
 | 速度 (18 種類のクエリの合計) | SQLite と同等以上 | 約 0.9 倍の時間 | `-O2` ビルド、キャッシュ 64 MB |
 | 速度 (全件の `UPDATE`) | SQLite の 2 倍以下 | 約 1.0 倍の時間 | `-O2` ビルド |
-| 起動、速度、メモリー、プランナー (`scripts/perf.py` の 46 項目) | SQLite より劣る項目がない | 11 項目が劣る (メモリー 8、プランナー 3) | `-O2` ビルド、キャッシュ 8 MB |
+| 起動、速度、メモリー、プランナー (`scripts/perf.py` の 46 項目) | SQLite より劣る項目がない | 10 項目が劣る (メモリー 7、プランナー 3) | `-O2` ビルド、キャッシュ 8 MB |
 | コード量 | 数値目標なし | 約 20,000 行 | 約 128,000 行 |
 | ファイル形式 | SQLite 3 と相互に読み書きできる | 達成 | - |
 
@@ -106,7 +106,7 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - 副問い合わせから外側の問い合わせの集約を参照する式
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
-- `DISTINCT`、`UNION`、`GROUP BY`、ウィンドウ関数、インデックスのない結合、再帰 CTE、`CREATE INDEX` で、行を一時ファイルに出すこと (全ての行をメモリーに置く)
+- `DISTINCT`、`UNION`、ウィンドウ関数、インデックスのない結合、再帰 CTE、`CREATE INDEX` で、行を一時ファイルに出すこと (全ての行をメモリーに置く)
 - `OR` の両側で別のインデックスを使うこと、`GLOB` と `LIKE` の前方一致でインデックスを使うこと、結合の順序の入れ替え
 - `VACUUM INTO`、`VACUUM` によるページサイズの変更
 - トリガーの入れ子は 100 段まで (SQLite は 1000 段)。`PRAGMA recursive_triggers = ON` での再帰も同じ

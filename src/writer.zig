@@ -138,6 +138,8 @@ pub const TableWriter = struct {
     sequence: ?Sequence = null,
     /// 末尾の次として割り当てた rowid。同じ rowid の行はないとわかっている
     fresh_rowid: ?i64 = null,
+    /// REPLACE で消した行の DELETE トリガーを実行したか。トリガーが表を変えうるので、制約を調べ直す
+    fired_replace_triggers: bool = false,
 
     const Check = struct { name: []const u8, expr: *Expr };
     const Generated = struct { position: usize, expr: *Expr };
@@ -477,6 +479,17 @@ pub const TableWriter = struct {
                 if (outcome != .written) return outcome;
             }
         }
+        if (!self.fired_replace_triggers) return .written;
+        self.fired_replace_triggers = false;
+        // トリガーが、更新する行を消したか、重複する行を足したかもしれない。残っていれば ABORT として扱う
+        if (replaced) |identity| if (!try self.seek(identity)) return self.ctx.constraint("constraint failed", .{});
+        if (own == .rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own))
+            return self.resolveClash(.{ .identity = own, .index = null }, .abort, &.{});
+        for (self.indexes, 0..) |*index, position| {
+            const found = try self.findClash(position, own, keys) orelse continue;
+            if (replaced) |identity| if (self.isSameRow(identity, found)) continue;
+            return self.resolveClash(.{ .identity = found, .index = index.index }, .abort, &.{});
+        }
         return .written;
     }
 
@@ -501,7 +514,12 @@ pub const TableWriter = struct {
         switch (action) {
             .ignore => return .ignored,
             .replace => {
-                _ = try self.deleteRow(clash.identity, false, false);
+                // SQLite と同じく、置き換えで消える行の DELETE トリガーは recursive_triggers のときだけ実行する。変更の件数には数えない
+                const fires_triggers = self.ctx.db.recursive_triggers and self.triggers.items.len > 0;
+                const changes = .{ self.ctx.db.changes, self.ctx.db.total_changes };
+                if (fires_triggers) self.fired_replace_triggers = true;
+                _ = try self.deleteRow(clash.identity, fires_triggers, false);
+                self.ctx.db.changes, self.ctx.db.total_changes = changes;
                 return .written;
             },
             else => {},

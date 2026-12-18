@@ -105,7 +105,8 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - 副問い合わせから外側の問い合わせの集約を参照する式
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
-- `PRAGMA recursive_triggers`、`VACUUM INTO`、`VACUUM` によるページサイズの変更
+- `VACUUM INTO`、`VACUUM` によるページサイズの変更
+- トリガーの入れ子は 100 段まで (SQLite は 1000 段)。`PRAGMA recursive_triggers = ON` での再帰も同じ
 
 ## 対象外
 

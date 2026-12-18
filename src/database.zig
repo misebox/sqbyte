@@ -54,6 +54,8 @@ pub const Database = struct {
     dropping_table: ?*const schema_module.Table = null,
     /// 次のコミットまで、全ての外部キーを遅延制約として扱う
     defers_foreign_keys: bool = false,
+    /// トリガーが自分自身を起動してよいか。REPLACE で消える行の DELETE トリガーも、これが真のときだけ実行する
+    recursive_triggers: bool = false,
     message: std.ArrayList(u8) = .empty,
     in_transaction: bool = false,
     /// BEGIN ではなく SAVEPOINT で始めたトランザクションか

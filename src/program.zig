@@ -16,6 +16,7 @@ const Error = os.Error;
 const Expr = ast.Expr;
 const Value = value_module.Value;
 
+/// SQLite の上限は 1000。1 段ごとにスタックを使うので、WASM や別スレッドの小さいスタックでもあふれない値にする
 const max_trigger_depth = 100;
 
 /// 実行できる形にした SELECT / INSERT / UPDATE / DELETE
@@ -162,7 +163,8 @@ pub const TriggerSet = struct {
         if (old) |row| self.old.scan.row.show(row.rowid, row.values);
         if (new) |row| self.new.scan.row.show(row.rowid, row.values);
         for (self.items) |*item| {
-            if (item.definition.timing != timing or item.definition.event != event or item.definition.is_running) continue;
+            if (item.definition.timing != timing or item.definition.event != event) continue;
+            if (item.definition.is_running and !self.ctx.db.recursive_triggers) continue;
             self.run(item, old != null, new != null) catch |err| {
                 if (err == error.Ignore) return false;
                 return err;
@@ -173,8 +175,9 @@ pub const TriggerSet = struct {
 
     fn run(self: *TriggerSet, item: *Trigger, has_old: bool, has_new: bool) Error!void {
         const ctx = self.ctx;
+        const was_running = item.definition.is_running;
         item.definition.is_running = true;
-        defer item.definition.is_running = false;
+        defer item.definition.is_running = was_running;
         if (item.actions == null) try self.compile(item, has_old, has_new);
         const nested = try Nested.enter(ctx, &.{});
         defer nested.leave();

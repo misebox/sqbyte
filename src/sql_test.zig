@@ -215,6 +215,18 @@ test "ALTER TABLE で制約を追加・削除する" {
     try expectFresh(setup ++ "ALTER TABLE t ALTER c SET NOT NULL", "error: constraint failed");
 }
 
+test "recursive_triggers で再帰と、REPLACE の DELETE トリガーが動く" {
+    const counter = "CREATE TABLE n(x); CREATE TRIGGER nt AFTER INSERT ON n WHEN new.x > 0 BEGIN INSERT INTO n VALUES(new.x - 1); END;";
+    try expectFresh(counter ++ "INSERT INTO n VALUES(5); SELECT count(*) FROM n", "2");
+    try expectFresh("PRAGMA recursive_triggers = ON;" ++ counter ++ "INSERT INTO n VALUES(5); SELECT count(*) FROM n", "6");
+    const replaced = "CREATE TABLE r(a INTEGER PRIMARY KEY, b UNIQUE); CREATE TABLE log(m); CREATE TRIGGER rd AFTER DELETE ON r BEGIN INSERT INTO log VALUES(old.a); END;" ++
+        "INSERT INTO r VALUES(1, 'x'), (2, 'y'); REPLACE INTO r VALUES(1, 'y'); SELECT changes(), count(*) FROM r, log";
+    try expectFresh(replaced, "1|0");
+    try expectFresh("PRAGMA recursive_triggers = ON;" ++ replaced, "1|2");
+    try expectFresh("PRAGMA recursive_triggers = ON; CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE); CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO t VALUES(old.a, 'kept'); END;" ++
+        "INSERT INTO t VALUES(1, 'x'); REPLACE INTO t VALUES(1, 'new')", "error: UNIQUE constraint failed: t.a");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

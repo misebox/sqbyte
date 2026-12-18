@@ -709,6 +709,18 @@ test "副問い合わせの列は、UNION の式が REAL の列と数値だけ�
     , "real,real,real,real\nreal,real\ninteger,integer,text\ninteger");
 }
 
+test "UNION は、全ての SELECT がインデックスの順に読めるなら、並べ替えずに併合する" {
+    // 等しい行は、最も右の SELECT の行を返す
+    try expectFresh(
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE NOCASE); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b);
+        \\INSERT INTO t VALUES(1, 3.0, 'x'), (2, 'k', 'X'), (3, NULL, 'y'), (5, 2, NULL), (9, 9, 'Z');
+        \\SELECT group_concat(typeof(a) || ':' || ifnull(a, '')) FROM (SELECT a FROM t UNION SELECT id FROM t);
+        \\SELECT group_concat(typeof(a)) FROM (SELECT id AS a FROM t UNION SELECT a FROM t);
+        \\SELECT group_concat(a) FROM (SELECT a FROM t WHERE a > 2 UNION SELECT id FROM t ORDER BY 1 DESC LIMIT 3 OFFSET 1);
+        \\SELECT group_concat(ifnull(b, '-')) FROM (SELECT b FROM t UNION SELECT b FROM t WHERE id > 1);
+    , "null:,integer:1,integer:2,integer:3,integer:5,integer:9,text:k\nnull,integer,integer,real,integer,integer,text\n9,5,3\n-,X,y,Z");
+}
+
 test "バイト列への保存と読み込み" {
     const source = try Database.open(testing.allocator, ":memory:", .{});
     defer source.close();

@@ -1044,7 +1044,10 @@ pub const Binder = struct {
                 collation.* = own.collation;
             }
         }
-        if (select.cores.len > 1) query.sort_keys = try self.compoundSortKeys(query, select, core_columns);
+        if (select.cores.len > 1) {
+            query.sort_keys = try self.compoundSortKeys(query, select, core_columns);
+            try planner.orderUnion(self.arena, query);
+        }
         const saved_scope = self.scope;
         defer self.scope = saved_scope;
         query.limit = select.limit;

@@ -594,6 +594,34 @@ const DistinctSpill = struct {
     }
 };
 
+/// UNION の全ての SELECT が結果の列の順に行を返すときの併合。行を溜めず、並べ替えもしない。
+/// 行ごとの一時領域は、SELECT が次の行へ進むときに解放する。1 つの領域を共有すると、
+/// ある SELECT が進むときに他の SELECT の現在の行まで解放するので、SELECT ごとに領域を分ける
+const OrderedUnion = struct {
+    keys: []const SortKey,
+    /// SELECT ごとの一時領域。その SELECT を進める間だけ、Context の一時領域と入れ替える
+    temps: []context.Temp = &.{},
+    /// SELECT ごとの現在の行。読み終えたら null
+    rows: []?[]Value = &.{},
+    values: []Value = &.{},
+    /// 直前に返した行の値
+    output: context.Temp,
+
+    /// position 番目の SELECT の一時領域と、Context の一時領域を入れ替える。もう一度呼ぶと戻る
+    fn enter(merge: *OrderedUnion, ctx: *Context, position: usize) void {
+        std.mem.swap(context.Temp, &ctx.temp, &merge.temps[position]);
+    }
+
+    fn destroy(merge: *OrderedUnion, gpa: std.mem.Allocator) void {
+        for (merge.temps) |*temp| temp.deinit();
+        gpa.free(merge.temps);
+        gpa.free(merge.rows);
+        gpa.free(merge.values);
+        merge.output.deinit();
+        gpa.destroy(merge);
+    }
+};
+
 /// 行を並べ替えて順に読む。メモリーに収まらない分は、一時ファイルに置く。
 /// 中の sorter が自分のフィールドを指すので、start の後は動かさない
 pub const SortBuffer = struct {
@@ -809,6 +837,9 @@ pub const Query = struct {
     runs: ?*sorter_module.Runs = null,
     /// runs の行が UNION の行か。等しい行が隣り合うので、読むときに 1 つにする
     merges_union: bool = false,
+    /// UNION の全ての SELECT が、結果の列の順に行を返すか。プランナーが決める
+    reads_union_in_order: bool = false,
+    ordered_union: ?*OrderedUnion = null,
     buffer_position: usize = 0,
     materialized: ?[]const []const Value = null,
     materialized_run: u64 = 0,
@@ -836,6 +867,8 @@ pub const Query = struct {
         if (self.runs) |runs| runs.destroy();
         self.runs = null;
         self.merges_union = false;
+        if (self.ordered_union) |merge| merge.destroy(self.ctx.gpa);
+        self.ordered_union = null;
         self.closeDistinctSpill();
         for (self.cores) |*core| if (core.windows) |stage| stage.close();
         for (self.cores) |*core| if (core.aggregation) |aggregation| aggregation.closeSpill();
@@ -871,7 +904,10 @@ pub const Query = struct {
         const is_union_all = for (self.cores[1..]) |core| {
             if (core.op != .union_all) break false;
         } else true;
-        if (!is_union_all) return if (try self.unionKeys()) |keys| self.sortUnion(keys) else self.combine();
+        if (!is_union_all) {
+            const keys = try self.unionKeys(self.storage.allocator()) orelse return self.combine();
+            return if (self.reads_union_in_order) self.openOrderedUnion(keys) else self.sortUnion(keys);
+        }
         if (self.sort_keys.len > 0 and !self.is_presorted) return self.sortRows();
         try self.openCore(&self.cores[0]);
     }
@@ -879,7 +915,7 @@ pub const Query = struct {
     /// 表を走査している間は true。行ごとの一時領域は、次の行へ進むときに Source が解放する。
     /// 呼び出し側が open の直後の位置まで解放すると、内側の表を開いたときの値まで失う
     pub fn releasesRowsLate(self: *const Query) bool {
-        return self.buffered == null and self.runs == null and self.cores.len > 0 and self.cores[self.core_position].loops.len > 0;
+        return self.buffered == null and self.runs == null and self.ordered_union == null and self.cores.len > 0 and self.cores[self.core_position].loops.len > 0;
     }
 
     fn evalLimit(self: *Query, expr: *const Expr) Error!i64 {
@@ -966,6 +1002,7 @@ pub const Query = struct {
             self.buffer_position += 1;
             return true;
         }
+        if (self.ordered_union) |merge| return self.nextOfOrderedUnion(merge);
         if (self.runs) |runs| {
             if (self.merges_union) return self.nextOfUnion(runs);
             @memcpy(self.row, try runs.next() orelse return false);
@@ -1150,10 +1187,9 @@ pub const Query = struct {
     /// UNION だけをつないだ問い合わせを並べ替えるキー。全ての列で並べ替えると、等しい行が隣り合う。
     /// ORDER BY のキーを先頭に置くので、結果は ORDER BY の順にもなる。
     /// ORDER BY の照合順序が列と違うと、等しい行が隣り合わない。そのときは null
-    fn unionKeys(self: *Query) Error!?[]const SortKey {
+    pub fn unionKeys(self: *const Query, arena: std.mem.Allocator) Error!?[]const SortKey {
         for (self.cores[1..]) |core| if (core.op != .@"union") return null;
         var keys: std.ArrayList(SortKey) = .empty;
-        const arena = self.storage.allocator();
         try keys.ensureTotalCapacity(arena, self.sort_keys.len + self.columns.len);
         for (self.sort_keys) |key| {
             if (key.collation != self.collations[key.column.?]) return null;
@@ -1231,6 +1267,59 @@ pub const Query = struct {
             if (found[width].int > chosen[width].int) chosen = try rowmap.dupeRow(arena, found);
         }
         @memcpy(self.row, chosen[0..width]);
+        return true;
+    }
+
+    fn openOrderedUnion(self: *Query, keys: []const SortKey) Error!void {
+        const gpa = self.ctx.gpa;
+        const count = self.cores.len;
+        const width = self.row.len;
+        self.distinct.context = .{ .collations = self.collations };
+        const merge = try gpa.create(OrderedUnion);
+        merge.* = .{ .keys = keys, .output = .{ .gpa = gpa } };
+        self.ordered_union = merge;
+        merge.temps = try gpa.alloc(context.Temp, count);
+        for (merge.temps) |*temp| temp.* = .{ .gpa = gpa };
+        merge.rows = try gpa.alloc(?[]Value, count);
+        @memset(merge.rows, null);
+        merge.values = try gpa.alloc(Value, count * width);
+        for (self.cores, 0..) |*core, position| {
+            {
+                merge.enter(self.ctx, position);
+                defer merge.enter(self.ctx, position);
+                try core.open(self.ctx, self.storage.allocator());
+            }
+            try self.advanceInOrderedUnion(merge, position);
+        }
+    }
+
+    fn advanceInOrderedUnion(self: *Query, merge: *OrderedUnion, position: usize) Error!void {
+        const core = &self.cores[position];
+        const width = self.row.len;
+        merge.enter(self.ctx, position);
+        defer merge.enter(self.ctx, position);
+        merge.rows[position] = null;
+        if (!try core.advance(self.ctx)) return;
+        const row = merge.values[position * width ..][0..width];
+        try core.evalColumns(self.ctx, row);
+        merge.rows[position] = row;
+    }
+
+    fn nextOfOrderedUnion(self: *Query, merge: *OrderedUnion) Error!bool {
+        var chosen: ?[]const Value = null;
+        // 等しい行は、最も右の SELECT の行を返す
+        for (merge.rows) |row| {
+            const found = row orelse continue;
+            if (chosen == null or compareColumns(merge.keys, found, chosen.?) != .gt) chosen = found;
+        }
+        merge.output.release(.{});
+        @memcpy(self.row, try rowmap.dupeRow(merge.output.allocator(), chosen orelse return false));
+        for (0..merge.rows.len) |position| {
+            while (merge.rows[position]) |row| {
+                if (!self.isSameRow(self.row, row)) break;
+                try self.advanceInOrderedUnion(merge, position);
+            }
+        }
         return true;
     }
 

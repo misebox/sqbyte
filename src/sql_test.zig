@@ -239,6 +239,13 @@ test "トリガーの本体では RETURNING と WITH で始まる書き込みを
     try expectFresh(setup ++ "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO u WITH w AS (SELECT new.a) SELECT * FROM w; END; INSERT INTO t VALUES(5); SELECT * FROM u", "5");
 }
 
+test "書き込む先の列がないトリガーがあっても ALTER できる" {
+    const setup = "CREATE TABLE t(a); CREATE TABLE u(x); CREATE TABLE v(e);" ++
+        "CREATE TRIGGER r1 INSERT ON t BEGIN UPDATE u SET nosuch = 1; END; CREATE TRIGGER r2 INSERT ON t BEGIN INSERT INTO u(nosuch) VALUES(1); END;";
+    try expectFresh(setup ++ "ALTER TABLE u RENAME TO w; ALTER TABLE v RENAME e TO f; SELECT sql FROM sqlite_schema WHERE name = 'r2'", "CREATE TRIGGER r2 INSERT ON t BEGIN INSERT INTO \"w\"(nosuch) VALUES(1); END");
+    try expectFresh(setup ++ "CREATE TRIGGER r3 INSERT ON t BEGIN UPDATE u SET x = nosuch; END; ALTER TABLE v RENAME TO w", "error: error in trigger r3: no such column: nosuch");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

@@ -121,7 +121,7 @@ pub const Context = struct {
     trigger_depth: u32 = 0,
     /// 列の名前変更の間だけ、その列を指す名前を集める
     column_mentions: ?*@import("schema.zig").ColumnMentions = null,
-    /// ALTER TABLE がビューとトリガーを調べている間か。SQLite は名前の解決だけを調べ、INSERT の値の数は調べない
+    /// ALTER TABLE がビューとトリガーを調べている間か。SQLite は式の中の名前だけを調べ、INSERT の値の数と、書き込む先の列名は調べない
     checks_names_only: bool = false,
     /// インデックスなど、いつ計算しても同じ値になるべき式を評価中か
     is_deterministic: bool = false,

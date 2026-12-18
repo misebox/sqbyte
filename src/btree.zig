@@ -1019,6 +1019,7 @@ pub const Cursor = struct {
 
     /// 現在位置から replaced 個の要素を、新しい 1 つの要素で置き換える
     fn writePayload(self: *Cursor, header: []const u8, bytes: []const u8, replaced: usize) Error!void {
+        self.pager.cell_writes += 1;
         const gpa = self.pager.gpa;
         const local = localPayloadSize(self.pager.usable_size, self.kind, bytes.len);
         const has_overflow = local < bytes.len;
@@ -1055,6 +1056,7 @@ pub const Cursor = struct {
     }
 
     pub fn deleteCurrent(self: *Cursor) Error!void {
+        self.pager.cell_writes += 1;
         const level = self.depth - 1;
         const page = self.pages[level];
         const index = self.indexes[level];

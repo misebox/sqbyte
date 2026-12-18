@@ -94,6 +94,11 @@ pub const Runs = struct {
         }
     }
 
+    /// 直前の next で返した行を、次の next でもう一度返す
+    pub fn unread(self: *Runs) void {
+        self.current = null;
+    }
+
     /// 返した値は、次の next まで有効
     pub fn next(self: *Runs) Error!?[]const Value {
         if (self.current) |reader| try reader.advance(self);

@@ -704,6 +704,8 @@ pub const Query = struct {
     sort_storage: context.Temp,
     /// 並べ替えがメモリーに収まらなかったときの、一時ファイルの行
     runs: ?*sorter_module.Runs = null,
+    /// runs の行が UNION の行か。等しい行が隣り合うので、読むときに 1 つにする
+    merges_union: bool = false,
     buffer_position: usize = 0,
     materialized: ?[]const []const Value = null,
     materialized_run: u64 = 0,
@@ -730,6 +732,7 @@ pub const Query = struct {
     fn closeRuns(self: *Query) void {
         if (self.runs) |runs| runs.destroy();
         self.runs = null;
+        self.merges_union = false;
         for (self.cores) |*core| if (core.aggregation) |aggregation| aggregation.closeSpill();
     }
 
@@ -763,7 +766,7 @@ pub const Query = struct {
         const is_union_all = for (self.cores[1..]) |core| {
             if (core.op != .union_all) break false;
         } else true;
-        if (!is_union_all) return self.combine();
+        if (!is_union_all) return if (try self.unionKeys()) |keys| self.sortUnion(keys) else self.combine();
         if (self.sort_keys.len > 0 and !self.is_presorted) return self.sortRows();
         try self.openCore(&self.cores[0]);
     }
@@ -800,6 +803,7 @@ pub const Query = struct {
             return true;
         }
         if (self.runs) |runs| {
+            if (self.merges_union) return self.nextOfUnion(runs);
             @memcpy(self.row, try runs.next() orelse return false);
             return true;
         }
@@ -866,6 +870,101 @@ pub const Query = struct {
         }
         try sorter.finish();
         if (self.runs == null) self.buffered = sorter.rows.items;
+    }
+
+    /// UNION だけをつないだ問い合わせを並べ替えるキー。全ての列で並べ替えると、等しい行が隣り合う。
+    /// ORDER BY のキーを先頭に置くので、結果は ORDER BY の順にもなる。
+    /// ORDER BY の照合順序が列と違うと、等しい行が隣り合わない。そのときは null
+    fn unionKeys(self: *Query) Error!?[]const SortKey {
+        for (self.cores[1..]) |core| if (core.op != .@"union") return null;
+        var keys: std.ArrayList(SortKey) = .empty;
+        const arena = self.storage.allocator();
+        try keys.ensureTotalCapacity(arena, self.sort_keys.len + self.columns.len);
+        for (self.sort_keys) |key| {
+            if (key.collation != self.collations[key.column.?]) return null;
+            keys.appendAssumeCapacity(key);
+        }
+        columns: for (self.collations, 0..) |collation, column| {
+            for (self.sort_keys) |key| if (key.column.? == column) continue :columns;
+            keys.appendAssumeCapacity(.{ .column = column, .expr = null, .collation = collation, .is_descending = false, .nulls_first = true });
+        }
+        return keys.items;
+    }
+
+    /// 行の最後に、何番目の SELECT の行かを足して並べ替える
+    fn sortUnion(self: *Query, keys: []const SortKey) Error!void {
+        const arena = self.storage.allocator();
+        const pager = &self.ctx.db.pager;
+        var sorter: Sorter = .{
+            .keys = keys,
+            .limit = null,
+            .gpa = self.ctx.gpa,
+            .rows = &self.sort_rows,
+            .storage = &self.sort_storage,
+            .runs = &self.runs,
+            .temporary_base = if (pager.file != null) pager.path else null,
+            .budget = @as(usize, pager.cache_limit) * pager.page_size,
+        };
+        const width = self.row.len;
+        const row = try arena.alloc(Value, width + 1);
+        const key_values = try arena.alloc(Value, keys.len);
+        const mark = self.ctx.temp.mark();
+        for (self.cores, 0..) |*core, position| {
+            try self.openCore(core);
+            row[width] = .{ .int = @intCast(position) };
+            while (try self.nextOfCore(core)) {
+                @memcpy(row[0..width], self.row);
+                for (keys, key_values) |key, *value| value.* = self.row[key.column.?];
+                try sorter.add(key_values, row);
+            }
+            core.reset();
+            self.ctx.temp.release(mark);
+        }
+        try sorter.finish();
+        self.merges_union = true;
+        if (self.runs != null) return;
+        const rows = self.sort_rows.items;
+        var kept: usize = 0;
+        for (rows) |found| {
+            if (kept == 0 or !self.isSameRow(rows[kept - 1].values, found.values)) {
+                kept += 1;
+            } else if (rows[kept - 1].values[width].int >= found.values[width].int) continue;
+            rows[kept - 1] = found;
+        }
+        for (rows[0..kept]) |*found| found.values = found.values[0..width];
+        self.buffered = rows[0..kept];
+    }
+
+    fn isSameRow(self: *const Query, a: []const Value, b: []const Value) bool {
+        for (self.collations, 0..) |collation, column| {
+            const x = a[column];
+            const y = b[column];
+            if (x == .null or y == .null) {
+                if (x == .null and y == .null) continue;
+                return false;
+            }
+            if (value_module.compare(x, y, collation) != .eq) return false;
+        }
+        return true;
+    }
+
+    /// 等しい行は、SELECT の順、その中では現れた順に並んでいる。
+    /// 1 と 1.0 のように表記の異なる等しい行は、最も右の SELECT の最初の行を返す
+    fn nextOfUnion(self: *Query, runs: *sorter_module.Runs) Error!bool {
+        // 並べ替えが一時ファイルを使った後は、sort_storage は空いている
+        self.sort_storage.release(.{});
+        const arena = self.sort_storage.allocator();
+        const width = self.row.len;
+        var chosen = try rowmap.dupeRow(arena, try runs.next() orelse return false);
+        while (try runs.next()) |found| {
+            if (!self.isSameRow(chosen, found)) {
+                runs.unread();
+                break;
+            }
+            if (found[width].int > chosen[width].int) chosen = try rowmap.dupeRow(arena, found);
+        }
+        @memcpy(self.row, chosen[0..width]);
+        return true;
     }
 
     /// UNION / INTERSECT / EXCEPT を左から順に適用する

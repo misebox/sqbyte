@@ -365,15 +365,22 @@ const Editor = struct {
     // ---- ALTER ----
 
     fn alter(self: *Editor, definition: *const ast.Alter) Error!void {
+        const edits_constraints = switch (definition.action) {
+            .drop_constraint, .drop_not_null, .set_not_null, .add_check => true,
+            else => false,
+        };
         const table = self.db.schema.findTable(definition.table) orelse {
-            if (self.db.schema.findView(definition.table) != null) return self.ctx.fail("view {s} may not be altered", .{definition.table});
-            return self.ctx.fail("no such table: {s}", .{definition.table});
+            const view = self.db.schema.findView(definition.table) orelse return self.ctx.fail("no such table: {s}", .{definition.table});
+            if (edits_constraints) return self.ctx.fail("cannot edit constraints of view \"{s}\"", .{view.name});
+            return self.ctx.fail("view {s} may not be altered", .{definition.table});
         };
         if (table.is_read_only or std.ascii.startsWithIgnoreCase(table.name, "sqlite_")) return self.ctx.fail("table {s} may not be altered", .{table.name});
+        if (edits_constraints) return self.editConstraints(table, definition);
         const when = switch (definition.action) {
             .rename_table, .rename_column => " after rename",
             .add_column => " after add column",
             .drop_column => " after drop column",
+            else => unreachable,
         };
         // 変更の前から壊れているビューやトリガーがあれば、何も変えない
         if (definition.action != .add_column) try self.verifyDependents("");
@@ -394,9 +401,49 @@ const Editor = struct {
                 try self.dropColumn(table, column);
                 break :name table.name;
             },
+            else => unreachable,
         };
         _ = try self.openWriter(self.db.schema.findTable(name) orelse return error.Corrupt);
         try self.verifyDependents(when);
+    }
+
+    fn editConstraints(self: *Editor, table: *const schema.Table, definition: *const ast.Alter) Error!void {
+        const sql = table.text;
+        const edited = switch (definition.action) {
+            .drop_constraint => |name| try dropConstraint(self.ctx, self.arena, sql, .{ .name = name }),
+            .drop_not_null => |column| try dropConstraint(self.ctx, self.arena, sql, .{ .not_null_of = try self.columnIndex(table, column) }),
+            .set_not_null => |set| edited: {
+                const column = try self.columnIndex(table, set.column);
+                try self.failIfAnyRow(try self.rowsWhere(table, "{s} IS NULL", .{try inQuotes(self.arena, table.columns[column].name)}));
+                const without = try dropConstraint(self.ctx, self.arena, sql, .{ .not_null_of = column });
+                break :edited try addConstraint(self.arena, without, set.text, column);
+            },
+            .add_check => |check| edited: {
+                // 条件の後の改行は、条件が行コメントで終わっていても括弧を閉じるため
+                const violations = try self.rowsWhere(table, "NOT ({s}\n)", .{check.condition});
+                if (check.name) |name| if (try hasConstraint(self.arena, sql, name)) return self.ctx.fail("constraint {s} already exists", .{name});
+                try self.failIfAnyRow(violations);
+                break :edited try addConstraint(self.arena, sql, check.text, null);
+            },
+            else => unreachable,
+        };
+        try self.replaceTableText(table, edited);
+    }
+
+    fn columnIndex(self: *Editor, table: *const schema.Table, name: []const u8) Error!usize {
+        return table.columnPosition(name) orelse self.ctx.fail("no such column: {s}", .{name});
+    }
+
+    fn rowsWhere(self: *Editor, table: *const schema.Table, comptime condition: []const u8, args: anytype) Error!*@import("select.zig").Query {
+        const text = try std.fmt.allocPrint(self.arena, "SELECT 1 FROM {s} WHERE " ++ condition, .{try inQuotes(self.arena, table.name)} ++ args);
+        var compiler = self.binder();
+        return compiler.compileSelect(try compiler.parseSelect(text));
+    }
+
+    fn failIfAnyRow(self: *Editor, query: *@import("select.zig").Query) Error!void {
+        try query.open();
+        defer query.reset();
+        if (try query.next()) return self.ctx.constraint("constraint failed", .{});
     }
 
     /// 変更した名前を参照しているビューやトリガーがあれば、変更を拒否する
@@ -780,6 +827,169 @@ pub fn quoteName(arena: Allocator, name: []const u8) Error![]const u8 {
 fn inQuotes(arena: Allocator, name: []const u8) Error![]const u8 {
     const escaped = try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"");
     return std.fmt.allocPrint(arena, "\"{s}\"", .{escaped});
+}
+
+/// CREATE TABLE の定義の中の制約を、SQLite と同じ規則でたどる。
+/// 書き換えた定義が SQLite と同じ文字列になるよう、構文解析はせずにトークンの並びだけを見る
+const ConstraintScanner = struct {
+    sql: []const u8,
+    offset: usize,
+
+    const Piece = struct { tag: tokenizer.Tag, start: usize, end: usize };
+
+    /// 列定義の始まりの括弧の直後から始める
+    fn init(sql: []const u8) Error!ConstraintScanner {
+        var token = tokenizer.nextToken(sql, 0);
+        while (token.tag != .left_paren) : (token = tokenizer.nextToken(sql, token.end)) {
+            if (token.tag == .end or token.tag == .invalid) return error.Corrupt;
+        }
+        return .{ .sql = sql, .offset = token.end };
+    }
+
+    /// 次のトークン。括弧は、対応する閉じ括弧までを 1 つの left_paren として返す
+    fn peek(self: *const ConstraintScanner) Piece {
+        const first = tokenizer.nextToken(self.sql, self.offset);
+        if (first.tag != .left_paren) return .{ .tag = first.tag, .start = first.start, .end = first.end };
+        var depth: usize = 1;
+        var end: usize = first.end;
+        while (depth > 0) {
+            const token = tokenizer.nextToken(self.sql, end);
+            if (token.tag == .end or token.tag == .invalid) return .{ .tag = .invalid, .start = first.start, .end = end };
+            end = token.end;
+            if (token.tag == .left_paren) depth += 1;
+            if (token.tag == .right_paren) depth -= 1;
+        }
+        return .{ .tag = .left_paren, .start = first.start, .end = end };
+    }
+
+    fn next(self: *ConstraintScanner) Piece {
+        const piece = self.peek();
+        self.offset = piece.end;
+        return piece;
+    }
+
+    fn afterBlank(self: *const ConstraintScanner) usize {
+        return tokenizer.nextToken(self.sql, self.offset).start;
+    }
+
+    /// 制約の 2 つ目のトークンから、その制約の終わりまで進む。first は制約の最初のトークン
+    fn skipConstraint(self: *ConstraintScanner, first_tag: tokenizer.Tag) void {
+        var first = first_tag;
+        if (first == .FOREIGN) {
+            self.skipConstraint(.end);
+            first = self.next().tag;
+        }
+        if (first == .REFERENCES) {
+            // 親の表の名前と、続く列の並び
+            _ = self.next();
+            if (self.peek().tag == .left_paren) _ = self.next();
+        }
+        var previous: tokenizer.Tag = .end;
+        while (true) {
+            const piece = self.peek();
+            const ends = switch (piece.tag) {
+                .CONSTRAINT, .PRIMARY, .UNIQUE, .CHECK, .COLLATE, .REFERENCES, .FOREIGN, .right_paren, .comma, .invalid, .end, .AS, .GENERATED => true,
+                .DEFAULT => previous != .SET,
+                .DEFERRABLE => first == .NOT,
+                .NOT => first != .REFERENCES or tokenizer.nextToken(self.sql, piece.end).tag != .DEFERRABLE,
+                else => false,
+            };
+            if (ends) return;
+            self.offset = piece.end;
+            previous = piece.tag;
+        }
+    }
+};
+
+fn isSameName(arena: Allocator, written: []const u8, name: []const u8) Error!bool {
+    const is_quoted = written.len >= 2 and (written[0] == '"' or written[0] == '\'' or written[0] == '`' or written[0] == '[');
+    if (!is_quoted) return std.ascii.eqlIgnoreCase(written, name);
+    const inner = written[1 .. written.len - 1];
+    if (written[0] == '[') return std.ascii.eqlIgnoreCase(inner, name);
+    const quote = written[0..1];
+    return std.ascii.eqlIgnoreCase(try std.mem.replaceOwned(u8, arena, inner, &.{ quote[0], quote[0] }, quote), name);
+}
+
+const DroppedConstraint = union(enum) { name: []const u8, not_null_of: usize };
+
+/// 名前の付いた制約か、列の NOT NULL を定義から消す。NOT NULL がなければ、定義をそのまま返す
+fn dropConstraint(ctx: *Context, arena: Allocator, sql: []const u8, target: DroppedConstraint) Error![]const u8 {
+    var scanner: ConstraintScanner = try .init(sql);
+    var start: usize = 0;
+    var end: ?usize = null;
+    var column: usize = 0;
+    search: while (true) : (column += 1) {
+        const is_wanted_column = target == .not_null_of and target.not_null_of == column;
+        while (true) {
+            start = scanner.offset;
+            const piece = scanner.next();
+            if (piece.tag == .CONSTRAINT and (target == .name or is_wanted_column)) {
+                scanner.offset = scanner.afterBlank();
+                const written = scanner.next();
+                const is_named = target == .name and written.tag != .invalid and try isSameName(arena, sql[written.start..written.end], target.name);
+                const first = scanner.peek();
+                const kind: tokenizer.Tag = switch (first.tag) {
+                    // 名前だけで本体のない制約
+                    .CONSTRAINT, .DEFAULT, .COLLATE, .comma, .right_paren, .GENERATED, .AS => .CHECK,
+                    else => kind: {
+                        scanner.offset = first.end;
+                        scanner.skipConstraint(first.tag);
+                        break :kind first.tag;
+                    },
+                };
+                if (!is_named and !(target == .not_null_of and kind == .NOT)) continue;
+                switch (kind) {
+                    .NOT, .CHECK, .REFERENCES, .FOREIGN => {},
+                    else => return ctx.fail("constraint may not be dropped: {s}", .{target.name}),
+                }
+                end = scanner.offset;
+                break :search;
+            }
+            if (piece.tag == .NOT and is_wanted_column and scanner.peek().tag == .NULL) {
+                scanner.skipConstraint(.NOT);
+                end = scanner.offset;
+                break :search;
+            }
+            if (piece.tag == .right_paren or piece.tag == .invalid or piece.tag == .end) break :search;
+            if (piece.tag == .comma) break;
+        }
+    }
+    const found = end orelse return switch (target) {
+        .name => |name| ctx.fail("no such constraint: {s}", .{name}),
+        .not_null_of => sql,
+    };
+    const rest = tokenizer.nextToken(sql, found);
+    const is_last = rest.tag == .right_paren or rest.tag == .comma;
+    if (is_last and sql[start - 1] == ',') start -= 1;
+    return std.mem.concat(arena, u8, &.{ sql[0..start], if (is_last) "" else " ", sql[rest.start..] });
+}
+
+/// 制約 text を、column 番目の列定義の最後に足す。column が null なら、表の定義の最後に表制約として足す
+fn addConstraint(arena: Allocator, sql: []const u8, text: []const u8, column: ?usize) Error![]const u8 {
+    var scanner: ConstraintScanner = try .init(sql);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        _ = scanner.next();
+        var piece = scanner.peek();
+        while (piece.tag != .comma and piece.tag != .right_paren) : (piece = scanner.peek()) {
+            if (piece.tag == .invalid or piece.tag == .end) return error.Corrupt;
+            scanner.offset = piece.end;
+        }
+        if (if (column) |wanted| index == wanted else piece.tag == .right_paren) break;
+    }
+    const at = scanner.afterBlank();
+    return std.mem.concat(arena, u8, &.{ sql[0..at], if (column == null) "," else "", " ", text, sql[at..] });
+}
+
+fn hasConstraint(arena: Allocator, sql: []const u8, name: []const u8) Error!bool {
+    var scanner: ConstraintScanner = try .init(sql);
+    while (true) {
+        const piece = scanner.next();
+        if (piece.tag == .invalid or piece.tag == .end) return false;
+        if (piece.tag != .CONSTRAINT) continue;
+        const written = scanner.peek();
+        if (written.tag != .invalid and try isSameName(arena, sql[written.start..written.end], name)) return true;
+    }
 }
 
 /// names のうち sql の中を指しているものを、to に置き換える。引用符で囲んであった名前は、囲んだまま置き換える

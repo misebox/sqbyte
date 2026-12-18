@@ -687,6 +687,16 @@ test "OR の項ごとにインデックスを引き、項の順に重複なく�
     , "2\n4\n1\n3");
 }
 
+test "副問い合わせの列は、UNION の式が REAL の列と数値だけなら実数で返す" {
+    try expectFresh(
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, c REAL); INSERT INTO t VALUES(1, 0.5), (4, 2.0);
+        \\SELECT group_concat(typeof(x)) FROM (SELECT c AS x FROM t UNION SELECT id FROM t);
+        \\SELECT group_concat(typeof(x)) FROM (SELECT id + 0 AS x FROM t EXCEPT SELECT c FROM t);
+        \\SELECT group_concat(typeof(x)) FROM (SELECT c AS x FROM t WHERE 0 UNION ALL SELECT id FROM t UNION ALL SELECT 'a');
+        \\SELECT typeof((SELECT c FROM t WHERE 0 UNION SELECT id FROM t));
+    , "real,real,real,real\nreal,real\ninteger,integer,text\ninteger");
+}
+
 test "バイト列への保存と読み込み" {
     const source = try Database.open(testing.allocator, ":memory:", .{});
     defer source.close();

@@ -107,9 +107,7 @@ JSON 関数は、ビルドオプション `-Djson=false` でバイナリから�
 - JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
 - `INTERSECT`、`EXCEPT`、`ORDER BY` の照合順序が列と違う `UNION`、ウィンドウ関数、インデックスのない結合、`CREATE INDEX` で、行を一時ファイルに出すこと (全ての行をメモリーに置く)
-- `UNION` の両側をインデックスの順に読んで併合すること (全ての行を並べ替える)
-- FROM 句の副問い合わせの列に、左端の `SELECT` の列の親和性を適用すること
-- `OR` の項が範囲条件や `IN` だけのときに、項ごとにインデックスを使うこと (等値条件を含む項だけが対象)
+- `UNION` の両側をインデックスの順に読んで併合すること (全ての行を並べ替える)- `OR` の項が範囲条件や `IN` だけのときに、項ごとにインデックスを使うこと (等値条件を含む項だけが対象)
 - `PRAGMA case_sensitive_like` (`LIKE` は常に ASCII の大文字と小文字を区別しない)
 - `VACUUM INTO`、`VACUUM` によるページサイズの変更
 - トリガーの入れ子は 100 段まで (SQLite は 1000 段)。`PRAGMA recursive_triggers = ON` での再帰も同じ

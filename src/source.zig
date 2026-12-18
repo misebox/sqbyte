@@ -57,10 +57,15 @@ pub const Equality = struct {
     }
 };
 
+/// OR の 1 つの項が含む等値条件。index が null なら rowid と比べ、あればその先頭の列と比べる
+pub const Branch = struct { index: ?*const schema.Index, expr: *const Expr, comparison: ast.Comparison };
+
 pub const Path = struct {
-    kind: enum { full, rowid_equal, rowid_range, index, hash } = .full,
+    kind: enum { full, rowid_equal, rowid_union, rowid_range, index, hash } = .full,
     index: ?*const schema.Index = null,
     equalities: []const Equality = &.{},
+    /// rowid_union で、rowid を集める項
+    branches: []const Branch = &.{},
     lower: ?Bound = null,
     upper: ?Bound = null,
     is_reverse: bool = false,
@@ -190,6 +195,7 @@ pub const TableScan = struct {
         for (path.equalities, 0..) |equality, i| {
             if (equality.isMultiple()) self.multiple = i;
         }
+        if (path.kind == .rowid_union) self.multiple = 0;
         const index = self.path.index orelse return;
         self.index_cursor = .init(pager, index.root, .index, index.key_parts);
         self.index_row.fields = try arena.alloc(RowDecoder.Field, index.fields.len);
@@ -226,8 +232,44 @@ pub const TableScan = struct {
                 if (self.key[i] == .null and !equality.matches_null) self.is_exhausted = true;
             }
         }
+        if (self.path.kind == .rowid_union) self.candidates = try self.collectRowids(ctx);
         if (self.multiple != null and self.candidates.len == 0) self.is_exhausted = true;
         if (!self.is_exhausted) try self.computeEdges(ctx);
+    }
+
+    /// 項ごとに一致する行の rowid を集め、重複を除く。SQLite と同じく、項の順、項の中ではインデックスの順に返す
+    fn collectRowids(self: *TableScan, ctx: *Context) Error![]const Value {
+        const arena = ctx.arena();
+        var rowids: std.ArrayList(Value) = .empty;
+        for (self.path.branches) |branch| {
+            const key = [1]Value{try evalKey(ctx, branch.expr, branch.comparison)};
+            if (key[0] == .null) continue;
+            const index = branch.index orelse {
+                if (rowidEqualTo(key[0])) |rowid| try rowids.append(arena, .{ .int = rowid });
+                continue;
+            };
+            var cursor: btree.Cursor = .init(self.cursor.pager, index.root, .index, index.key_parts);
+            defer cursor.reset();
+            var entry: RowDecoder = .{ .fields = try arena.alloc(RowDecoder.Field, index.fields.len) };
+            var is_present = try cursor.seekKeyForward(&key, .before_equal);
+            while (is_present) : (is_present = try cursor.next()) {
+                try entry.load(&cursor);
+                if (try cursor.compareCurrentTo(&entry.cell.payload, &key) != .eq) break;
+                var rowid: Value = undefined;
+                if (!try entry.column(ctx, index.columns.len, &rowid) or rowid != .int) return error.Corrupt;
+                try rowids.append(arena, rowid);
+            }
+        }
+        if (self.path.branches.len == 1) return rowids.items;
+        var seen: std.AutoHashMapUnmanaged(i64, void) = .empty;
+        try seen.ensureTotalCapacity(arena, @intCast(rowids.items.len));
+        var count: usize = 0;
+        for (rowids.items) |rowid| {
+            if (seen.getOrPutAssumeCapacity(rowid.int).found_existing) continue;
+            rowids.items[count] = rowid;
+            count += 1;
+        }
+        return rowids.items[0..count];
     }
 
     fn computeEdges(self: *TableScan, ctx: *Context) Error!void {
@@ -282,7 +324,7 @@ pub const TableScan = struct {
         self.is_row_loaded = false;
         switch (self.path.kind) {
             .full, .rowid_range => return self.advanceByRowid(),
-            .rowid_equal => return self.advanceToRowid(),
+            .rowid_equal, .rowid_union => return self.advanceToRowid(),
             .index => return self.advanceByIndex(),
             .hash => {
                 while (self.hash.next()) |entry| {

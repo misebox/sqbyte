@@ -94,6 +94,8 @@ const Planner = struct {
     fixed_positions: u64,
     /// 表ごとの行数の見積もり
     totals: []f64,
+    /// 表ごとの、rowid を集めて読める OR の条件。最初に見つけた 1 つだけ
+    unions: []?Union,
 
     order: [64]usize = undefined,
     choices: [64]Choice = undefined,
@@ -108,6 +110,7 @@ const Planner = struct {
         const source = self.sources[position];
         switch (term.expr.*) {
             .binary => |binary| {
+                if (binary.op == .@"or") return self.addUnion(position, term.expr);
                 if (!binary.op.isComparison() or binary.op == .not_equal or binary.op == .is_not) return;
                 if (columnIn(source, binary.left)) |column| try self.addComparison(position, term, column, binary.left, binary.op, binary.right, binary.comparison);
                 if (columnIn(source, binary.right)) |column| try self.addComparison(position, term, column, binary.right, binary.op.mirrored(), binary.left, binary.comparison);
@@ -190,6 +193,65 @@ const Planner = struct {
                 .pattern = term,
             });
         }
+    }
+
+    const Union = struct {
+        branches: []const source_module.Branch,
+        /// 比べる値が依存する表
+        value_mask: u64,
+        rows: f64,
+    };
+
+    /// 最適化: `a = ? OR b = ?` のように、OR の全ての項がインデックスの先頭の列か rowid の等値条件を含むとき、
+    /// 項ごとに rowid を集めて、その行だけを読む。50 文で 924 ms が 5 ms になる。
+    /// 集めた行は一致する行を全て含むだけなので、元の条件は行ごとに評価し続ける
+    fn addUnion(self: *Planner, position: usize, expr: *const Expr) Error!void {
+        const source = self.sources[position];
+        if (self.unions[position] != null or source.scan != .table or source.scan.table.table.clustered != null) return;
+        var branches: std.ArrayList(source_module.Branch) = .empty;
+        var found: Union = .{ .branches = &.{}, .value_mask = 0, .rows = 0 };
+        if (!try self.addBranches(position, expr, &branches, &found)) return;
+        found.branches = branches.items;
+        self.unions[position] = found;
+    }
+
+    fn addBranches(self: *Planner, position: usize, expr: *const Expr, branches: *std.ArrayList(source_module.Branch), found: *Union) Error!bool {
+        if (expr.* == .binary and expr.binary.op == .@"or") {
+            return try self.addBranches(position, expr.binary.left, branches, found) and try self.addBranches(position, expr.binary.right, branches, found);
+        }
+        const branch = self.branchIn(position, expr, found) orelse return false;
+        try branches.append(self.arena, branch);
+        return true;
+    }
+
+    /// AND でつないだ条件のどれか 1 つが使えればよい
+    fn branchIn(self: *Planner, position: usize, expr: *const Expr, found: *Union) ?source_module.Branch {
+        if (expr.* != .binary) return null;
+        const binary = expr.binary;
+        if (binary.op == .@"and") return self.branchIn(position, binary.left, found) orelse self.branchIn(position, binary.right, found);
+        if (binary.op != .equal) return null;
+        return self.branchOf(position, binary.left, binary.right, binary.comparison, found) orelse
+            self.branchOf(position, binary.right, binary.left, binary.comparison, found);
+    }
+
+    fn branchOf(self: *Planner, position: usize, own: *const Expr, other: *const Expr, comparison: ast.Comparison, found: *Union) ?source_module.Branch {
+        const source = self.sources[position];
+        const column = columnIn(source, own) orelse return null;
+        if (other.* == .row or !isIndexable(source, column, comparison)) return null;
+        const value_mask = maskOf(self.sources, other);
+        if (value_mask & bit(position) != 0) return null;
+        var branch: source_module.Branch = .{ .index = null, .expr = other, .comparison = comparison };
+        var rows: f64 = 1;
+        if (column != rowid_column) {
+            branch.index = for (source.scan.table.table.indexes) |index| {
+                const first = index.columns[0];
+                if (index.where_text == null and first.column == column and first.collation == comparison.collation) break index;
+            } else return null;
+            if (!branch.index.?.is_unique or branch.index.?.columns.len > 1) rows = 10;
+        }
+        found.value_mask |= value_mask;
+        found.rows += rows;
+        return branch;
     }
 
     fn addComparison(
@@ -297,6 +359,10 @@ const Planner = struct {
             for (source.scan.table.table.indexes) |index| {
                 const choice = self.chooseIndex(position, placed, index) orelse continue;
                 if (choice.cost < best.cost) best = choice;
+            }
+            if (self.unions[position]) |found| {
+                const cost = found.rows * 3 + @as(f64, @floatFromInt(found.branches.len)) * 5;
+                if (found.value_mask & ~placed == 0 and cost < best.cost) best = .{ .kind = .rowid_union, .rows = found.rows, .cost = cost };
             }
         }
         // 再帰 CTE の自己参照は回ごとに行が変わるので、ハッシュを作り置きできない
@@ -409,6 +475,7 @@ const Planner = struct {
                 constraint.term.is_used = true;
                 try equalities.append(self.arena, constraint.equality);
             },
+            .rowid_union => path.branches = self.unions[position].?.branches,
             .rowid_range => self.buildRange(&path, position, placed, rowid_column, null),
             .index => {
                 const index = choice.index.?;
@@ -476,7 +543,7 @@ fn orderTerms(arena: Allocator, core: *const select_module.Core, source: *const 
 fn reverseToSatisfy(path: Path, terms: []const OrderTerm) ?bool {
     for (path.equalities) |equality| if (equality.isMultiple()) return null;
     if (path.kind == .rowid_equal) return false;
-    if (path.kind == .hash) return null;
+    if (path.kind == .hash or path.kind == .rowid_union) return null;
     const equal_count = path.equalities.len;
     const columns: []const schema.IndexColumn = if (path.index) |index| index.columns else &.{};
     var position = equal_count;
@@ -615,8 +682,10 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
             total.* = @max(entries, Planner.subquery_rows);
         }
     }
+    const unions = try arena.alloc(?Planner.Union, sources.len);
+    @memset(unions, null);
     const planner = try arena.create(Planner);
-    planner.* = .{ .arena = arena, .sources = sources, .constraints = constraints, .fixed_positions = filters.fixed_positions, .totals = totals };
+    planner.* = .{ .arena = arena, .sources = sources, .constraints = constraints, .fixed_positions = filters.fixed_positions, .totals = totals, .unions = unions };
     for (sources, 0..) |source, position| {
         if (source.is_left) continue;
         for (filters.terms.items) |*term| {

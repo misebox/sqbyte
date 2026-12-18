@@ -526,10 +526,10 @@ const Sorter = struct {
         }
         const arena = self.storage.allocator();
         const values = try rowmap.dupeRow(arena, row);
-        const kept_keys = try arena.alloc(Value, keys.len);
-        // 結果の列をそのまま使うキーは、複製した行の値を指す
-        for (self.keys, keys, kept_keys) |sort_key, key, *kept| {
-            kept.* = if (sort_key.column) |column| values[column] else try key.dupe(arena);
+        const kept_keys = try arena.alloc(Value, self.keys.len);
+        // 結果の列をそのまま使うキーは、複製した行の値を指す。keys のその位置は使わない
+        for (self.keys, kept_keys, 0..) |sort_key, *kept, i| {
+            kept.* = if (sort_key.column) |column| values[column] else try keys[i].dupe(arena);
         }
         try self.rows.append(self.gpa, .{ .keys = kept_keys, .values = values, .sequence = self.sequence });
         self.sequence += 1;
@@ -577,7 +577,7 @@ const Sorter = struct {
 /// 全ての列で並べ替えて等しい行を 1 つにし、番号で並べ替えて現れた順に戻す
 const DistinctSpill = struct {
     gpa: std.mem.Allocator,
-    stages: [2]Stage,
+    stages: [2]SortBuffer,
     record: []Value,
     sequence: i64 = 0,
     is_reading: bool = false,
@@ -587,48 +587,79 @@ const DistinctSpill = struct {
     current: []const Value = &.{},
     previous_storage: context.Temp,
 
-    const Stage = struct {
-        rows: std.ArrayList(SortRow) = .empty,
-        storage: context.Temp,
-        runs: ?*sorter_module.Runs = null,
-        sorter: Sorter = undefined,
-        position: usize = 0,
-
-        fn start(stage: *Stage, gpa: std.mem.Allocator, keys: []const SortKey, pager: *const Pager) void {
-            stage.sorter = .{
-                .keys = keys,
-                .limit = null,
-                .gpa = gpa,
-                .rows = &stage.rows,
-                .storage = &stage.storage,
-                .runs = &stage.runs,
-                .temporary_base = pager.path,
-                .budget = distinctBudget(pager),
-            };
-        }
-
-        fn next(stage: *Stage) Error!?[]const Value {
-            if (stage.runs) |runs| return runs.next();
-            if (stage.position == stage.rows.items.len) return null;
-            defer stage.position += 1;
-            return stage.rows.items[stage.position].values;
-        }
-
-        fn close(stage: *Stage, gpa: std.mem.Allocator) void {
-            if (stage.runs) |runs| runs.destroy();
-            stage.runs = null;
-            stage.rows.clearAndFree(gpa);
-            stage.storage.release(.{});
-        }
-    };
-
     fn destroy(spill: *DistinctSpill) void {
-        for (&spill.stages) |*stage| {
-            stage.close(spill.gpa);
-            stage.storage.deinit();
-        }
+        for (&spill.stages) |*stage| stage.close();
         spill.previous_storage.deinit();
         spill.gpa.destroy(spill);
+    }
+};
+
+/// 行を並べ替えて順に読む。メモリーに収まらない分は、一時ファイルに置く。
+/// 中の sorter が自分のフィールドを指すので、start の後は動かさない
+pub const SortBuffer = struct {
+    rows: std.ArrayList(SortRow) = .empty,
+    storage: context.Temp = .{ .gpa = undefined },
+    runs: ?*sorter_module.Runs = null,
+    sorter: Sorter = undefined,
+    position: usize = 0,
+    is_started: bool = false,
+
+    /// キーは全て行の列。budget は、メモリーに置く行のバイト数の上限。メモリー上の DB では上限がない。
+    /// キーが等しい行は、加えた順に返る
+    pub fn start(buffer: *SortBuffer, gpa: std.mem.Allocator, keys: []const SortKey, pager: *const Pager, budget: usize) void {
+        buffer.* = .{ .storage = .{ .gpa = gpa }, .is_started = true };
+        buffer.sorter = .{
+            .keys = keys,
+            .limit = null,
+            .gpa = gpa,
+            .rows = &buffer.rows,
+            .storage = &buffer.storage,
+            .runs = &buffer.runs,
+            .temporary_base = if (pager.file != null) pager.path else null,
+            .budget = budget,
+        };
+    }
+
+    pub fn add(buffer: *SortBuffer, row: []const Value) Error!void {
+        return buffer.sorter.add(&.{}, row);
+    }
+
+    /// 全ての行を加えた後に呼ぶ
+    pub fn finish(buffer: *SortBuffer) Error!void {
+        return buffer.sorter.finish();
+    }
+
+    /// finish の後に呼ぶ。行が全て一時ファイルにあれば、溜めるのに使った領域を、まだ行のない receiver へ渡す。
+    /// 解放して確保し直すと、解放した分がすぐには再利用されず、使用量が重なる
+    pub fn handStorageTo(buffer: *SortBuffer, receiver: *SortBuffer) void {
+        if (buffer.runs == null) return;
+        std.debug.assert(receiver.rows.items.len == 0);
+        std.mem.swap(std.ArrayList(SortRow), &buffer.rows, &receiver.rows);
+        std.mem.swap(context.Temp, &buffer.storage, &receiver.storage);
+    }
+
+    /// finish の後に呼ぶ。行が全て一時ファイルにあれば、溜めるのに使った領域を返す
+    pub fn releaseStorage(buffer: *SortBuffer) void {
+        if (buffer.runs == null) return;
+        buffer.rows.clearAndFree(buffer.sorter.gpa);
+        buffer.storage.reset(0);
+    }
+
+    /// 返した値は、次の next まで有効
+    pub fn next(buffer: *SortBuffer) Error!?[]const Value {
+        if (buffer.runs) |runs| return runs.next();
+        if (buffer.position == buffer.rows.items.len) return null;
+        defer buffer.position += 1;
+        return buffer.rows.items[buffer.position].values;
+    }
+
+    /// 何度呼んでもよい
+    pub fn close(buffer: *SortBuffer) void {
+        if (!buffer.is_started) return;
+        if (buffer.runs) |runs| runs.destroy();
+        buffer.rows.deinit(buffer.sorter.gpa);
+        buffer.storage.deinit();
+        buffer.* = .{};
     }
 };
 
@@ -806,6 +837,7 @@ pub const Query = struct {
         self.runs = null;
         self.merges_union = false;
         self.closeDistinctSpill();
+        for (self.cores) |*core| if (core.windows) |stage| stage.close();
         for (self.cores) |*core| if (core.aggregation) |aggregation| aggregation.closeSpill();
     }
 
@@ -1014,12 +1046,12 @@ pub const Query = struct {
         const spill = try gpa.create(DistinctSpill);
         spill.* = .{
             .gpa = gpa,
-            .stages = .{ .{ .storage = .{ .gpa = gpa } }, .{ .storage = .{ .gpa = gpa } } },
+            .stages = .{ .{}, .{} },
             .record = try arena.alloc(Value, record_width),
             .previous_storage = .{ .gpa = gpa },
         };
-        spill.stages[0].start(gpa, keys[0..width], pager);
-        spill.stages[1].start(gpa, keys[width..], pager);
+        spill.stages[0].start(gpa, keys[0..width], pager, distinctBudget(pager));
+        spill.stages[1].start(gpa, keys[width..], pager, distinctBudget(pager));
         self.distinct_spill = spill;
     }
 
@@ -1035,21 +1067,22 @@ pub const Query = struct {
         };
         record[position] = .{ .int = spill.sequence };
         spill.sequence += 1;
-        try spill.stages[0].sorter.add(record[0..width], record);
+        try spill.stages[0].add(record);
     }
 
     fn dedupeDistinctSpill(self: *Query, spill: *DistinctSpill) Error!void {
         const sorted = &spill.stages[0];
         const ordered = &spill.stages[1];
-        try sorted.sorter.finish();
+        try sorted.finish();
+        sorted.releaseStorage();
         spill.is_reading = true;
         // 全ての行を調べ終えたので、ハッシュ表はもう使わない
         self.distinct.entries.clearAndFree(self.ctx.gpa);
         // この後で ORDER BY の並べ替えをするなら、現れた順に戻さなくてよい
         if (self.evaluatesSortKeys()) return;
-        while (try self.nextUnique(spill)) |record| try ordered.sorter.add(record[record.len - 1 ..], record);
-        sorted.close(spill.gpa);
-        try ordered.sorter.finish();
+        while (try self.nextUnique(spill)) |record| try ordered.add(record);
+        sorted.close();
+        try ordered.finish();
         spill.is_ordered = true;
     }
 

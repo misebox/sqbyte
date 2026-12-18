@@ -11,8 +11,6 @@ const schema = @import("schema.zig");
 const value_module = @import("value.zig");
 const context = @import("context.zig");
 const Query = @import("select.zig").Query;
-const RowMap = @import("rowmap.zig").RowMap;
-const rowmap = @import("rowmap.zig");
 const Context = context.Context;
 const Error = os.Error;
 const Expr = ast.Expr;
@@ -578,74 +576,88 @@ fn collectCandidates(ctx: *Context, equality: Equality) Error![]const Value {
 
 // ---- ハッシュ結合 ----
 
-/// 結合相手を探すための一時的なハッシュ表。値は rowid または行番号
+/// 結合相手を探すための一時的なハッシュ表。値は rowid または行番号。
+/// 行ごとのメモリーを小さくするため、キーの値は持たない。キーのハッシュ値が等しい行を全て返すので、
+/// 結合の条件は、返した行に対して呼び出し側が評価し直す
 const HashIndex = struct {
-    arena: ?std.heap.ArenaAllocator = null,
+    gpa: ?std.mem.Allocator = null,
     run: u64 = 0,
-    map: RowMap = .init(&.{}),
-    entries: std.ArrayList(Entry) = .empty,
+    entries: []Entry = &.{},
+    /// ハッシュ値の下位のビットごとの、最初の entry の位置。長さは 2 の累乗
+    heads: []u32 = &.{},
     position: u32 = end,
+    wanted_hash: u32 = 0,
 
     const end = std.math.maxInt(u32);
-    const Entry = struct { id: i64, next: u32 };
+    const Entry = struct { id: i64, hash: u32, next: u32 };
 
     fn deinit(self: *HashIndex) void {
-        if (self.arena) |arena| arena.deinit();
-        self.arena = null;
+        const gpa = self.gpa orelse return;
+        gpa.free(self.entries);
+        gpa.free(self.heads);
+        self.* = .{};
     }
 
     fn open(self: *HashIndex, source: *Source, path: Path) Error!void {
         const ctx = source.ctx;
         if (self.run != ctx.run) try self.build(source, path);
-        const key = try ctx.arena().alloc(Value, path.equalities.len);
         self.position = end;
-        for (path.equalities, key) |equality, *value| {
-            value.* = try evalKey(ctx, equality.expr.?, equality.comparison);
-            if (value.* == .null) return;
+        var hash: u64 = 0;
+        for (path.equalities) |equality| {
+            const value = try evalKey(ctx, equality.expr.?, equality.comparison);
+            if (value == .null) return;
+            hash = value_module.hash(hash, value, equality.comparison.collation);
         }
-        self.position = self.map.get(key) orelse end;
+        self.wanted_hash = fold(hash);
+        self.position = self.heads[self.wanted_hash & (self.heads.len - 1)];
     }
 
     fn next(self: *HashIndex) ?i64 {
-        if (self.position == end) return null;
-        const entry = self.entries.items[self.position];
-        self.position = entry.next;
-        return entry.id;
+        while (self.position != end) {
+            const entry = self.entries[self.position];
+            self.position = entry.next;
+            if (entry.hash == self.wanted_hash) return entry.id;
+        }
+        return null;
+    }
+
+    fn fold(hash: u64) u32 {
+        return @truncate(hash ^ (hash >> 32));
     }
 
     fn build(self: *HashIndex, source: *Source, path: Path) Error!void {
         const ctx = source.ctx;
+        const gpa = ctx.gpa;
         self.deinit();
-        self.arena = .init(ctx.gpa);
-        const arena = self.arena.?.allocator();
-        const collations = try arena.alloc(value_module.Collation, path.equalities.len);
-        for (path.equalities, collations) |equality, *collation| collation.* = equality.comparison.collation;
-        self.map = .init(collations);
-        self.entries = .empty;
-        const key = try arena.alloc(Value, path.equalities.len);
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer entries.deinit(gpa);
 
         const mark = ctx.temp.mark();
         try source.rewindFully();
-        // 昇順の連結にするため、各キーの末尾を覚えておく
-        var tails: std.ArrayList(u32) = .empty;
         rows: while (try source.advanceFully()) {
             defer ctx.temp.release(mark);
-            for (path.equalities, key) |equality, *value| {
-                value.* = try eval.convert(ctx, try eval.eval(ctx, equality.own), equality.comparison);
-                if (value.* == .null) continue :rows;
+            var hash: u64 = 0;
+            for (path.equalities) |equality| {
+                const value = try eval.convert(ctx, try eval.eval(ctx, equality.own), equality.comparison);
+                if (value == .null) continue :rows;
+                hash = value_module.hash(hash, value, equality.comparison.collation);
             }
-            const position: u32 = @intCast(self.entries.items.len);
-            try self.entries.append(arena, .{ .id = try source.currentId(), .next = end });
-            try tails.append(arena, position);
-            const slot = try self.map.getOrPut(arena, key);
-            if (slot.found_existing) {
-                const head = slot.value_ptr.*;
-                self.entries.items[tails.items[head]].next = position;
-                tails.items[head] = position;
-            } else {
-                slot.key_ptr.* = try rowmap.dupeRow(arena, key);
-                slot.value_ptr.* = position;
-            }
+            try entries.append(gpa, .{ .id = try source.currentId(), .hash = fold(hash), .next = end });
+        }
+        const heads = try gpa.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(entries.items.len, 1)));
+        errdefer gpa.free(heads);
+        @memset(heads, end);
+        self.entries = try entries.toOwnedSlice(gpa);
+        self.heads = heads;
+        self.gpa = gpa;
+        // 同じハッシュ値の行を現れた順に返すため、後ろの行から連結の先頭に入れる
+        var position = self.entries.len;
+        while (position > 0) {
+            position -= 1;
+            const entry = &self.entries[position];
+            const head = &heads[entry.hash & (heads.len - 1)];
+            entry.next = head.*;
+            head.* = @intCast(position);
         }
         self.run = ctx.run;
     }

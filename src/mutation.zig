@@ -606,15 +606,24 @@ pub const Mutation = struct {
             return self.insertOne(source.row);
         }
         const mark = self.ctx.temp.mark();
-        if (self.streams_source) {
-            try source.open();
-            const row_mark = self.ctx.temp.mark();
-            while (try source.next()) {
-                try self.insertOne(source.row);
-                if (!source.releasesRowsLate()) self.ctx.temp.release(row_mark);
-            }
-            source.reset();
-        } else for (try source.materialize()) |row| {
+        // 書き込みが読み取りに影響するなら、元の行を全て読んでから書く。メモリーに収まらない分は一時ファイルに置く
+        var read_rows: select_module.SortBuffer = .{};
+        defer read_rows.close();
+        if (!self.streams_source) {
+            const pager = &self.ctx.db.pager;
+            read_rows.start(self.ctx.gpa, &.{}, pager, @as(usize, pager.cache_limit) * pager.page_size / 4);
+        }
+        try source.open();
+        const row_mark = self.ctx.temp.mark();
+        while (try source.next()) {
+            if (self.streams_source) try self.insertOne(source.row) else try read_rows.add(source.row);
+            if (!source.releasesRowsLate()) self.ctx.temp.release(row_mark);
+        }
+        source.reset();
+        if (self.streams_source) return;
+        try read_rows.finish();
+        read_rows.releaseStorage();
+        while (try read_rows.next()) |row| {
             try self.insertOne(row);
             self.ctx.temp.release(mark);
         }

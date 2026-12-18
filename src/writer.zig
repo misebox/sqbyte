@@ -6,7 +6,9 @@ const foreign_key = @import("foreign_key.zig");
 const os = @import("os.zig");
 const program = @import("program.zig");
 const record = @import("record.zig");
+const rowmap = @import("rowmap.zig");
 const schema = @import("schema.zig");
+const select = @import("select.zig");
 const value_module = @import("value.zig");
 const Binder = @import("binder.zig").Binder;
 const Context = @import("context.zig").Context;
@@ -845,25 +847,42 @@ pub const TableWriter = struct {
         const writer = for (self.indexes) |*index| {
             if (index.index == wanted) break index;
         } else return error.Corrupt;
-        var arena_state: std.heap.ArenaAllocator = .init(self.ctx.gpa);
+        const gpa = self.ctx.gpa;
+        const pager = &self.ctx.db.pager;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var keys: std.ArrayList([]const Value) = .empty;
+        const sort_keys = try arena.alloc(select.SortKey, wanted.key_parts.len);
+        for (sort_keys, wanted.key_parts, 0..) |*sort_key, part, column| {
+            // 降順の列では NULL が最後に並ぶ
+            sort_key.* = .{ .column = column, .expr = null, .collation = part.collation, .is_descending = part.descending, .nulls_first = !part.descending };
+        }
+        // キーがメモリーに収まらなければ、並べ替えは一時ファイルを使う
+        var keys: select.SortBuffer = undefined;
+        keys.start(gpa, sort_keys, pager, @as(usize, pager.cache_limit) * pager.page_size);
+        defer keys.close();
         const mark = self.ctx.temp.mark();
         var is_present = try self.cursor.first();
         while (is_present) : (is_present = try self.cursor.next()) {
             defer self.ctx.temp.release(mark);
             const key = try writer.keyOf(self, try self.currentRow()) orelse continue;
-            try keys.append(arena, try @import("rowmap.zig").dupeRow(arena, key));
+            try keys.add(key);
         }
         self.cursor.reset();
-        std.mem.sortUnstable([]const Value, keys.items, wanted.key_parts, lessThanKey);
-        for (keys.items, 0..) |key, i| {
-            if (wanted.is_unique and i > 0 and isDuplicate(keys.items[i - 1], key, wanted)) {
+        try keys.finish();
+        var previous_state: std.heap.ArenaAllocator = .init(gpa);
+        defer previous_state.deinit();
+        var previous: ?[]const Value = null;
+        while (try keys.next()) |key| {
+            if (previous) |earlier| if (isDuplicate(earlier, key, wanted)) {
                 _ = try self.resolveClash(.{ .identity = .{ .rowid = 0 }, .index = wanted }, .abort, &.{});
-            }
-            try record.encode(self.ctx.gpa, self.buffer, key);
+            };
+            try record.encode(gpa, self.buffer, key);
             try writer.cursor.appendKey(self.buffer.items);
+            if (!wanted.is_unique) continue;
+            // 一時ファイルから読んだキーは次の next で消えるので、比べる相手を写しておく
+            _ = previous_state.reset(.retain_capacity);
+            previous = try rowmap.dupeRow(previous_state.allocator(), key);
         }
     }
 
@@ -873,10 +892,6 @@ pub const TableWriter = struct {
             if (order != .eq) return if (part.descending) order.invert() else order;
         }
         return .eq;
-    }
-
-    fn lessThanKey(parts: []record.KeyPart, a: []const Value, b: []const Value) bool {
-        return compareKeys(a, b, parts) == .lt;
     }
 
     fn isDuplicate(a: []const Value, b: []const Value, index: *const schema.Index) bool {

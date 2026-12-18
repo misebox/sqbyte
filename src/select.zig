@@ -578,37 +578,66 @@ pub const Recursion = struct {
     is_distinct: bool,
     /// 再帰側の FROM 句から見える行。常に 1 行
     current: []const []const Value = &.{},
+    current_row: [1][]const Value = undefined,
+    /// まだ返していない行。head より前は返した行
     queue: std.ArrayList([]const Value) = .empty,
     head: usize = 0,
+    /// 待ち行列の行の置き場所。返した行が半分を超えたら、残りをもう一方へ写して空ける
+    storage: [2]context.Temp = .{ .{ .gpa = undefined }, .{ .gpa = undefined } },
+    active: u1 = 0,
     seen: RowMap = .init(&.{}),
 
-    fn open(self: *Recursion, query: *Query) Error!void {
-        const arena = query.storage.allocator();
-        self.queue = .empty;
-        self.head = 0;
-        self.seen = .init(query.collations);
-        try self.enqueue(query, self.initial, arena);
+    const min_rows_to_compact = 64;
+
+    fn deinit(self: *Recursion, gpa: std.mem.Allocator) void {
+        self.queue.deinit(gpa);
+        for (&self.storage) |*storage| if (storage.chunks.items.len > 0) storage.deinit();
     }
 
-    fn enqueue(self: *Recursion, query: *Query, rows: *Query, arena: std.mem.Allocator) Error!void {
+    fn open(self: *Recursion, query: *Query) Error!void {
+        for (&self.storage) |*storage| {
+            storage.gpa = query.ctx.gpa;
+            storage.release(.{});
+        }
+        self.queue.clearRetainingCapacity();
+        self.head = 0;
+        self.seen = .init(query.collations);
+        try self.enqueue(query, self.initial);
+    }
+
+    fn enqueue(self: *Recursion, query: *Query, rows: *Query) Error!void {
         const mark = query.ctx.temp.mark();
         defer query.ctx.temp.release(mark);
         try rows.open();
         defer rows.reset();
         while (try rows.next()) {
-            if (self.is_distinct and !try self.seen.insert(arena, rows.row)) continue;
-            try self.queue.append(arena, try rowmap.dupeRow(arena, rows.row));
+            if (self.is_distinct and !try self.seen.insert(query.storage.allocator(), rows.row)) continue;
+            try self.queue.append(query.ctx.gpa, try rowmap.dupeRow(self.storage[self.active].allocator(), rows.row));
         }
     }
 
+    /// 返した行は、次の next まで有効
     fn next(self: *Recursion, query: *Query) Error!?[]const Value {
         if (self.head == self.queue.items.len) return null;
+        if (self.head >= min_rows_to_compact and self.head * 2 >= self.queue.items.len) try self.compact();
         if (query.sort_keys.len > 0) self.moveSmallestToHead(query.sort_keys);
         const row = self.queue.items[self.head];
         self.head += 1;
-        self.current = try query.storage.allocator().dupe([]const Value, &.{row});
-        try self.enqueue(query, self.step, query.storage.allocator());
+        self.current_row[0] = row;
+        self.current = &self.current_row;
+        try self.enqueue(query, self.step);
         return row;
+    }
+
+    fn compact(self: *Recursion) Error!void {
+        const target = &self.storage[~self.active];
+        const pending = self.queue.items[self.head..];
+        // 返した行のほうが多いので、写す先は残りの行と重ならない
+        for (pending, self.queue.items[0..pending.len]) |row, *moved| moved.* = try rowmap.dupeRow(target.allocator(), row);
+        self.queue.items.len = pending.len;
+        self.head = 0;
+        self.storage[self.active].release(.{});
+        self.active = ~self.active;
     }
 
     fn moveSmallestToHead(self: *Recursion, sort_keys: []const SortKey) void {
@@ -685,6 +714,7 @@ pub const Query = struct {
         }
         self.storage.deinit();
         self.cache_storage.deinit();
+        if (self.recursion) |recursion| recursion.deinit(self.ctx.gpa);
         self.closeRuns();
         self.sort_storage.deinit();
         self.sort_rows.deinit(self.ctx.gpa);

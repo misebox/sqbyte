@@ -555,6 +555,13 @@ test "メモリーに収まらない並べ替えは、一時ファイルを使�
         \\SELECT count(*), sum(n), sum(length(ids)), sum(first = 'row' || low) FROM (SELECT a, count(*) AS n, group_concat(id) AS ids, b AS first, min(id) AS low FROM g GROUP BY a);
         \\SELECT a, count(*), group_concat(id), max(b), count(u.k), max(u.label) FROM g LEFT JOIN u ON u.k = g.a GROUP BY a ORDER BY a LIMIT 3 OFFSET 1000;
     , "2003|6000|26890|2003\n1000|3|429,2432,4435|row4435|0|NULL\n1001|3|143,2146,4149|row4149|0|NULL\n1002|3|1860,3863,5866|row5866|3|u1002");
+    // DISTINCT は現れた順に返す。UNION は、等しい行のうち最も右の SELECT の行を返す
+    try expectSql(db,
+        \\SELECT sum(x * pos) FROM (SELECT x, row_number() OVER () AS pos FROM (SELECT DISTINCT rowid * 7 % 2003 AS x FROM t));
+        \\SELECT DISTINCT a + 0, b || '' FROM t ORDER BY length(b) DESC, b LIMIT 2 OFFSET 3000;
+        \\SELECT count(*), sum(x) FROM (SELECT rowid AS x FROM t UNION SELECT a FROM t UNION SELECT rowid + 0.0 FROM t);
+        \\SELECT typeof(x), x FROM (SELECT rowid AS x FROM t UNION SELECT rowid + 0.0 FROM t) LIMIT 1;
+    , "2101243144\n11|row4000\n5|row4001\n5001|12502500\nreal|1");
 }
 
 test "WAL では読み取り中も別の接続が書き込める" {

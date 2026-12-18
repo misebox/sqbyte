@@ -190,7 +190,9 @@ pub const Binder = struct {
 
     fn bindName(self: *Binder, expr: *Expr) Error!void {
         const name = expr.name;
-        var current = self.scope;
+        const schema_name: []const u8 = if (name.table) |table| self.ctx.schemaOf(table) orelse "" else "";
+        const is_outside_main = schema_name.len > 0 and !parser_module.Parser.isMain(schema_name);
+        var current = if (is_outside_main) null else self.scope;
         while (current) |scope| : (current = scope.parent) {
             if (try self.findInSources(scope.sources, name.table, name.column)) |found| {
                 if (self.ctx.column_mentions) |mentions| try mentions.note(self.arena, tableOf(scope.sources[found.source_position]), found.index, name.column);
@@ -223,7 +225,7 @@ pub const Binder = struct {
                 return self.bind(expr);
             }
         }
-        if (name.table) |table| return self.ctx.fail("no such column: {s}.{s}", .{ table, name.column });
+        if (name.table) |table| return self.ctx.fail("no such column: {s}{s}{s}.{s}", .{ schema_name, if (schema_name.len > 0) "." else "", table, name.column });
         if (name.is_quoted) {
             expr.* = .{ .literal = .{ .text = name.column } };
         } else if (std.ascii.eqlIgnoreCase(name.column, "true")) {
@@ -801,6 +803,7 @@ pub const Binder = struct {
                 return self.querySource(try self.compileCte(ctes, table), alias);
             }
         }
+        if (self.ctx.isOutsideMain(item.name)) return self.noSuchTable(item.name);
         if (self.schema.findTable(item.name)) |table| {
             try self.checkIndexHint(table, item.indexed_by);
             return self.tableSource(table, alias);

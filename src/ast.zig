@@ -442,6 +442,7 @@ pub const Statement = union(enum) {
     release: []const u8,
     pragma: struct { name: []const u8, argument: ?[]const u8 },
     vacuum,
-    reindex,
-    analyze,
+    /// 対象の名前。null なら全体
+    reindex: ?[]const u8,
+    analyze: ?[]const u8,
 };

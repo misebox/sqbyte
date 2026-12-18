@@ -152,10 +152,22 @@ pub const Context = struct {
 
     /// name が文の中で `main.t` のように書かれていれば、書かれたスキーマ名を付ける。なければ default_schema を付ける
     pub fn noSuch(self: *Context, kind: []const u8, name: []const u8, default_schema: []const u8) Error {
-        const schema = for (self.qualified) |entry| {
-            if (entry.name == name.ptr) break entry.schema;
-        } else default_schema;
+        const schema = self.schemaOf(name) orelse default_schema;
         return self.fail("no such {s}: {s}{s}{s}", .{ kind, schema, if (schema.len > 0) "." else "", name });
+    }
+
+    /// name に文の中で付けられたスキーマ名
+    pub fn schemaOf(self: *const Context, name: []const u8) ?[]const u8 {
+        for (self.qualified) |entry| {
+            if (entry.name == name.ptr) return entry.schema;
+        }
+        return null;
+    }
+
+    /// name が main 以外のスキーマ名を付けて書かれたか。main 以外のスキーマには何もない
+    pub fn isOutsideMain(self: *const Context, name: []const u8) bool {
+        const schema = self.schemaOf(name) orelse return false;
+        return !Parser.isMain(schema);
     }
 
     pub fn constraint(self: *Context, comptime format: []const u8, args: anytype) Error {

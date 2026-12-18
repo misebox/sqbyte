@@ -19,6 +19,18 @@ const Allocator = std.mem.Allocator;
 const Error = os.Error;
 const Value = value_module.Value;
 
+/// ANALYZE の対象があるかを確かめる。統計は集めない
+pub fn checkAnalyzeTarget(ctx: *Context, target: ?[]const u8) Error!void {
+    const name = target orelse return;
+    const is_schema_name = ctx.schemaOf(name) == null and (parser_module.Parser.isMain(name) or parser_module.Parser.isTemp(name));
+    if (!is_schema_name and !isTableOrIndex(ctx, name)) return ctx.noSuch("table", name, "");
+}
+
+fn isTableOrIndex(ctx: *Context, name: []const u8) bool {
+    if (ctx.isOutsideMain(name)) return false;
+    return ctx.db.schema.findTable(name) != null or ctx.db.schema.findIndex(name) != null;
+}
+
 /// スキーマを変える文を実行する
 pub fn run(ctx: *Context, statement: *ast.Statement) Error!void {
     var editor: Editor = .{ .ctx = ctx, .db = ctx.db, .arena = ctx.program_arena };
@@ -29,7 +41,7 @@ pub fn run(ctx: *Context, statement: *ast.Statement) Error!void {
         .create_trigger => |*definition| try editor.createTrigger(definition),
         .drop => |definition| try editor.drop(definition.kind, definition.name, definition.if_exists),
         .alter => |*definition| try editor.alter(definition),
-        .reindex => try editor.reindex(),
+        .reindex => |target| try editor.reindex(target),
         .vacuum => try editor.vacuum(),
         else => unreachable,
     }
@@ -325,6 +337,7 @@ const Editor = struct {
 
     fn drop(self: *Editor, kind: ast.ObjectKind, name: []const u8, if_exists: bool) Error!void {
         const known = self.db.schema;
+        if (self.ctx.isOutsideMain(name)) return if (if_exists) {} else self.ctx.noSuch(@tagName(kind), name, "");
         const actual: ?[]const u8 = switch (kind) {
             .table => if (known.findTable(name)) |table| table.name else null,
             .view => if (known.findView(name)) |view| view.name else null,
@@ -380,6 +393,7 @@ const Editor = struct {
             .drop_constraint, .drop_not_null, .set_not_null, .add_check => true,
             else => false,
         };
+        if (self.ctx.isOutsideMain(definition.table)) return self.ctx.noSuch("table", definition.table, "");
         const table = self.db.schema.findTable(definition.table) orelse {
             const view = self.db.schema.findView(definition.table) orelse return self.ctx.noSuch("table", definition.table, "");
             return switch (definition.action) {
@@ -779,7 +793,12 @@ const Editor = struct {
 
     // ---- REINDEX / VACUUM ----
 
-    fn reindex(self: *Editor) Error!void {
+    /// target は、あるかどうかだけを確かめる。作り直すのは常に全てのインデックス
+    fn reindex(self: *Editor, target: ?[]const u8) Error!void {
+        if (target) |name| {
+            const is_collation = self.ctx.schemaOf(name) == null and value_module.Collation.parse(name) != null;
+            if (!is_collation and !isTableOrIndex(self.ctx, name)) return self.ctx.fail("unable to identify the object to be reindexed", .{});
+        }
         for (self.db.schema.tables.items) |table| {
             if (table.indexes.len == 0) continue;
             const writer = try self.openWriter(table);

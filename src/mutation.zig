@@ -6,6 +6,7 @@ const os = @import("os.zig");
 const planner = @import("planner.zig");
 const rowmap = @import("rowmap.zig");
 const schema = @import("schema.zig");
+const tokenizer = @import("tokenizer.zig");
 const select_module = @import("select.zig");
 const value_module = @import("value.zig");
 const writer_module = @import("writer.zig");
@@ -187,7 +188,9 @@ pub const Mutation = struct {
             const width = query.columns.len;
             if (definition.columns.len > 0 and width != definition.columns.len)
                 return ctx.fail("{d} values for {d} columns", .{ width, definition.columns.len });
-            if (definition.columns.len == 0 and width != self.targets.len and !ctx.checks_names_only)
+            self.copies_from = self.copySource(binder, definition);
+            const is_copied_whole = self.copies_from != null and self.copiesGenerated();
+            if (definition.columns.len == 0 and width != self.targets.len and !ctx.checks_names_only and !is_copied_whole)
                 return ctx.fail("table {s} has {d} columns but {d} values were supplied", .{ table.name, self.targets.len, width });
             self.source = query;
             const reads_target = for (binder.read_tables.items[reads_before..]) |read| {
@@ -202,7 +205,6 @@ pub const Mutation = struct {
         }
         try self.compileUpserts(binder, definition);
         try self.compileReturning(binder, definition.returning);
-        self.copies_from = self.copySource(binder, definition);
         return self;
     }
 
@@ -482,7 +484,7 @@ pub const Mutation = struct {
         const select = definition.select orelse return null;
         const to = self.writer.table;
         const is_unchecked = !self.is_view and definition.columns.len == 0 and definition.upserts.len == 0 and definition.returning.len == 0 and
-            to.indexes.len == 0 and to.checks.len == 0 and to.clustered == null and !to.is_autoincrement and
+            to.indexes.len == 0 and to.clustered == null and !to.is_autoincrement and
             self.writer.triggers.items.len == 0 and !self.writer.foreign_keys.is_active;
         if (!is_unchecked or binder.ctes != null or select.with != null or select.cores.len != 1) return null;
         if (select.order_by.len > 0 or select.limit != null or select.offset != null) return null;
@@ -492,9 +494,18 @@ pub const Mutation = struct {
         if (!is_whole_table or core.from[0].select != null or core.from[0].args != null) return null;
         const from = binder.schema.findTable(core.from[0].name) orelse return null;
         if (from == to or from.clustered != null or from.is_strict != to.is_strict) return null;
-        if (from.columns.len != to.columns.len or from.rowid_alias != to.rowid_alias) return null;
+        if (from.columns.len != to.columns.len or from.rowid_alias != to.rowid_alias or from.checks.len != to.checks.len) return null;
+        for (from.checks, to.checks) |source, target| if (!tokenizer.sameTokens(source.text, target.text)) return null;
+        // 生成列があると、SQLite は複写できない文を列数のエラーにする。複写をやめて普通の経路に移れないので、
+        // rowid の重複を複写の中で調べられる ABORT と ROLLBACK だけを受け付ける
+        const fails_on_conflict = (self.conflict orelse to.rowid_conflict orelse .abort) == .abort or self.conflict == .rollback;
+        if (self.copiesGenerated() and !fails_on_conflict) return null;
         for (from.columns, to.columns) |source, target| {
-            if (source.generated != null or target.generated != null or source.affinity != target.affinity) return null;
+            if ((source.generated == null) != (target.generated == null) or source.affinity != target.affinity) return null;
+            if (source.generated) |generated| {
+                const other = target.generated.?;
+                if (generated.is_stored != other.is_stored or !tokenizer.sameTokens(generated.text, other.text)) return null;
+            }
             if (target.is_not_null and !source.is_not_null) return null;
             if (to.is_strict and !std.ascii.eqlIgnoreCase(source.type_name, target.type_name)) return null;
             // 列の少ない古いレコードは、足りない列を DEFAULT の値として読む
@@ -504,11 +515,18 @@ pub const Mutation = struct {
         return from;
     }
 
-    /// 写せなかったら false。rowid の別名列がある表は、空のときだけ写す (rowid の重複を調べずに済む)
+    /// 列リストのない INSERT の代入先が、表の列より少ないか
+    fn copiesGenerated(self: *const Mutation) bool {
+        return self.targets.len != self.writer.table.columns.len;
+    }
+
+    /// 写せなかったら false。rowid の別名列がある表に行があるとき、生成列がなければ写さず、
+    /// あれば 1 行ごとに rowid の重複を調べる
     fn copyRows(self: *Mutation, from: *const schema.Table) Error!bool {
         const writer = self.writer;
         const keeps_rowid = writer.table.rowid_alias != null;
-        if (keeps_rowid and try writer.cursor.first()) return false;
+        const checks_rowid = keeps_rowid and try writer.cursor.first();
+        if (checks_rowid and !self.copiesGenerated()) return false;
         var cursor = from.openCursor(&self.ctx.db.pager);
         defer cursor.reset();
         const mark = self.ctx.temp.mark();
@@ -523,7 +541,9 @@ pub const Mutation = struct {
                 try btree.readPayload(&self.ctx.db.pager, cell.payload, whole);
                 bytes = whole;
             }
-            try writer.insertEncoded(if (keeps_rowid) cell.rowid else null, bytes);
+            if (checks_rowid) {
+                try writer.insertEncodedUnique(cell.rowid, bytes, self.conflict orelse .abort);
+            } else try writer.insertEncoded(if (keeps_rowid) cell.rowid else null, bytes);
         }
         return true;
     }

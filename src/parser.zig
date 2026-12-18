@@ -60,6 +60,10 @@ pub const Parser = struct {
     mentions: ?*std.ArrayList(TableMention) = null,
     /// トリガーの本体を読んでいるか。WITH で始まる書き込みと RETURNING を拒否する
     is_in_trigger: bool = false,
+    /// スキーマ名を付けて書かれた名前。エラーの文言に使う
+    qualified: std.ArrayList(Qualified) = .empty,
+
+    pub const Qualified = struct { name: [*]const u8, schema: []const u8 };
 
     pub fn init(arena: Allocator, sql: []const u8, parameters: *Parameters) Parser {
         return .{ .arena = arena, .sql = sql, .token = tokenizer.nextToken(sql, 0), .parameters = parameters };
@@ -152,18 +156,23 @@ pub const Parser = struct {
     }
 
     fn tableName(self: *Parser, kind: TableMention.Kind) Error![]const u8 {
+        const qualified_before = self.qualified.items.len;
         const table = try self.objectName();
+        if (kind == .target and self.is_in_trigger and self.qualified.items.len > qualified_before)
+            return self.fail("qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers", .{});
         try self.mention(kind);
         return table;
     }
 
-    /// `main.t` の `main` は読み飛ばす
+    /// `main.t` の `main` は名前に含めず、qualified に記録する
     fn objectName(self: *Parser) Error![]const u8 {
         const first = try self.name();
         if (!self.accept(.dot)) return first;
         if (!std.ascii.eqlIgnoreCase(first, "main") and !std.ascii.eqlIgnoreCase(first, "temp"))
             return self.fail("unknown database {s}", .{first});
-        return self.name();
+        const object = try self.name();
+        try self.qualified.append(self.arena, .{ .name = object.ptr, .schema = first });
+        return object;
     }
 
     fn nameList(self: *Parser) Error![]const []const u8 {

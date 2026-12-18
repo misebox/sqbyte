@@ -144,6 +144,7 @@ pub const Trigger = struct {
     update_columns: []const []const u8,
     text: []const u8,
     is_running: bool = false,
+    is_compiling: bool = false,
 };
 
 pub const Schema = struct {

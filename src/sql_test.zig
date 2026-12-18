@@ -257,6 +257,15 @@ test "エラーの文言を SQLite に合わせる" {
     try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN c INT CHECK(c IS NOT NULL)", "error: CHECK constraint failed");
     try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN n INT NOT NULL AS (nullif(b, 1))", "error: NOT NULL constraint failed");
     try expectFresh("CREATE TABLE p(a, b); SELECT count(*) FROM p WHERE count(*) > 0", "error: misuse of aggregate: count()");
+    try expectFresh("CREATE TABLE p(a, b); SELECT a FROM p ORDER BY max(max(a))", "error: misuse of aggregate function max()");
+    try expectFresh("SELECT * FROM Main.nosuch", "error: no such table: Main.nosuch");
+    try expectFresh("DROP INDEX main.nosuch", "error: no such index: main.nosuch");
+    // 起動しないトリガーの本体のエラーも、入れ子のトリガーを含めて知らせる
+    const fired = "CREATE TABLE p(a); CREATE TABLE q(a); CREATE TRIGGER t1 AFTER DELETE ON p BEGIN INSERT INTO q VALUES(1); END;" ++
+        "CREATE TRIGGER t2 AFTER INSERT ON q BEGIN DELETE FROM nosuch; END;";
+    try expectFresh(fired ++ "DELETE FROM p", "error: no such table: main.nosuch");
+    try expectFresh(fired ++ "CREATE TRIGGER t3 AFTER INSERT ON p BEGIN DELETE FROM main.q; END",
+        "error: qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers");
     try expectFresh("CREATE TABLE p(a, b); SELECT a FROM p AS t ON b USING(a)", "error: near \"USING\": syntax error");
     try expectFresh("SELECT 1_.4", "error: unrecognized token: \"1_.4\"");
     try expectFresh("WITH i(x) AS (SELECT 1, 2 UNION ALL SELECT 1) SELECT * FROM i", "error: table i has 2 values for 1 columns");

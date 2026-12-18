@@ -638,7 +638,9 @@ pub const Binder = struct {
         if (!aggregate.acceptsArguments(kind, &call) or (call.is_star and kind != .count))
             return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
         const scope = self.scope orelse return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
-        if (scope.is_filtering or scope.is_ordering and scope.aggregation == null) return self.ctx.fail("misuse of aggregate: {s}()", .{call.name});
+        const is_misplaced = scope.is_filtering or scope.is_ordering and scope.aggregation == null;
+        // 入れ子の集約は、内側の集約のエラーとして知らせる
+        if (is_misplaced and !anyContains(call.args, .aggregate)) return self.ctx.fail("misuse of aggregate: {s}()", .{call.name});
         if (!scope.is_after_grouping or scope.is_in_aggregate) return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
         if (call.is_distinct and call.args.len != 1) return self.ctx.fail("DISTINCT aggregates must have exactly one argument", .{});
         scope.is_in_aggregate = true;
@@ -821,7 +823,7 @@ pub const Binder = struct {
     }
 
     pub fn noSuchTable(self: *Binder, name: []const u8) Error {
-        return self.ctx.fail("no such table: {s}{s}", .{ if (self.is_in_definition) "main." else "", name });
+        return self.ctx.noSuch("table", name, if (self.is_in_definition) "main" else "");
     }
 
     pub fn compileView(self: *Binder, view: *schema.View) Error!*Query {

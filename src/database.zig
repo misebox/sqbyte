@@ -472,6 +472,7 @@ pub const Statement = struct {
         const statement = try arena.create(ast.Statement);
         statement.* = parser.statement() catch |err| return self.ctx.parseFailure(&parser, err);
         self.consumed = parser.position();
+        self.ctx.qualified = parser.qualified.items;
         if (needsSchema(statement)) {
             try db.pager.beginRead();
             defer db.pager.endRead();

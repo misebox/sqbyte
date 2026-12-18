@@ -335,7 +335,7 @@ const Editor = struct {
             if (kind == .table and known.findView(name) != null) return self.ctx.fail("use DROP VIEW to delete view {s}", .{name});
             if (kind == .view and known.findTable(name) != null) return self.ctx.fail("use DROP TABLE to delete table {s}", .{name});
             if (if_exists) return;
-            return self.ctx.fail("no such {s}: {s}", .{ @tagName(kind), name });
+            return self.ctx.noSuch(@tagName(kind), name, "");
         };
         if (kind == .index and known.findIndex(target).?.is_implicit)
             return self.ctx.fail("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped", .{});
@@ -381,7 +381,7 @@ const Editor = struct {
             else => false,
         };
         const table = self.db.schema.findTable(definition.table) orelse {
-            const view = self.db.schema.findView(definition.table) orelse return self.ctx.fail("no such table: {s}", .{definition.table});
+            const view = self.db.schema.findView(definition.table) orelse return self.ctx.noSuch("table", definition.table, "");
             return switch (definition.action) {
                 .rename_table => self.ctx.fail("view {s} may not be altered", .{definition.table}),
                 .rename_column => self.ctx.fail("cannot rename columns of view \"{s}\"", .{view.name}),

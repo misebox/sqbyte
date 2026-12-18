@@ -498,8 +498,8 @@ pub const Mutation = struct {
         for (from.checks, to.checks) |source, target| if (!tokenizer.sameTokens(source.text, target.text)) return null;
         // 生成列があると、SQLite は複写できない文を列数のエラーにする。複写をやめて普通の経路に移れないので、
         // rowid の重複を複写の中で調べられる ABORT と ROLLBACK だけを受け付ける
-        const fails_on_conflict = (self.conflict orelse to.rowid_conflict orelse .abort) == .abort or self.conflict == .rollback;
-        if (self.copiesGenerated() and !fails_on_conflict) return null;
+        const action = self.rowidConflict();
+        if (self.copiesGenerated() and action != .abort and action != .rollback) return null;
         for (from.columns, to.columns) |source, target| {
             if ((source.generated == null) != (target.generated == null) or source.affinity != target.affinity) return null;
             if (source.generated) |generated| {
@@ -518,6 +518,10 @@ pub const Mutation = struct {
     /// 列リストのない INSERT の代入先が、表の列より少ないか
     fn copiesGenerated(self: *const Mutation) bool {
         return self.targets.len != self.writer.table.columns.len;
+    }
+
+    fn rowidConflict(self: *const Mutation) ast.ConflictAction {
+        return self.conflict orelse self.writer.table.rowid_conflict orelse .abort;
     }
 
     /// 写せなかったら false。rowid の別名列がある表に行があるとき、生成列がなければ写さず、
@@ -542,7 +546,7 @@ pub const Mutation = struct {
                 bytes = whole;
             }
             if (checks_rowid) {
-                try writer.insertEncodedUnique(cell.rowid, bytes, self.conflict orelse .abort);
+                try writer.insertEncodedUnique(cell.rowid, bytes, self.rowidConflict());
             } else try writer.insertEncoded(if (keeps_rowid) cell.rowid else null, bytes);
         }
         return true;

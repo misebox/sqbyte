@@ -194,6 +194,14 @@ test "列の名前変更はビューとトリガーの本体を書き換える" 
     try expectFresh(setup ++ "CREATE VIEW w AS SELECT a FROM (SELECT a FROM t); ALTER TABLE t RENAME a TO z", "error: error in view w after rename: no such column: a");
 }
 
+test "BEFORE トリガーが対象の行を変えても、インデックスが合う" {
+    const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, f, d); CREATE INDEX ti ON t(d); INSERT INTO t VALUES(1, 2, 3);";
+    try expectFresh(setup ++ "CREATE TRIGGER r BEFORE DELETE ON t BEGIN UPDATE t SET d = d + 10 WHERE a = old.a; END;" ++
+        "DELETE FROM t RETURNING d; SELECT count(*) FROM t WHERE d > 0; PRAGMA integrity_check", "3\n0\nok");
+    try expectFresh(setup ++ "CREATE TRIGGER r BEFORE UPDATE ON t BEGIN UPDATE t SET d = d + 100, f = 'y' WHERE a = old.a; END;" ++
+        "UPDATE t SET f = 'z'; UPDATE t SET d = 7; SELECT * FROM t WHERE d = 7; PRAGMA integrity_check", "1|y|7\nok");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

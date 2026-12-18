@@ -649,7 +649,9 @@ pub const TableWriter = struct {
         return .{ .written, row };
     }
 
-    pub fn updateRow(self: *TableWriter, old: Row, values: []Value, explicit_rowid: ?Value, conflict: ?ast.ConflictAction) Error!struct { Outcome, Row } {
+    /// is_assigned は列ごとに、UPDATE が値を代入したか。BEFORE UPDATE トリガーがある表でだけ渡す
+    pub fn updateRow(self: *TableWriter, read: Row, values: []Value, is_assigned: ?[]const bool, explicit_rowid: ?Value, conflict: ?ast.ConflictAction) Error!struct { Outcome, Row } {
+        var old = read;
         var row: Row = .{ .rowid = old.rowid, .values = values };
         const requested: ?Value = explicit_rowid orelse if (self.table.rowid_alias) |alias| values[alias] else null;
         if (requested) |value| {
@@ -665,6 +667,15 @@ pub const TableWriter = struct {
             if (!try self.triggers.fire(.before, old, row)) return .{ .ignored, row };
             // トリガーが対象の行を消したら、更新しない
             if (!try self.seek(replaced)) return .{ .ignored, row };
+            // トリガーが対象の行を変えていたら、代入しない列とインデックスの古いキーは、今の行の値を使う
+            old = try self.currentRow();
+            if (is_assigned) |mask| {
+                for (values, old.values, mask) |*value, stored, is_set| {
+                    if (!is_set) value.* = stored;
+                }
+                try self.applyColumnTypes(values);
+                try self.computeGenerated(row, .all);
+            }
         }
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
         const old_keys = try self.ctx.arena().alloc(?[]Value, self.indexes.len);
@@ -692,7 +703,7 @@ pub const TableWriter = struct {
         }
         try self.foreign_keys.afterChange(old, row);
         self.ctx.db.countChange();
-        _ = try self.triggers.fire(.after, old, row);
+        _ = try self.triggers.fire(.after, read, row);
         return .{ .written, row };
     }
 
@@ -715,11 +726,13 @@ pub const TableWriter = struct {
             return .{ .rowid = 0, .values = &.{} };
         }
         const row = try self.load(identity) orelse return null;
+        var stored = row;
         if (fires_triggers and self.triggers.has(.before, .delete)) {
             if (!try self.triggers.fire(.before, row, null)) return null;
-            if (!try self.seek(identity)) return null;
+            // トリガーが対象の行を変えていたら、インデックスのキーは今の行のもの
+            stored = try self.load(identity) orelse return null;
         }
-        const keys = try self.indexKeys(row);
+        const keys = try self.indexKeys(stored);
         for (self.indexes, keys) |*index, key| if (key) |known| try index.remove(known);
         if (!try self.seek(identity)) return error.Corrupt;
         try self.cursor.deleteCurrent();

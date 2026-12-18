@@ -15,7 +15,7 @@ zig build wasm                             # zig-out/wasm/ に sqbyte.wasm と s
 zig build test
 ```
 
-`-Djson=false` を付けると JSON 関数を含めない。約 20 KB 減る。
+`-Djson=false` を付けると JSON 関数を含めない。約 35 KB 減る。
 
 macOS では、動的ライブラリに `strip -x` を実行するとさらに約 50 KB 減る。
 
@@ -95,7 +95,7 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 
 | | sqbyte | SQLite |
 | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 525 KB | 911 KB |
+| 動的ライブラリ (サイズ優先) | 493 KB | 911 KB |
 | WASM | 493 KB (gzip 後 197 KB) | - |
 | ソースコード | 約 19,000 行 | 約 128,000 行 |
 

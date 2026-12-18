@@ -60,7 +60,7 @@ pub const Parser = struct {
     mentions: ?*std.ArrayList(TableMention) = null,
     /// トリガーの本体を読んでいるか。WITH で始まる書き込みと RETURNING を拒否する
     is_in_trigger: bool = false,
-    /// スキーマ名を付けて書かれた名前。エラーの文言に使う
+    /// スキーマ名を付けて書かれた名前。main 以外なら、その名前のものはないとして扱う
     qualified: std.ArrayList(Qualified) = .empty,
 
     pub const Qualified = struct { name: [*]const u8, schema: []const u8 };
@@ -164,15 +164,45 @@ pub const Parser = struct {
         return table;
     }
 
-    /// `main.t` の `main` は名前に含めず、qualified に記録する
+    /// すでにあるものの名前。`x.t` の `x` は名前に含めず、qualified に記録する
     fn objectName(self: *Parser) Error![]const u8 {
         const first = try self.name();
         if (!self.accept(.dot)) return first;
-        if (!std.ascii.eqlIgnoreCase(first, "main") and !std.ascii.eqlIgnoreCase(first, "temp"))
-            return self.fail("unknown database {s}", .{first});
         const object = try self.name();
         try self.qualified.append(self.arena, .{ .name = object.ptr, .schema = first });
         return object;
+    }
+
+    /// 新しく作るものの名前。作れるのは main の中だけ
+    fn newName(self: *Parser) Error![]const u8 {
+        const first = try self.name();
+        if (!self.accept(.dot)) return first;
+        if (isTemp(first)) return self.fail("temporary objects are not supported", .{});
+        if (!isMain(first)) return self.fail("unknown database {s}", .{first});
+        return self.name();
+    }
+
+    /// objectName が直前に記録したスキーマ名が main でも temp でもなければ失敗する
+    fn expectKnownSchema(self: *Parser, qualified_before: usize) Error!void {
+        if (self.qualified.items.len == qualified_before) return;
+        const schema = self.qualified.items[qualified_before].schema;
+        if (!isMain(schema) and !isTemp(schema)) return self.fail("unknown database {s}", .{schema});
+    }
+
+    /// ビューとトリガーの定義は main の外を参照できない。
+    /// 保存された定義に残るスキーマ名が main だけになるので、定義を読み直すときはスキーマ名を無視できる
+    fn expectOnlyMain(self: *Parser, kind: []const u8, defined: []const u8) Error!void {
+        for (self.qualified.items) |entry| {
+            if (!isMain(entry.schema)) return self.fail("{s} {s} cannot reference objects in database {s}", .{ kind, defined, entry.schema });
+        }
+    }
+
+    pub fn isMain(schema: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(schema, "main");
+    }
+
+    pub fn isTemp(schema: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(schema, "temp");
     }
 
     fn nameList(self: *Parser) Error![]const []const u8 {
@@ -514,6 +544,7 @@ pub const Parser = struct {
             return self.create(.{ .name = .{ .table = first, .column = second, .is_quoted = false } });
         }
         try self.mention(.qualifier);
+        try self.qualified.append(self.arena, .{ .name = second.ptr, .schema = first });
         self.advance();
         return self.create(.{ .name = .{ .table = second, .column = try self.name(), .is_quoted = false } });
     }
@@ -1262,7 +1293,8 @@ pub const Parser = struct {
 
     fn createTable(self: *Parser) Error!ast.CreateTable {
         const if_not_exists = try self.ifNotExists();
-        const table_name = try self.tableName(.target);
+        const table_name = try self.newName();
+        try self.mention(.target);
         const name_start = self.name_start;
         var table: ast.CreateTable = .{
             .name = table_name,
@@ -1546,7 +1578,7 @@ pub const Parser = struct {
 
     fn createIndex(self: *Parser, is_unique: bool) Error!ast.CreateIndex {
         const if_not_exists = try self.ifNotExists();
-        const index_name = try self.objectName();
+        const index_name = try self.newName();
         const name_start = self.name_start;
         try self.expect(.ON);
         const table = try self.name();
@@ -1595,12 +1627,13 @@ pub const Parser = struct {
 
     fn createView(self: *Parser) Error!ast.CreateView {
         const if_not_exists = try self.ifNotExists();
-        const view_name = try self.objectName();
+        const view_name = try self.newName();
         const name_start = self.name_start;
         const columns: []const []const u8 = if (self.at(.left_paren)) try self.parenthesizedNames() else &.{};
         try self.expect(.AS);
         const select_start = self.token.start;
         _ = try self.select();
+        try self.expectOnlyMain("view", view_name);
         if (self.parameters.count != 0) return self.fail("parameters are not allowed in views", .{});
         return .{
             .name = view_name,
@@ -1613,7 +1646,7 @@ pub const Parser = struct {
 
     fn createTrigger(self: *Parser) Error!ast.CreateTrigger {
         const if_not_exists = try self.ifNotExists();
-        const trigger_name = try self.objectName();
+        const trigger_name = try self.newName();
         const name_start = self.name_start;
         var timing: ast.TriggerTiming = .before;
         if (self.accept(.AFTER)) {
@@ -1633,6 +1666,7 @@ pub const Parser = struct {
         if (event == .update and self.accept(.OF)) update_columns = try self.nameList();
         try self.expect(.ON);
         const table = try self.tableName(.target);
+        try self.expectOnlyMain("trigger", trigger_name);
         if (self.accept(.FOR)) {
             try self.expect(.EACH);
             try self.expect(.ROW);
@@ -1650,6 +1684,7 @@ pub const Parser = struct {
         }
         self.advance();
         if (body.items.len == 0) return self.syntaxError();
+        try self.expectOnlyMain("trigger", trigger_name);
         if (self.parameters.count != 0) return self.fail("trigger cannot use variables", .{});
         return .{
             .name = trigger_name,
@@ -1736,7 +1771,9 @@ pub const Parser = struct {
 
     fn pragmaStatement(self: *Parser) Error!ast.Statement {
         self.advance();
+        const qualified_before = self.qualified.items.len;
         const pragma_name = try self.objectName();
+        try self.expectKnownSchema(qualified_before);
         var argument: ?[]const u8 = null;
         const has_parens = self.at(.left_paren);
         if (has_parens or self.at(.equal)) {
@@ -1819,8 +1856,10 @@ pub const Parser = struct {
             .REINDEX, .ANALYZE => {
                 const is_reindex = self.at(.REINDEX);
                 self.advance();
-                if (self.atName()) _ = try self.objectName();
-                return if (is_reindex) .reindex else .analyze;
+                const qualified_before = self.qualified.items.len;
+                const target = if (self.atName()) try self.objectName() else null;
+                try self.expectKnownSchema(qualified_before);
+                return if (is_reindex) .{ .reindex = target } else .{ .analyze = target };
             },
             .ATTACH => return self.fail("ATTACH is not supported", .{}),
             .EXPLAIN => return self.fail("EXPLAIN is not supported", .{}),

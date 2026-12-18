@@ -99,6 +99,7 @@ pub const Mutation = struct {
         const ctx = binder.ctx;
         var is_view = false;
         var definitions: []const *schema.Trigger = undefined;
+        if (ctx.isOutsideMain(name)) return binder.noSuchTable(name);
         const table: *const schema.Table = if (binder.schema.findTable(name)) |table| table: {
             if (table.root == schema.schema_root) return ctx.fail("table {s} may not be modified", .{name});
             if (table.is_read_only) return ctx.fail("table {s} uses unsupported features and is read-only", .{name});

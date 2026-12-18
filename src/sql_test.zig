@@ -268,6 +268,17 @@ test "エラーの文言を SQLite に合わせる" {
     try expectFresh("CREATE TABLE p(a, b); SELECT a FROM p ORDER BY max(max(a))", "error: misuse of aggregate function max()");
     try expectFresh("SELECT * FROM Main.nosuch", "error: no such table: Main.nosuch");
     try expectFresh("DROP INDEX main.nosuch", "error: no such index: main.nosuch");
+    // main 以外のスキーマには何もない
+    const outside = "CREATE TABLE p(a); INSERT INTO p VALUES(1);";
+    try expectFresh(outside ++ "SELECT * FROM temp.p", "error: no such table: temp.p");
+    try expectFresh(outside ++ "DROP TABLE xx.p", "error: no such table: xx.p");
+    try expectFresh(outside ++ "DROP TABLE IF EXISTS temp.p; SELECT main.p.a FROM main.p", "1");
+    try expectFresh(outside ++ "SELECT temp.p.a FROM p", "error: no such column: temp.p.a");
+    try expectFresh(outside ++ "CREATE TABLE xx.q(a)", "error: unknown database xx");
+    try expectFresh(outside ++ "CREATE VIEW v AS SELECT * FROM temp.p", "error: view v cannot reference objects in database temp");
+    try expectFresh(outside ++ "ANALYZE main.nosuch", "error: no such table: main.nosuch");
+    try expectFresh(outside ++ "REINDEX nosuch", "error: unable to identify the object to be reindexed");
+    try expectFresh(outside ++ "REINDEX p; REINDEX nocase; ANALYZE main; SELECT a FROM p", "1");
     // 起動しないトリガーの本体のエラーも、入れ子のトリガーを含めて知らせる
     const fired = "CREATE TABLE p(a); CREATE TABLE q(a); CREATE TRIGGER t1 AFTER DELETE ON p BEGIN INSERT INTO q VALUES(1); END;" ++
         "CREATE TRIGGER t2 AFTER INSERT ON q BEGIN DELETE FROM nosuch; END;";

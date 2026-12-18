@@ -632,7 +632,7 @@ pub const Statement = struct {
             .rollback => |name| if (name) |known| try db.rollbackToSavepoint(known) else try db.rollback(),
             .savepoint => |name| try db.savepoint(name),
             .release => |name| try db.releaseSavepoint(&self.ctx, name),
-            .analyze => {},
+            .analyze => |target| try ddl.checkAnalyzeTarget(&self.ctx, target),
             .pragma => |definition| {
                 const is_write = pragma.isWrite(definition.name, definition.argument != null) or
                     try pragma.changesAutoVacuum(&db.pager, definition.name, definition.argument != null);

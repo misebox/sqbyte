@@ -25,6 +25,13 @@ pub const Temp = struct {
         self.chunks.deinit(self.gpa);
     }
 
+    /// 確保した量。飛ばしたチャンクの空きも数える
+    pub fn usedBytes(self: *const Temp) usize {
+        var total = self.offset;
+        for (self.chunks.items[0..@min(self.current, self.chunks.items.len)]) |chunk| total += chunk.len;
+        return total;
+    }
+
     pub fn mark(self: *const Temp) Mark {
         return .{ .current = self.current, .offset = self.offset };
     }

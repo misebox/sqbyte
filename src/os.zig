@@ -28,6 +28,9 @@ const NoFile = struct {
     pub fn open(_: [:0]const u8, _: bool) Error!NoFile {
         return error.CantOpen;
     }
+    pub fn openTemporary(_: []const u8) Error!NoFile {
+        return error.CantOpen;
+    }
     pub fn close(_: NoFile) void {}
     pub fn read(_: NoFile, _: []u8, _: u64) Error!usize {
         return error.Io;
@@ -66,6 +69,16 @@ const PosixFile = struct {
         const read_only_fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (read_only_fd < 0) return error.CantOpen;
         return .{ .fd = read_only_fd, .read_only = true };
+    }
+
+    /// base に乱数を付けた名前でファイルを作り、すぐに名前を消す。閉じると内容も消える
+    pub fn openTemporary(base: []const u8) Error!PosixFile {
+        var buffer: [1024]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}-tmp{x:0>16}", .{ base, randomSeed() }, 0) catch return error.CantOpen;
+        const fd = c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        if (fd < 0) return error.CantOpen;
+        _ = c.unlink(path);
+        return .{ .fd = fd };
     }
 
     pub fn close(file: PosixFile) void {

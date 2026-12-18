@@ -58,7 +58,14 @@ const Savepoint = struct {
     page_count: u32,
     /// 外側も含め、取り消しで元に戻す必要がある最後のページ。途中で DB が縮むと page_count より大きい
     last_needed: u32,
-    originals: std.AutoHashMapUnmanaged(u32, []u8) = .empty,
+    originals: std.AutoHashMapUnmanaged(u32, Original) = .empty,
+};
+
+/// セーブポイントへ戻すための、ページの元の内容
+const Original = union(enum) {
+    memory: []u8,
+    /// 一時ファイルの中の、ページ単位の位置
+    record: u32,
 };
 
 /// 値は PRAGMA auto_vacuum の番号
@@ -93,6 +100,7 @@ pub const Pager = struct {
     journal_path: [:0]const u8,
     wal_path: [:0]const u8,
     shared_path: [:0]const u8,
+    statement_path: [:0]const u8,
     /// WAL モードの DB を一度読むと、閉じるまで開いたままにする。その間は DB ファイルの共有ロックも放さない
     wal: ?Wal = null,
     /// キャッシュの内容と一致する WAL の状態
@@ -132,6 +140,11 @@ pub const Pager = struct {
     /// 間を空けると、その間に使われたページを書き出しの対象から外せる
     spill_wait: u32 = 0,
     savepoints: std.ArrayList(Savepoint) = .empty,
+    /// セーブポイントがメモリーに持つ元の内容の合計
+    original_bytes: usize = 0,
+    /// メモリーの上限を超えた元の内容を置く一時ファイル。開いたら Pager を閉じるまで使い回す
+    statement_file: ?os.File = null,
+    statement_records: u32 = 0,
     next_savepoint_id: u64 = 1,
 
     pub fn open(gpa: Allocator, path: []const u8, create: bool) Error!Pager {
@@ -144,7 +157,10 @@ pub const Pager = struct {
         errdefer gpa.free(wal_path);
         const shared_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-shm" }, 0);
         errdefer gpa.free(shared_path);
+        const statement_path = try std.mem.concatWithSentinel(gpa, u8, &.{ path, "-stmtjrnl" }, 0);
+        errdefer gpa.free(statement_path);
         return .{
+            .statement_path = statement_path,
             .gpa = gpa,
             .file = if (is_memory) null else try os.File.open(owned_path, create),
             .path = owned_path,
@@ -174,6 +190,8 @@ pub const Pager = struct {
         self.dirty_pages.deinit(self.gpa);
         self.savepoints.deinit(self.gpa);
         if (self.file) |file| file.close();
+        if (self.statement_file) |file| file.close();
+        self.gpa.free(self.statement_path);
         self.gpa.free(self.path);
         self.gpa.free(self.journal_path);
         self.gpa.free(self.wal_path);
@@ -595,7 +613,7 @@ pub const Pager = struct {
                     const entry = try savepoint.originals.getOrPut(self.gpa, page.number);
                     if (!entry.found_existing) {
                         errdefer savepoint.originals.removeByPtr(entry.key_ptr);
-                        entry.value_ptr.* = try self.gpa.dupe(u8, page.data);
+                        entry.value_ptr.* = try self.saveOriginal(page.data);
                     }
                 }
                 page.saved_in = savepoint.id;
@@ -951,6 +969,40 @@ pub const Pager = struct {
 
     // ---- セーブポイント ----
 
+    fn saveOriginal(self: *Pager, data: []const u8) Error!Original {
+        const memory_limit = @as(usize, @max(self.cache_limit / 8, 16)) * self.page_size;
+        if (self.file != null and self.original_bytes >= memory_limit) {
+            // 一時ファイルを使えないときは、上限を超えてメモリーに置く
+            if (self.appendStatementRecord(data)) |record| return .{ .record = record } else |_| {}
+        }
+        const copy = try self.gpa.dupe(u8, data);
+        self.original_bytes += copy.len;
+        return .{ .memory = copy };
+    }
+
+    fn appendStatementRecord(self: *Pager, data: []const u8) Error!u32 {
+        const file = self.statement_file orelse opened: {
+            const opened = try os.File.open(self.statement_path, true);
+            // 名前を消しておくと、プロセスが途中で終わってもファイルが残らない
+            os.delete(self.statement_path) catch {};
+            self.statement_file = opened;
+            break :opened opened;
+        };
+        try file.write(data, @as(u64, self.statement_records) * self.page_size);
+        self.statement_records += 1;
+        return self.statement_records - 1;
+    }
+
+    fn restoreOriginal(self: *Pager, original: Original, data: []u8) Error!void {
+        switch (original) {
+            .memory => |bytes| @memcpy(data, bytes),
+            .record => |record| {
+                const file = self.statement_file orelse return error.Io;
+                if (try file.read(data, @as(u64, record) * self.page_size) != data.len) return error.Io;
+            },
+        }
+    }
+
     /// 返り値は rollbackToSavepoint / releaseSavepoint に渡す深さ
     pub fn pushSavepoint(self: *Pager) Error!usize {
         const outer_needed = if (self.savepoints.lastPtr()) |outer| outer.last_needed else 0;
@@ -974,7 +1026,7 @@ pub const Pager = struct {
                     const is_needed = entry.key_ptr.* <= outer.last_needed and !outer.originals.contains(entry.key_ptr.*);
                     if (!is_needed) continue;
                     outer.originals.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
-                    entry.value_ptr.* = &.{};
+                    entry.value_ptr.* = .{ .record = 0 };
                 }
             }
             _ = self.savepoints.pop();
@@ -995,7 +1047,7 @@ pub const Pager = struct {
                 const page = cached orelse if (self.spilled_page_count != 0) try self.load(entry.key_ptr.*) else continue;
                 defer if (cached == null) self.release(page);
                 try self.markDirty(page);
-                @memcpy(page.data, entry.value_ptr.*);
+                try self.restoreOriginal(entry.value_ptr.*, page.data);
                 page.saved_in = 0;
                 page.is_verified = false;
             }
@@ -1018,9 +1070,17 @@ pub const Pager = struct {
 
     fn freeOriginals(self: *Pager, savepoint: *Savepoint) void {
         var values = savepoint.originals.valueIterator();
-        while (values.next()) |original| self.gpa.free(original.*);
+        while (values.next()) |original| switch (original.*) {
+            .memory => |bytes| {
+                self.original_bytes -= bytes.len;
+                self.gpa.free(bytes);
+            },
+            .record => {},
+        };
         savepoint.originals.deinit(self.gpa);
         savepoint.originals = .empty;
+        // 残っているセーブポイントが一時ファイルの内容を指していることがある。全部なくなったら先頭から使い直す
+        if (self.savepoints.items.len == 0) self.statement_records = 0;
     }
 
     // ---- ヘッダー ----

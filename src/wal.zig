@@ -172,6 +172,8 @@ pub const Wal = struct {
     segments: std.ArrayList(os.MappedBytes) = .empty,
     /// 読み取りを始めた時点の状態。書き込むと進む
     header: IndexHeader = .{},
+    /// 未コミットのフレームを追加する前のヘッダー
+    uncommitted_from: ?IndexHeader = null,
     read_lock: ?u32 = null,
     /// これより前のフレームは DB ファイルへ書き戻してある
     first_needed_frame: u32 = 1,
@@ -565,8 +567,10 @@ pub const Wal = struct {
 
     pub const Durability = struct { syncs_header: bool, syncs_commit: bool };
 
-    /// pages を 1 つのコミットとして追加する。失敗したら、何も追加していないのと同じ
+    /// pages を追加する。page_count が 0 でなければ、それまでの未コミットのフレームと合わせて 1 つのコミットになる。
+    /// 0 なら未コミットのフレームになり、この接続だけが読める。失敗したら、何も追加していないのと同じ
     pub fn append(self: *Wal, pages: []const *Page, page_count: u32, durability: Durability) Error!void {
+        const is_commit = page_count != 0;
         const page_size: u32 = @intCast(pages[0].data.len);
         try self.restartIfBackfilled();
         const before = self.header;
@@ -583,7 +587,7 @@ pub const Wal = struct {
         var offset = frameOffset(before.last_frame + 1, page_size);
         for (pages, 1..) |page, position| {
             const frame = buffer[used..][0..frame_size];
-            writeWords(frame[0..8], &.{ page.number, if (position == pages.len) page_count else 0 });
+            writeWords(frame[0..8], &.{ page.number, if (is_commit and position == pages.len) page_count else 0 });
             frame[8..16].* = self.header.salt;
             @memcpy(frame[frame_header_size..], page.data);
             sum = self.frameChecksum(frame, sum);
@@ -594,17 +598,29 @@ pub const Wal = struct {
             offset += used;
             used = 0;
         }
-        if (durability.syncs_commit) try self.log.sync();
+        if (is_commit and durability.syncs_commit) try self.log.sync();
 
         for (pages, before.last_frame + 1..) |page, frame| {
             const table = try self.tableOf(@intCast(frame));
             try table.add(@intCast(frame), page.number, before.last_frame);
         }
         self.header.last_frame += @intCast(pages.len);
-        self.header.page_count = page_count;
         self.header.frame_checksum = sum;
+        if (!is_commit) {
+            // 共有領域のヘッダーは書き換えないので、ほかの接続は未コミットのフレームを読まない
+            if (self.uncommitted_from == null) self.uncommitted_from = before;
+            return;
+        }
+        self.uncommitted_from = null;
+        self.header.page_count = page_count;
         self.header.change_count +%= 1;
         self.publishHeader();
+    }
+
+    /// 未コミットのフレームを捨てる
+    pub fn undo(self: *Wal) void {
+        if (self.uncommitted_from) |header| self.header = header;
+        self.uncommitted_from = null;
     }
 
     // ---- チェックポイント ----

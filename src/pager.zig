@@ -709,39 +709,50 @@ pub const Pager = struct {
     /// 書き出した後は、コミットかロールバックまで排他ロックを持つ
     fn spill(self: *Pager) Error!void {
         const file = self.file orelse return;
-        if (!self.in_write or self.activeWal() != null) return;
-        // ジャーナルを同期してから排他ロックを取る。同期の間は、ほかの接続がまだ読める
+        if (!self.in_write) return;
         self.sortDirtyPages();
-        try self.journalSegment(file, false);
-        if (self.lock != .exclusive) {
-            self.tryLockExclusive() catch |err| {
-                file.lock(.none, pending_byte, 1) catch {};
-                return err;
-            };
-            self.lock = .exclusive;
+        const wal = self.activeWal();
+        if (wal == null) {
+            // ジャーナルを同期してから排他ロックを取る。同期の間は、ほかの接続がまだ読める。
+            // journalSegment は番号順に並んだ一覧を読むので、下で並べ替える前に呼ぶ
+            try self.journalSegment(file, false);
+            if (self.lock != .exclusive) {
+                self.tryLockExclusive() catch |err| {
+                    file.lock(.none, pending_byte, 1) catch {};
+                    return err;
+                };
+                self.lock = .exclusive;
+            }
         }
+        const dirty = self.dirty_pages.items;
         // 次に試すまでに読み込む数だけ空けば足りる。多く書くと、同じページを何度も書くことになる
-        var budget = self.spillBatch();
-        var end: usize = 0;
-        while (end < self.dirty_pages.items.len and budget > 0) : (end += 1) {
-            const page = self.dirty_pages.items[end];
+        const budget = self.spillBatch();
+        var count: usize = 0;
+        for (dirty, 0..) |page, i| {
+            if (count == budget) break;
             if (!self.canSpill(page)) continue;
-            self.spilled_page_count = @max(self.spilled_page_count, page.number);
-            try file.write(page.data, self.pageOffset(page.number));
-            budget -= 1;
+            std.mem.swap(*Page, &dirty[count], &dirty[i]);
+            count += 1;
+        }
+        const chosen = dirty[0..count];
+        if (wal) |log| {
+            if (count > 0) try log.append(chosen, 0, .{ .syncs_header = self.synchronous != .off, .syncs_commit = false });
+        } else {
+            for (chosen) |page| {
+                // 途中で失敗しても、ここまでに書いたページをロールバックで戻せるようにする
+                self.spilled_page_count = @max(self.spilled_page_count, page.number);
+                try file.write(page.data, self.pageOffset(page.number));
+            }
         }
         // 全て書けてから印を外す。途中で失敗したら、どのページも変更済みのまま残る
-        var kept: usize = 0;
-        for (self.dirty_pages.items, 0..) |page, i| {
-            if (i < end and self.canSpill(page)) {
-                page.dirty = false;
-                continue;
-            }
-            page.recently_used = false;
-            self.dirty_pages.items[kept] = page;
-            kept += 1;
+        for (chosen) |page| {
+            self.spilled_page_count = @max(self.spilled_page_count, page.number);
+            page.dirty = false;
         }
-        self.dirty_pages.items.len = kept;
+        // 残したページは、次の書き出しまでに使われなければ対象になる
+        for (dirty[count..]) |page| page.recently_used = false;
+        std.mem.copyForwards(*Page, dirty[0 .. dirty.len - count], dirty[count..]);
+        self.dirty_pages.items.len -= count;
     }
 
     /// 1 回に書き出すページの数。書き出しのたびにジャーナルを同期するので、小さいキャッシュでも少なくしすぎない
@@ -914,9 +925,11 @@ pub const Pager = struct {
             }
             self.page_count = self.file_page_count;
         } else {
-            self.closeJournal();
-            // 戻せなければジャーナルがファイルに残り、次に開いたときに復旧する
-            self.playJournal(self.file.?) catch {};
+            if (self.activeWal()) |wal| wal.undo() else {
+                self.closeJournal();
+                // 戻せなければジャーナルがファイルに残り、次に開いたときに復旧する
+                self.playJournal(self.file.?) catch {};
+            }
             self.spilled_page_count = 0;
             self.page_count = self.file_page_count;
             // 書き出したページは、変更済みの印がなくてもコミット前の内容を持つ

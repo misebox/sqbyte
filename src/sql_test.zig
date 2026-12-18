@@ -663,6 +663,15 @@ test "昇順の挿入で増えたインデックスも、削除して縮めら�
     , "ok\n69|76035\nok");
 }
 
+test "GLOB と LIKE の前方一致は、インデックスの文字列と BLOB の範囲を読む" {
+    try expectFresh(
+        \\CREATE TABLE t(b TEXT, n TEXT COLLATE NOCASE); CREATE INDEX tb ON t(b); CREATE INDEX tn ON t(n);
+        \\INSERT INTO t VALUES('ab1', 'AB1'), (x'616232', x'416232'), ('ac', 'ac'), ('Ab3', 'aB3'), (NULL, NULL);
+        \\SELECT typeof(b), b FROM t WHERE b GLOB 'ab*' ORDER BY b DESC;
+        \\SELECT typeof(n), n FROM t WHERE n LIKE 'ab%' ORDER BY n;
+    , "blob|ab2\ntext|ab1\ntext|AB1\ntext|aB3\nblob|Ab2");
+}
+
 test "バイト列への保存と読み込み" {
     const source = try Database.open(testing.allocator, ":memory:", .{});
     defer source.close();

@@ -65,6 +65,8 @@ pub const Path = struct {
     upper: ?Bound = null,
     is_reverse: bool = false,
     skips_null: bool = false,
+    /// 範囲の両端が文字列のとき、同じバイト列の BLOB の範囲も続けて走査する。GLOB / LIKE の前方一致に使う
+    also_blobs: bool = false,
 };
 
 // ---- 行の復号 ----
@@ -161,6 +163,9 @@ pub const TableScan = struct {
     is_row_loaded: bool = false,
     is_started: bool = false,
     is_exhausted: bool = false,
+    /// also_blobs の走査で、BLOB の範囲を読んでいるか
+    reads_blobs: bool = false,
+    reads_blobs_first: bool = false,
     /// null なら、インデックスの行から必要になったときに読む
     known_rowid: ?i64 = 0,
     /// 等値条件の値。範囲条件の値のために 1 つ余分に持つ
@@ -248,6 +253,9 @@ pub const TableScan = struct {
         const index = self.path.index.?;
         const is_descending = position < index.columns.len and index.columns[position].is_descending;
         if (is_descending) std.mem.swap(EvaluatedBound, &lower, &upper);
+        // BLOB は文字列より後に並ぶ。走査が値の降順に進むなら、BLOB の範囲を先に読む
+        self.reads_blobs_first = self.path.also_blobs and is_descending != self.path.is_reverse;
+        self.reads_blobs = self.reads_blobs_first;
         self.start = lower.edge();
         self.stop = upper.edge();
         if (self.path.is_reverse) std.mem.swap(?Edge, &self.start, &self.stop);
@@ -369,6 +377,13 @@ pub const TableScan = struct {
                 self.known_rowid = null;
                 if (try self.isWithinRange()) return true;
             }
+            if (self.path.also_blobs) {
+                self.reads_blobs = !self.reads_blobs;
+                if (self.reads_blobs != self.reads_blobs_first) {
+                    self.is_started = false;
+                    continue;
+                }
+            }
             self.next_candidate += 1;
             if (self.multiple == null or self.next_candidate >= self.candidates.len) break;
             self.is_started = false;
@@ -384,18 +399,22 @@ pub const TableScan = struct {
             if (prefix.len == 0) return if (is_reverse) self.index_cursor.last() else self.index_cursor.first();
             return if (is_reverse) self.index_cursor.seekKeyBackward(prefix, .after_equal) else self.index_cursor.seekKeyForward(prefix, .before_equal);
         };
-        self.key[prefix.len] = edge.value;
+        self.key[prefix.len] = self.edgeValue(edge);
         return if (is_reverse)
             self.index_cursor.seekKeyBackward(self.key, if (edge.is_inclusive) .after_equal else .before_equal)
         else
             self.index_cursor.seekKeyForward(self.key, if (edge.is_inclusive) .before_equal else .after_equal);
     }
 
+    fn edgeValue(self: *const TableScan, edge: Edge) Value {
+        return if (self.reads_blobs and edge.value == .text) .{ .blob = edge.value.text } else edge.value;
+    }
+
     fn isWithinRange(self: *TableScan) Error!bool {
         const prefix = self.key[0..self.path.equalities.len];
         const payload = &self.index_row.cell.payload;
         const edge = self.stop orelse return prefix.len == 0 or try self.index_cursor.compareCurrentTo(payload, prefix) == .eq;
-        self.key[prefix.len] = edge.value;
+        self.key[prefix.len] = self.edgeValue(edge);
         const order = try self.index_cursor.compareCurrentTo(payload, self.key);
         if (order == .eq) return edge.is_inclusive;
         const is_before_stop = order == if (self.path.is_reverse) std.math.Order.gt else .lt;

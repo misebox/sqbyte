@@ -128,17 +128,28 @@ const Shell = struct {
     }
 };
 
-fn readStandardInput(gpa: Allocator) ![]u8 {
+/// 標準入力を、終わりまで読めた文から実行する。入力の全体はメモリーに置かない
+fn runStandardInput(shell: *Shell) !void {
     var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(shell.gpa);
     const chunk_size = 64 * 1024;
     while (true) {
-        try input.ensureUnusedCapacity(gpa, chunk_size);
+        // 1 文が長いときは読む量を増やし、文の終わりを探し直す回数を抑える
+        try input.ensureUnusedCapacity(shell.gpa, @max(chunk_size, input.items.len));
         const spare = input.unusedCapacitySlice();
         const n = std.c.read(0, spare.ptr, spare.len);
         if (n < 0) return error.ReadFailed;
-        if (n == 0) return input.items;
+        if (n == 0) break;
         input.items.len += @intCast(n);
+
+        var complete: usize = 0;
+        while (sqbyte.statementEnd(input.items[complete..])) |end| complete += end;
+        try shell.run(input.items[0..complete]);
+        const rest = input.items.len - complete;
+        std.mem.copyForwards(u8, input.items[0..rest], input.items[complete..]);
+        input.items.len = rest;
     }
+    try shell.run(input.items);
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -163,6 +174,6 @@ fn start(gpa: Allocator, args: std.process.Args) !u8 {
     const db = try sqbyte.Database.open(gpa, options.path.?, .{});
     defer db.close();
     var shell: Shell = .{ .gpa = gpa, .db = db, .options = options, .output = .{ .gpa = gpa } };
-    try shell.run(options.sql orelse try readStandardInput(gpa));
+    if (options.sql) |sql| try shell.run(sql) else try runStandardInput(&shell);
     return @intFromBool(shell.has_failed);
 }

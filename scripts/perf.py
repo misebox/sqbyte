@@ -3,6 +3,7 @@
 
 使い方: scripts/perf.py --sqlite <sqlite3 の CLI> [--sqbyte <sqbyte の CLI>] [--runs N] [語...]
 
+先に `zig build -Doptimize=fast` を実行する。ほかの `zig build` は zig-out/bin/sqbyte をデバッグビルドで置き換える。
 語を付けると、名前にその語を含む項目だけを実行する。
 どの項目も同じ SQL を両方の CLI で別のプロセスとして実行し、最短の時間と最大のメモリーを比べる。
 """

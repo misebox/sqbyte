@@ -645,18 +645,38 @@ pub const TableWriter = struct {
         try self.encodeRow(row);
         switch (identity) {
             .rowid => |rowid| {
-                if (rowid == self.fresh_rowid) {
-                    try self.cursor.appendRow(rowid, self.buffer.items);
-                    self.appended_rowid = rowid;
-                    self.appended_at = self.ctx.db.pager.cell_writes;
-                    self.appended_tree = self.ctx.db.pager.tree_version;
-                    return;
-                }
+                if (rowid == self.fresh_rowid) return self.appendBuffer(rowid);
                 if (try self.cursor.seekRowid(rowid)) return error.Corrupt;
                 try self.cursor.insertRow(rowid, self.buffer.items);
             },
             .key => |key| try self.cursor.insertKey(key, self.buffer.items),
         }
+    }
+
+    inline fn appendBuffer(self: *TableWriter, rowid: i64) Error!void {
+        try self.cursor.appendRow(rowid, self.buffer.items);
+        self.appended_rowid = rowid;
+        self.appended_at = self.ctx.db.pager.cell_writes;
+        self.appended_tree = self.ctx.db.pager.tree_version;
+    }
+
+    /// 符号化済みのレコードを、検査なしで書く。制約・インデックス・トリガーのない表にだけ使う。
+    /// rowid を渡すなら、既にあるどの行よりも大きい値にする
+    pub fn insertEncoded(self: *TableWriter, rowid: ?i64, bytes: []const u8) Error!void {
+        try self.failIfPinned();
+        self.buffer.clearRetainingCapacity();
+        try self.buffer.appendSlice(self.ctx.gpa, bytes);
+        self.fresh_rowid = null;
+        defer self.fresh_rowid = null;
+        const chosen = rowid orelse try self.nextRowid();
+        if (rowid != null or self.fresh_rowid == chosen) {
+            try self.appendBuffer(chosen);
+        } else {
+            if (try self.cursor.seekRowid(chosen)) return error.Corrupt;
+            try self.cursor.insertRow(chosen, self.buffer.items);
+        }
+        self.ctx.db.countChange();
+        self.ctx.db.last_insert_rowid = chosen;
     }
 
     /// values の rowid の別名列が NULL なら、新しい番号を割り当てて書き戻す

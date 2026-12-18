@@ -262,6 +262,14 @@ test "エラーの文言を SQLite に合わせる" {
     try expectFresh("WITH i(x) AS (SELECT 1, 2 UNION ALL SELECT 1) SELECT * FROM i", "error: table i has 2 values for 1 columns");
 }
 
+test "同じイベントのトリガーは、後から作ったものから実行する" {
+    try expectFresh("CREATE TABLE t(a); CREATE TABLE log(x);" ++
+        "CREATE TRIGGER a1 AFTER INSERT ON t BEGIN INSERT INTO log VALUES('a1'); END;" ++
+        "CREATE TRIGGER b1 BEFORE INSERT ON t BEGIN INSERT INTO log VALUES('b1'); END;" ++
+        "CREATE TRIGGER a2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES('a2'); END;" ++
+        "INSERT INTO t VALUES(1); SELECT group_concat(x, ' ') FROM (SELECT x FROM log ORDER BY rowid)", "b1 a2 a1");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

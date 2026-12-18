@@ -265,7 +265,8 @@ pub const Schema = struct {
     fn attachTriggers(self: *Schema, arena: Allocator) Error!void {
         for (self.triggers.items) |trigger| {
             const target = if (self.findTable(trigger.table)) |table| &table.triggers else if (self.findView(trigger.table)) |view| &view.triggers else continue;
-            target.* = try std.mem.concat(arena, *Trigger, &.{ target.*, &.{trigger} });
+            // SQLite と同じく、後から作ったトリガーを先に実行する
+            target.* = try std.mem.concat(arena, *Trigger, &.{ &.{trigger}, target.* });
         }
     }
 

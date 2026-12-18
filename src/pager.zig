@@ -74,6 +74,18 @@ pub const Synchronous = enum(u8) {
 
 const LockLevel = enum { none, shared, reserved, exclusive };
 
+/// 書き込みトランザクションの間に書いているロールバックジャーナル。
+/// 書き出しのたびに 1 つの区画 (ヘッダーとレコードの並び) を足す。区画は同期してから DB ファイルを書くので、
+/// 途中で止まっても、同期済みの区画だけで DB を元に戻せる
+const Journal = struct {
+    file: os.File,
+    /// 次の区画を書く位置
+    position: u64 = 0,
+    nonce: u32,
+    /// 元の内容を書いたページ。添字はページ番号
+    saved: std.DynamicBitSetUnmanaged,
+};
+
 pub const Pager = struct {
     gpa: Allocator,
     file: ?os.File,
@@ -112,6 +124,13 @@ pub const Pager = struct {
     /// ページを組み直すときに、元の内容を置く領域
     scratch: []u8 = &.{},
     dirty_pages: std.ArrayList(*Page) = .empty,
+    journal: ?Journal = null,
+    /// コミット前の内容を書き出した最後のページ。書き出していなければ 0。
+    /// 0 でない間は、DB ファイルと、変更済みでないキャッシュのページが、コミット前の内容を持つ
+    spilled_page_count: u32 = 0,
+    /// 次の書き出しを試すまでに読み込むページの数。
+    /// 間を空けると、その間に使われたページを書き出しの対象から外せる
+    spill_wait: u32 = 0,
     savepoints: std.ArrayList(Savepoint) = .empty,
     next_savepoint_id: u64 = 1,
 
@@ -176,9 +195,14 @@ pub const Pager = struct {
             return page;
         }
         if (number == 0 or number > self.page_count) return error.Corrupt;
+        return self.load(number);
+    }
+
+    /// キャッシュにないページを読み込む
+    fn load(self: *Pager, number: u32) Error!*Page {
         const page = try self.addPage(number);
         errdefer self.removePage(page);
-        if (number <= self.file_page_count) {
+        if (number <= @max(self.file_page_count, self.spilled_page_count)) {
             try self.readCommitted(number, page.data);
         } else @memset(page.data, 0);
         page.pins = 1;
@@ -216,6 +240,17 @@ pub const Pager = struct {
         if (self.file != null and self.pages.items.len >= self.cache_limit) {
             self.evictOne();
             self.evictOne();
+            // 変更済みでないページを追い出せる間は書き出さない。書き出すと、コミットまでほかの接続が読めなくなる
+            if (self.pages.items.len >= self.cache_limit) {
+                if (self.spill_wait > 0) {
+                    self.spill_wait -= 1;
+                } else if (self.dirty_pages.items.len >= self.cache_limit / 2) {
+                    // 書き出せなくても、キャッシュが上限を超えるだけで続けられる。そのときは次に試すまでの間を長くする
+                    self.spill_wait = if (self.spill()) |_| self.spillBatch() else |_| self.cache_limit;
+                    self.evictOne();
+                    self.evictOne();
+                }
+            }
         }
         if (self.pages.items.len >= self.buckets.len) try self.growBuckets();
         try self.pages.ensureUnusedCapacity(self.gpa, 1);
@@ -256,7 +291,7 @@ pub const Pager = struct {
     }
 
     fn removePage(self: *Pager, page: *Page) void {
-        self.removePageAt(std.mem.findScalar(*Page, self.pages.items, page).?);
+        self.removePageAt(self.pageIndex(page));
     }
 
     fn removePageAt(self: *Pager, index: usize) void {
@@ -577,7 +612,7 @@ pub const Pager = struct {
 
     pub fn commit(self: *Pager) Error!void {
         if (!self.in_write) return;
-        if (self.dirty_pages.items.len != 0) {
+        if (self.dirty_pages.items.len != 0 or self.spilled_page_count != 0) {
             if (self.activeWal()) |wal| {
                 // 他の接続は WAL の状態で変更に気づくので、ページ 1 を毎回書く必要はない
                 const is_first_dirty = if (self.lookup(1)) |first| first.dirty else false;
@@ -628,73 +663,152 @@ pub const Pager = struct {
         self.needs_checkpoint = self.auto_checkpoint != 0 and wal.header.last_frame >= self.auto_checkpoint;
     }
 
+    /// 失敗したら、呼び出し側が rollback を呼ぶ。DB ファイルはそこでジャーナルから戻す
     fn commitToFile(self: *Pager, file: os.File) Error!void {
         self.sortDirtyPages();
-        try self.writeJournal(file);
-        self.retryWhileBusy(tryLockExclusive) catch |err| {
-            file.lock(.none, pending_byte, 1) catch {};
-            os.delete(self.journal_path) catch {};
-            return err;
-        };
-        self.lock = .exclusive;
-        errdefer {
-            // ジャーナルから戻せなければファイルに残し、次に開いたときに復旧する
-            self.playJournal(file) catch {};
+        try self.journalSegment(file, true);
+        if (self.lock != .exclusive) {
+            self.retryWhileBusy(tryLockExclusive) catch |err| {
+                file.lock(.none, pending_byte, 1) catch {};
+                return err;
+            };
+            self.lock = .exclusive;
         }
+        const file_end = @max(self.file_page_count, self.spilled_page_count);
+        self.spilled_page_count = @max(self.spilled_page_count, self.page_count);
         for (self.dirty_pages.items) |page| {
             if (page.number <= self.page_count) try file.write(page.data, self.pageOffset(page.number));
         }
-        if (self.page_count < self.file_page_count) try file.truncate(self.pageOffset(self.page_count + 1));
+        if (self.page_count < file_end) try file.truncate(self.pageOffset(self.page_count + 1));
         if (self.synchronous != .off) try file.sync();
+        self.closeJournal();
         try os.delete(self.journal_path);
         if (self.synchronous != .off) os.syncParentDirectory(self.path);
         self.change_counter +%= 1;
     }
 
-    fn writeJournal(self: *Pager, file: os.File) Error!void {
-        const journal = try os.File.open(self.journal_path, true);
-        defer journal.close();
-        if (journal.read_only) return error.CantOpen;
-        const nonce: u32 = @truncate(os.randomSeed());
+    /// 変更済みで使用中でないページを DB ファイルへ書き出し、キャッシュから追い出せるようにする。
+    /// 書き出した後は、コミットかロールバックまで排他ロックを持つ
+    fn spill(self: *Pager) Error!void {
+        const file = self.file orelse return;
+        if (!self.in_write or self.activeWal() != null) return;
+        // ジャーナルを同期してから排他ロックを取る。同期の間は、ほかの接続がまだ読める
+        self.sortDirtyPages();
+        try self.journalSegment(file, false);
+        if (self.lock != .exclusive) {
+            self.tryLockExclusive() catch |err| {
+                file.lock(.none, pending_byte, 1) catch {};
+                return err;
+            };
+            self.lock = .exclusive;
+        }
+        // 次に試すまでに読み込む数だけ空けば足りる。多く書くと、同じページを何度も書くことになる
+        var budget = self.spillBatch();
+        var end: usize = 0;
+        while (end < self.dirty_pages.items.len and budget > 0) : (end += 1) {
+            const page = self.dirty_pages.items[end];
+            if (!self.canSpill(page)) continue;
+            self.spilled_page_count = @max(self.spilled_page_count, page.number);
+            try file.write(page.data, self.pageOffset(page.number));
+            budget -= 1;
+        }
+        // 全て書けてから印を外す。途中で失敗したら、どのページも変更済みのまま残る
+        var kept: usize = 0;
+        for (self.dirty_pages.items, 0..) |page, i| {
+            if (i < end and self.canSpill(page)) {
+                page.dirty = false;
+                continue;
+            }
+            page.recently_used = false;
+            self.dirty_pages.items[kept] = page;
+            kept += 1;
+        }
+        self.dirty_pages.items.len = kept;
+    }
+
+    /// 1 回に書き出すページの数。書き出しのたびにジャーナルを同期するので、小さいキャッシュでも少なくしすぎない
+    fn spillBatch(self: *const Pager) u32 {
+        return @max(self.cache_limit / 8, 16);
+    }
+
+    /// 使用中のページは、write を呼び直さずに書き換えられることがあるので書き出さない。
+    /// 前の書き出しの後に使われたページも残す。すぐにまた書き換えられることが多い
+    fn canSpill(self: *const Pager, page: *const Page) bool {
+        return page.pins == 0 and !page.recently_used and page.number <= self.page_count;
+    }
+
+    /// まだ書いていない元の内容を、1 つの区画としてジャーナルに足して同期する。
+    /// dirty_pages は番号順に並んでいること。is_commit なら、切り詰めで消えるページの内容も書く
+    fn journalSegment(self: *Pager, file: os.File, is_commit: bool) Error!void {
+        if (self.journal == null) {
+            const journal_file = try os.File.open(self.journal_path, true);
+            errdefer journal_file.close();
+            if (journal_file.read_only) return error.CantOpen;
+            self.journal = .{
+                .file = journal_file,
+                .nonce = @truncate(os.randomSeed()),
+                .saved = try .initEmpty(self.gpa, self.file_page_count + 1),
+            };
+        }
+        const journal = &self.journal.?;
+
+        var numbers: std.ArrayList(u32) = .empty;
+        defer numbers.deinit(self.gpa);
+        for (self.dirty_pages.items) |page| {
+            if (page.number > self.file_page_count) break;
+            if (!journal.saved.isSet(page.number)) try numbers.append(self.gpa, page.number);
+        }
+        if (is_commit) {
+            var number = self.page_count + 1;
+            while (number <= self.file_page_count) : (number += 1) {
+                if (journal.saved.isSet(number)) continue;
+                if (self.lookup(number)) |page| if (page.dirty) continue;
+                try numbers.append(self.gpa, number);
+            }
+        }
+        // 最初の区画は、レコードがなくても書く。復旧のときに、ファイルを元の大きさへ切り詰めるのに使う
+        const is_first = journal.position == 0;
+        if (numbers.items.len == 0 and !is_first) return;
 
         var buffer: std.ArrayList(u8) = .empty;
         defer buffer.deinit(self.gpa);
         try buffer.resize(self.gpa, journal_sector_size);
         @memset(buffer.items, 0);
-
-        var offset: u64 = 0;
-        var record_count: u32 = 0;
+        var offset = journal.position;
         const flush_threshold = 256 * 1024;
-        var lowest_kept: u32 = self.page_count + 1;
-        for (self.dirty_pages.items) |page| {
-            if (page.number > self.file_page_count) break;
-            try self.appendJournalRecord(file, &buffer, page.number, nonce);
-            record_count += 1;
+        for (numbers.items) |number| {
+            try self.appendJournalRecord(file, &buffer, number, journal.nonce);
             if (buffer.items.len >= flush_threshold) {
-                try journal.write(buffer.items, offset);
+                try journal.file.write(buffer.items, offset);
                 offset += buffer.items.len;
                 buffer.clearRetainingCapacity();
             }
         }
-        while (lowest_kept <= self.file_page_count) : (lowest_kept += 1) {
-            if (self.lookup(lowest_kept)) |page| if (page.dirty) continue;
-            try self.appendJournalRecord(file, &buffer, lowest_kept, nonce);
-            record_count += 1;
-        }
-        try journal.write(buffer.items, offset);
+        try journal.file.write(buffer.items, offset);
+        offset += buffer.items.len;
 
+        // ヘッダーは最後に書く。それまでは区画がないものとして読まれる
         var header: [28]u8 = undefined;
         @memcpy(header[0..8], &journal_magic);
-        std.mem.writeInt(u32, header[8..12], record_count, .big);
-        std.mem.writeInt(u32, header[12..16], nonce, .big);
+        std.mem.writeInt(u32, header[8..12], @intCast(numbers.items.len), .big);
+        std.mem.writeInt(u32, header[12..16], journal.nonce, .big);
         std.mem.writeInt(u32, header[16..20], self.file_page_count, .big);
         std.mem.writeInt(u32, header[20..24], journal_sector_size, .big);
         std.mem.writeInt(u32, header[24..28], self.page_size, .big);
-        try journal.write(&header, 0);
+        try journal.file.write(&header, journal.position);
         if (self.synchronous != .off) {
-            try journal.sync();
-            os.syncParentDirectory(self.path);
+            try journal.file.sync();
+            if (is_first) os.syncParentDirectory(self.path);
         }
+        journal.position = std.mem.alignForward(u64, offset, journal_sector_size);
+        for (numbers.items) |number| journal.saved.set(number);
+    }
+
+    fn closeJournal(self: *Pager) void {
+        const journal = if (self.journal) |*open_journal| open_journal else return;
+        journal.file.close();
+        journal.saved.deinit(self.gpa);
+        self.journal = null;
     }
 
     fn appendJournalRecord(self: *Pager, file: os.File, buffer: *std.ArrayList(u8), number: u32, nonce: u32) Error!void {
@@ -767,25 +881,54 @@ pub const Pager = struct {
         if (!self.in_write) return;
         self.tree_version += 1;
         if (self.file == null) {
-            self.rollbackToSavepoint(0);
+            // メモリ上の DB では、ページを読み込まないので失敗しない
+            self.rollbackToSavepoint(0) catch {};
             for (self.dirty_pages.items) |page| page.dirty = false;
             self.dirty_pages.clearRetainingCapacity();
-        } else {
+        } else if (self.spilled_page_count == 0) {
+            if (self.journal != null) {
+                self.closeJournal();
+                os.delete(self.journal_path) catch {};
+            }
             while (self.dirty_pages.pop()) |page| {
                 page.dirty = false;
-                self.discard(page);
+                self.discard(self.pageIndex(page));
             }
             self.page_count = self.file_page_count;
+        } else {
+            self.closeJournal();
+            // 戻せなければジャーナルがファイルに残り、次に開いたときに復旧する
+            self.playJournal(self.file.?) catch {};
+            self.spilled_page_count = 0;
+            self.page_count = self.file_page_count;
+            // 書き出したページは、変更済みの印がなくてもコミット前の内容を持つ
+            self.dirty_pages.clearRetainingCapacity();
+            var i = self.pages.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.pages.items[i].dirty = false;
+                self.discard(i);
+            }
         }
         self.finishWrite();
     }
 
-    fn discard(self: *Pager, page: *Page) void {
-        if (page.pins == 0) return self.removePage(page);
+    fn pageIndex(self: *const Pager, page: *Page) usize {
+        return std.mem.findScalar(*Page, self.pages.items, page).?;
+    }
+
+    /// キャッシュのページを、最後にコミットされた内容に戻す。使用中でなければキャッシュから外す
+    fn discard(self: *Pager, index: usize) void {
+        const page = self.pages.items[index];
+        if (page.pins == 0) return self.removePageAt(index);
+        page.saved_in = 0;
+        page.is_verified = false;
         self.readCommitted(page.number, page.data) catch @memset(page.data, 0);
     }
 
     fn finishWrite(self: *Pager) void {
+        self.spilled_page_count = 0;
+        self.spill_wait = 0;
         while (self.savepoints.pop()) |popped| {
             var savepoint = popped;
             self.freeOriginals(&savepoint);
@@ -839,16 +982,22 @@ pub const Pager = struct {
         }
     }
 
-    /// 指定した深さのセーブポイントは有効なまま残る
-    pub fn rollbackToSavepoint(self: *Pager, depth: usize) void {
+    /// 指定した深さのセーブポイントは有効なまま残る。
+    /// 失敗したら途中まで戻した状態が残るので、呼び出し側はトランザクション全体を取り消す
+    pub fn rollbackToSavepoint(self: *Pager, depth: usize) Error!void {
         self.tree_version += 1;
         while (self.savepoints.items.len > depth) {
             const savepoint = &self.savepoints.items[self.savepoints.items.len - 1];
             var entries = savepoint.originals.iterator();
             while (entries.next()) |entry| {
-                const page = self.lookup(entry.key_ptr.*) orelse continue;
+                // 書き出してキャッシュから外したページは、読み込んでから戻す
+                const cached = self.lookup(entry.key_ptr.*);
+                const page = cached orelse if (self.spilled_page_count != 0) try self.load(entry.key_ptr.*) else continue;
+                defer if (cached == null) self.release(page);
+                try self.markDirty(page);
                 @memcpy(page.data, entry.value_ptr.*);
                 page.saved_in = 0;
+                page.is_verified = false;
             }
             self.page_count = savepoint.page_count;
             self.freeOriginals(savepoint);

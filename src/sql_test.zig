@@ -494,6 +494,31 @@ test "ファイルの VACUUM と auto_vacuum" {
     }
 }
 
+test "キャッシュに収まらないトランザクションを、途中で書き出しても取り消せる" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try temporaryPath(&directory, &buffer);
+    const db = try Database.open(testing.allocator, path, .{});
+    defer db.close();
+    try db.exec(
+        \\PRAGMA cache_size = 10; CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); CREATE INDEX ta ON t(a);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i, i * 7 % 3001, zeroblob(200) FROM n;
+    );
+    const before = "3000|4501500|600000";
+    const sums = "SELECT count(*), sum(a), sum(length(b)) FROM t;";
+    try expectSql(db, "BEGIN; UPDATE t SET a = a + 1, b = zeroblob(300);" ++ sums, "3000|4504500|900000");
+    try testing.expect(db.pager.spilled_page_count != 0);
+    try expectSql(db, "ROLLBACK;" ++ sums ++ "PRAGMA integrity_check", before ++ "\nok");
+    try expectSql(db,
+        \\BEGIN; DELETE FROM t WHERE id % 2 = 0; SAVEPOINT s; UPDATE t SET b = zeroblob(500); INSERT INTO t SELECT id + 5000, a, b FROM t;
+        \\ROLLBACK TO s; UPDATE t SET a = 1 WHERE id < 100; COMMIT;
+    ++ sums ++ "PRAGMA integrity_check", "1500|2231051|300000\nok");
+    const reopened = try Database.open(testing.allocator, path, .{});
+    defer reopened.close();
+    try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|2231051|300000\nok");
+}
+
 test "WAL では読み取り中も別の接続が書き込める" {
     var directory = testing.tmpDir(.{});
     defer directory.cleanup();

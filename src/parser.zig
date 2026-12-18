@@ -58,6 +58,8 @@ pub const Parser = struct {
     error_message: []const u8 = "",
     /// null でなければ、表を指す名前の位置を書かれた順に記録する
     mentions: ?*std.ArrayList(TableMention) = null,
+    /// トリガーの本体を読んでいるか。WITH で始まる書き込みと RETURNING を拒否する
+    is_in_trigger: bool = false,
 
     pub fn init(arena: Allocator, sql: []const u8, parameters: *Parameters) Parser {
         return .{ .arena = arena, .sql = sql, .token = tokenizer.nextToken(sql, 0), .parameters = parameters };
@@ -1142,6 +1144,12 @@ pub const Parser = struct {
         return clauses.items;
     }
 
+    /// SQLite と同じく、トリガーの中の UPDATE と DELETE の RETURNING は構文エラーにする。INSERT は別の文言で拒否する
+    fn returningOutsideTrigger(self: *Parser) Error![]ast.ResultColumn {
+        if (self.is_in_trigger and self.at(.RETURNING)) return self.syntaxError();
+        return self.returningClause();
+    }
+
     fn returningClause(self: *Parser) Error![]ast.ResultColumn {
         return if (self.accept(.RETURNING)) self.resultColumns() else &.{};
     }
@@ -1172,7 +1180,7 @@ pub const Parser = struct {
             .from = if (self.accept(.FROM)) try self.fromClause() else &.{},
             .where = if (self.accept(.WHERE)) try self.expression() else null,
             .on_conflict = on_conflict,
-            .returning = try self.returningClause(),
+            .returning = try self.returningOutsideTrigger(),
         } };
     }
 
@@ -1187,7 +1195,7 @@ pub const Parser = struct {
             .alias = suffix.alias,
             .indexed_by = suffix.indexed_by,
             .where = if (self.accept(.WHERE)) try self.expression() else null,
-            .returning = try self.returningClause(),
+            .returning = try self.returningOutsideTrigger(),
         } };
     }
 
@@ -1620,8 +1628,12 @@ pub const Parser = struct {
         const when = if (self.accept(.WHEN)) try self.expression() else null;
         try self.expect(.BEGIN);
         var body: std.ArrayList(ast.Statement) = .empty;
+        self.is_in_trigger = true;
+        defer self.is_in_trigger = false;
         while (!self.at(.END)) {
-            try body.append(self.arena, try self.dataStatement() orelse return self.syntaxError());
+            const statement_in_body = try self.dataStatement() orelse return self.syntaxError();
+            if (statement_in_body == .insert and statement_in_body.insert.returning.len > 0) return self.fail("cannot use RETURNING in a trigger", .{});
+            try body.append(self.arena, statement_in_body);
             try self.expect(.semicolon);
         }
         self.advance();
@@ -1735,6 +1747,7 @@ pub const Parser = struct {
 
     fn dataStatement(self: *Parser) Error!?ast.Statement {
         const with = try self.withClause();
+        if (self.is_in_trigger and with != null and !self.at(.SELECT) and !self.at(.VALUES)) return self.syntaxError();
         return switch (self.token.tag) {
             .SELECT, .VALUES => .{ .select = try self.selectBody(with) },
             .INSERT, .REPLACE => try self.insert(with),

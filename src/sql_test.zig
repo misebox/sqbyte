@@ -231,6 +231,14 @@ test "recursive_triggers で再帰と、REPLACE の DELETE トリガーが動く
     try expectFresh(touching ++ "UPDATE OR REPLACE t SET u = 1 WHERE a = 9", "error: constraint failed");
 }
 
+test "トリガーの本体では RETURNING と WITH で始まる書き込みを拒否する" {
+    const setup = "CREATE TABLE t(a); CREATE TABLE u(a);";
+    try expectFresh(setup ++ "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO u VALUES(new.a) RETURNING a; END", "error: cannot use RETURNING in a trigger");
+    try expectFresh(setup ++ "CREATE TRIGGER r AFTER INSERT ON t BEGIN DELETE FROM u RETURNING a; END", "error: near \"RETURNING\": syntax error");
+    try expectFresh(setup ++ "CREATE TRIGGER r AFTER INSERT ON t BEGIN WITH w AS (SELECT 1) INSERT INTO u SELECT * FROM w; END", "error: near \"INSERT\": syntax error");
+    try expectFresh(setup ++ "CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO u WITH w AS (SELECT new.a) SELECT * FROM w; END; INSERT INTO t VALUES(5); SELECT * FROM u", "5");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

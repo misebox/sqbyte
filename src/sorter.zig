@@ -25,7 +25,10 @@ pub const Runs = struct {
     encoded: std.ArrayList(u8) = .empty,
     fields: std.ArrayList(Value) = .empty,
     readers: []Reader = &.{},
-    /// 直前の next で行を返したラン
+    /// 行が残っているランの二分ヒープ。先頭は、次に返す行のラン。先頭から heap_count 個を使う
+    heap: []*Reader = &.{},
+    heap_count: usize = 0,
+    /// 直前の next で行を返したラン。ヒープの先頭にある
     current: ?*Reader = null,
 
     /// base は一時ファイルの名前の元になるパス
@@ -44,6 +47,7 @@ pub const Runs = struct {
             self.gpa.free(reader.values);
         }
         self.gpa.free(self.readers);
+        self.gpa.free(self.heap);
         self.ends.deinit(self.gpa);
         self.pending.deinit(self.gpa);
         self.encoded.deinit(self.gpa);
@@ -92,22 +96,59 @@ pub const Runs = struct {
             try reader.advance(self);
             start = end;
         }
+        self.heap = try self.gpa.alloc(*Reader, readers.len);
+        for (readers) |*reader| {
+            if (reader.is_done) continue;
+            self.heap[self.heap_count] = reader;
+            self.heap_count += 1;
+        }
+        var parent = self.heap_count / 2;
+        while (parent > 0) {
+            parent -= 1;
+            self.siftDown(parent);
+        }
+    }
+
+    /// キーが等しければ、先に書いたランが先
+    fn isBefore(self: *const Runs, a: *const Reader, b: *const Reader) bool {
+        return switch (select.compareKeys(self.keys, a.keys, b.keys)) {
+            .lt => true,
+            .gt => false,
+            .eq => @intFromPtr(a) < @intFromPtr(b),
+        };
+    }
+
+    fn siftDown(self: *Runs, start: usize) void {
+        const heap = self.heap[0..self.heap_count];
+        var parent = start;
+        while (true) {
+            var first = parent;
+            for ([_]usize{ 2 * parent + 1, 2 * parent + 2 }) |child| {
+                if (child < heap.len and self.isBefore(heap[child], heap[first])) first = child;
+            }
+            if (first == parent) return;
+            std.mem.swap(*Reader, &heap[parent], &heap[first]);
+            parent = first;
+        }
+    }
+
+    /// 直前の next で返した行を、次の next でもう一度返す
+    pub fn unread(self: *Runs) void {
+        self.current = null;
     }
 
     /// 返した値は、次の next まで有効
     pub fn next(self: *Runs) Error!?[]const Value {
-        if (self.current) |reader| try reader.advance(self);
-        var smallest: ?*Reader = null;
-        for (self.readers) |*reader| {
-            if (reader.is_done) continue;
-            const best = smallest orelse {
-                smallest = reader;
-                continue;
-            };
-            if (select.compareKeys(self.keys, reader.keys, best.keys) == .lt) smallest = reader;
+        if (self.current) |reader| {
+            try reader.advance(self);
+            if (reader.is_done) {
+                self.heap_count -= 1;
+                self.heap[0] = self.heap[self.heap_count];
+            }
+            self.siftDown(0);
         }
-        self.current = smallest;
-        return if (smallest) |reader| reader.values else null;
+        self.current = if (self.heap_count > 0) self.heap[0] else null;
+        return if (self.current) |reader| reader.values else null;
     }
 };
 

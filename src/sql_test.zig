@@ -572,6 +572,8 @@ test "メモリーに収まらない並べ替えは、一時ファイルを使�
         \\SELECT id FROM g ORDER BY b DESC, a LIMIT 2 OFFSET 3000; PRAGMA integrity_check;
     , "3699\n3698\nok");
     try expectSql(db, "CREATE UNIQUE INDEX ga ON g(a)", "error: UNIQUE constraint failed: g.a");
+    // 同じ表から読む INSERT は、読んだ行を一時ファイルに置いてから書く
+    try expectSql(db, "INSERT INTO g SELECT id + 10000, a, b || 'x' FROM g; SELECT count(*), sum(id) FROM g; PRAGMA integrity_check", "12000|96006000\nok");
 }
 
 test "WAL では読み取り中も別の接続が書き込める" {

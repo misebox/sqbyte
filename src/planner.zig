@@ -491,9 +491,9 @@ const Planner = struct {
                     self.buildRange(&path, position, placed, column.column.?, column.collation);
                 }
             },
+            // ハッシュ表はハッシュ値が等しいだけの行も返すので、条件は使用済みにせず、後で評価する
             .hash => for (self.constraints[position].items) |*constraint| {
                 if (!isHashable(constraint, placed)) continue;
-                constraint.term.is_used = true;
                 try equalities.append(self.arena, constraint.equality);
             },
         }

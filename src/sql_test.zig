@@ -544,6 +544,17 @@ test "メモリーに収まらない並べ替えは、一時ファイルを使�
         \\SELECT sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT rowid AS id FROM t ORDER BY a DESC, length(b)));
         \\SELECT b FROM t ORDER BY a, b DESC LIMIT 3 OFFSET 2000;
     , "32065697110\nrow4599\nrow4586\nrow4573");
+
+    // グループがメモリーに収まらないと、新しいキーの行を一時ファイルに出してから集約する
+    try db.exec(
+        \\CREATE TABLE g(id INTEGER PRIMARY KEY, a, b); CREATE TABLE u(k INTEGER PRIMARY KEY, label);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) INSERT INTO g SELECT i, i * 7 % 2003, 'row' || i FROM n;
+        \\INSERT INTO u SELECT id, 'u' || id FROM g WHERE id % 3 = 0 AND id < 2000;
+    );
+    try expectSql(db,
+        \\SELECT count(*), sum(n), sum(length(ids)), sum(first = 'row' || low) FROM (SELECT a, count(*) AS n, group_concat(id) AS ids, b AS first, min(id) AS low FROM g GROUP BY a);
+        \\SELECT a, count(*), group_concat(id), max(b), count(u.k), max(u.label) FROM g LEFT JOIN u ON u.k = g.a GROUP BY a ORDER BY a LIMIT 3 OFFSET 1000;
+    , "2003|6000|26890|2003\n1000|3|429,2432,4435|row4435|0|NULL\n1001|3|143,2146,4149|row4149|0|NULL\n1002|3|1860,3863,5866|row5866|3|u1002");
 }
 
 test "WAL では読み取り中も別の接続が書き込める" {

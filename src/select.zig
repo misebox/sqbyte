@@ -6,6 +6,7 @@ const context = @import("context.zig");
 const eval = @import("eval.zig");
 const os = @import("os.zig");
 const rowmap = @import("rowmap.zig");
+const schema = @import("schema.zig");
 const sorter_module = @import("sorter.zig");
 const source_module = @import("source.zig");
 const value_module = @import("value.zig");
@@ -50,7 +51,9 @@ pub const Aggregation = struct {
     counts_whole_table: bool = false,
     groups: std.ArrayList(*Group) = .empty,
     position: usize = 0,
+    is_reading: bool = false,
     mark: context.Temp.Mark = .{},
+    spill: ?*Spill = null,
 
     const Group = struct {
         keys: []const Value,
@@ -58,7 +61,134 @@ pub const Aggregation = struct {
         bare: []Value,
     };
 
-    fn addGroup(self: *Aggregation, arena: std.mem.Allocator, keys: []const Value) Error!*Group {
+    /// グループがメモリーの上限を超えた後に現れたキーの行を、一時ファイルに置く。
+    /// 入力を読み終えてから、キーの順に読んで 1 グループずつ集約する。
+    /// 行は式を評価し直せる形で持つ: キーの後に、表ごとに NULL 行の印、rowid、使う列が並ぶ
+    const Spill = struct {
+        gpa: std.mem.Allocator,
+        shown: []Shown,
+        record: []Value,
+        rows: std.ArrayList(SortRow) = .empty,
+        storage: context.Temp,
+        runs: ?*sorter_module.Runs = null,
+        sorter: Sorter = undefined,
+        row_position: usize = 0,
+        /// 次に集約する行
+        pending: ?[]const Value = null,
+        /// 集約中の 1 グループの状態を置く
+        group_storage: context.Temp,
+
+        const Shown = struct {
+            source: *Source,
+            /// 表の列と同じ数。使う列にだけ値が入る
+            values: []Value,
+            saved_scan: @FieldType(Source, "scan") = undefined,
+            saved_null: bool = false,
+        };
+
+        fn destroy(spill: *Spill) void {
+            if (spill.runs) |runs| runs.destroy();
+            spill.rows.deinit(spill.gpa);
+            spill.storage.deinit();
+            spill.group_storage.deinit();
+            spill.gpa.destroy(spill);
+        }
+
+        fn add(spill: *Spill, key: []const Value) Error!void {
+            @memcpy(spill.record[0..key.len], key);
+            var position = key.len;
+            for (spill.shown) |shown| {
+                const source = shown.source;
+                spill.record[position] = .fromBool(source.is_null_row);
+                spill.record[position + 1] = .null;
+                if (source.has_rowid) try source.column(schema.rowid_column, &spill.record[position + 1]);
+                position += 2;
+                for (source.columns, 0..) |column, i| {
+                    if (!column.is_used) continue;
+                    try source.column(@intCast(i), &spill.record[position]);
+                    position += 1;
+                }
+            }
+            try spill.sorter.add(spill.record[0..key.len], spill.record);
+        }
+
+        fn nextRow(spill: *Spill) Error!?[]const Value {
+            if (spill.runs) |runs| return runs.next();
+            if (spill.row_position == spill.rows.items.len) return null;
+            defer spill.row_position += 1;
+            return spill.rows.items[spill.row_position].values;
+        }
+
+        /// 表が row を返すようにする。先に replaceScans を呼んでおく
+        fn show(spill: *Spill, row: []const Value, key_count: usize) void {
+            var position = key_count;
+            for (spill.shown) |shown| {
+                const source = shown.source;
+                source.is_null_row = row[position].int != 0;
+                source.scan.row.rowid = if (row[position + 1] == .int) row[position + 1].int else 0;
+                position += 2;
+                for (source.columns, 0..) |column, i| {
+                    if (!column.is_used) continue;
+                    shown.values[i] = row[position];
+                    position += 1;
+                }
+            }
+        }
+
+        fn replaceScans(spill: *Spill) void {
+            for (spill.shown) |*shown| {
+                const source = shown.source;
+                shown.saved_scan = source.scan;
+                shown.saved_null = source.is_null_row;
+                const table = if (source.scan == .table) source.scan.table.table else null;
+                source.scan = .{ .row = .{ .values = shown.values, .rowid_alias = if (table) |known| known.rowid_alias else null, .table = table } };
+            }
+        }
+
+        fn restoreScans(spill: *Spill) void {
+            for (spill.shown) |*shown| {
+                shown.source.scan = shown.saved_scan;
+                shown.source.is_null_row = shown.saved_null;
+            }
+        }
+    };
+
+    pub fn closeSpill(self: *Aggregation) void {
+        if (self.spill) |spill| spill.destroy();
+        self.spill = null;
+    }
+
+    /// 一時ファイルを作れない DB では null
+    fn startSpill(self: *Aggregation, core: *Core, ctx: *Context, arena: std.mem.Allocator, budget: usize) Error!void {
+        var shown: std.ArrayList(Spill.Shown) = .empty;
+        var width = self.keys.len;
+        for (core.loops) |source| {
+            if (source.scan == .row) continue;
+            try shown.append(arena, .{ .source = source, .values = try arena.alloc(Value, source.columns.len) });
+            width += 2;
+            for (source.columns) |column| width += @intFromBool(column.is_used);
+        }
+        const sort_keys = try arena.alloc(SortKey, self.keys.len);
+        for (sort_keys, self.key_collations, 0..) |*sort_key, collation, i| {
+            sort_key.* = .{ .column = i, .expr = null, .collation = collation, .is_descending = false, .nulls_first = true };
+        }
+        const record = try arena.alloc(Value, width);
+        const spill = try ctx.gpa.create(Spill);
+        spill.* = .{ .gpa = ctx.gpa, .shown = shown.items, .record = record, .storage = .{ .gpa = ctx.gpa }, .group_storage = .{ .gpa = ctx.gpa } };
+        spill.sorter = .{
+            .keys = sort_keys,
+            .limit = null,
+            .gpa = ctx.gpa,
+            .rows = &spill.rows,
+            .storage = &spill.storage,
+            .runs = &spill.runs,
+            .temporary_base = ctx.db.pager.path,
+            .budget = budget,
+        };
+        self.spill = spill;
+    }
+
+    fn newGroup(self: *Aggregation, arena: std.mem.Allocator, keys: []const Value) Error!*Group {
         const group = try arena.create(Group);
         group.* = .{
             .keys = keys,
@@ -67,13 +197,20 @@ pub const Aggregation = struct {
         };
         @memset(group.states, .{});
         @memset(group.bare, .null);
+        return group;
+    }
+
+    fn addGroup(self: *Aggregation, arena: std.mem.Allocator, keys: []const Value) Error!*Group {
+        const group = try self.newGroup(arena, keys);
         try self.groups.append(arena, group);
         return group;
     }
 
     fn run(self: *Aggregation, core: *Core, ctx: *Context, arena: std.mem.Allocator) Error!void {
+        self.closeSpill();
         self.groups = .empty;
         self.position = 0;
+        self.is_reading = false;
         if (self.keys.len == 0) {
             const group = try self.addGroup(arena, &.{});
             if (self.counts_whole_table) {
@@ -99,8 +236,23 @@ pub const Aggregation = struct {
         var map: RowMap = .init(self.key_collations);
         defer map.entries.deinit(ctx.gpa);
         const key = try arena.alloc(Value, self.keys.len);
+        // グループと、書き出す行の並べ替えとで、cache_size の量の 1/4 ずつを使う
+        const pager = &ctx.db.pager;
+        const budget = @as(usize, pager.cache_limit) * pager.page_size / 4;
+        const group_size = @sizeOf(Group) + 2 * @sizeOf(*Group) + @sizeOf(u32) + (self.keys.len + self.bare.items.len) * @sizeOf(Value) + self.calls.items.len * @sizeOf(aggregate.State);
+        const max_groups: usize = if (pager.file == null) std.math.maxInt(usize) else @max(budget / group_size, 1);
         while (try core.nextCombination(ctx)) {
             for (self.keys, key) |expr, *value| value.* = try eval.eval(ctx, expr);
+            if (self.groups.items.len >= max_groups) {
+                // メモリーにあるグループの行は、そのまま集約する。新しいキーの行だけを書き出す
+                if (map.get(key)) |position| {
+                    try self.stepGroup(ctx, arena, self.groups.items[position], false);
+                    continue;
+                }
+                if (self.spill == null) try self.startSpill(core, ctx, arena, budget);
+                try self.spill.?.add(key);
+                continue;
+            }
             const slot = try map.getOrPut(ctx.gpa, key);
             if (!slot.found_existing) {
                 slot.key_ptr.* = try rowmap.dupeRow(arena, key);
@@ -110,6 +262,45 @@ pub const Aggregation = struct {
             try self.stepGroup(ctx, arena, self.groups.items[slot.value_ptr.*], !slot.found_existing);
         }
         std.mem.sortUnstable(*Group, self.groups.items, self, lessThanByKeys);
+        if (self.spill) |spill| {
+            try spill.sorter.finish();
+            spill.pending = try spill.nextRow();
+        }
+    }
+
+    fn compareGroupKeys(self: *const Aggregation, a: []const Value, b: []const Value) std.math.Order {
+        for (a, b, self.key_collations) |x, y, collation| {
+            const order = value_module.compare(x, y, collation);
+            if (order != .eq) return order;
+        }
+        return .eq;
+    }
+
+    /// メモリーのグループと書き出した行のグループを、キーの順に 1 つずつ返す。両者のキーは重ならない
+    fn nextGroup(self: *Aggregation, ctx: *Context) Error!?*Group {
+        const in_memory = if (self.position < self.groups.items.len) self.groups.items[self.position] else null;
+        if (self.spill) |spill| if (spill.pending) |row| {
+            const is_before = if (in_memory) |group| self.compareGroupKeys(row[0..self.keys.len], group.keys) == .lt else true;
+            if (is_before) return try self.aggregateSpilled(ctx, spill);
+        };
+        if (in_memory != null) self.position += 1;
+        return in_memory;
+    }
+
+    fn aggregateSpilled(self: *Aggregation, ctx: *Context, spill: *Spill) Error!*Group {
+        spill.group_storage.release(.{});
+        const arena = spill.group_storage.allocator();
+        const group = try self.newGroup(arena, try rowmap.dupeRow(arena, spill.pending.?[0..self.keys.len]));
+        spill.replaceScans();
+        defer spill.restoreScans();
+        var is_first = true;
+        while (spill.pending) |row| : (is_first = false) {
+            if (!is_first and self.compareGroupKeys(row[0..self.keys.len], group.keys) != .eq) break;
+            spill.show(row, self.keys.len);
+            try self.stepGroup(ctx, arena, group, is_first);
+            spill.pending = try spill.nextRow();
+        }
+        return group;
     }
 
     /// 引数も FILTER もない count(*) だけで、行の値を何も読まないか
@@ -143,10 +334,9 @@ pub const Aggregation = struct {
     }
 
     fn next(self: *Aggregation, ctx: *Context) Error!bool {
-        if (self.position == 0) self.mark = ctx.temp.mark() else ctx.temp.release(self.mark);
-        if (self.position == self.groups.items.len) return false;
-        const group = self.groups.items[self.position];
-        self.position += 1;
+        if (self.is_reading) ctx.temp.release(self.mark) else self.mark = ctx.temp.mark();
+        self.is_reading = true;
+        const group = try self.nextGroup(ctx) orelse return false;
         for (self.calls.items, group.states) |call, *state| {
             if (call.order_keys.len > 0) try state.accumulateOrdered(ctx, call.kind, call.order_keys, call.call.collation);
             call.result = try state.finish(ctx, call.kind);
@@ -510,6 +700,7 @@ pub const Query = struct {
     fn closeRuns(self: *Query) void {
         if (self.runs) |runs| runs.destroy();
         self.runs = null;
+        for (self.cores) |*core| if (core.aggregation) |aggregation| aggregation.closeSpill();
     }
 
     /// 副問い合わせの 1 回の評価を終える。相関副問い合わせは外側の行ごとに開き直すので、根のページを持ち続ける。

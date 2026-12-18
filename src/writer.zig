@@ -140,6 +140,10 @@ pub const TableWriter = struct {
     fresh_rowid: ?i64 = null,
     /// REPLACE で消した行の DELETE トリガーを実行したか。トリガーが表を変えうるので、制約を調べ直す
     fired_replace_triggers: bool = false,
+    /// REPLACE のトリガーを実行した後で、更新する行を読み直すべきか
+    reloads_replaced: bool = false,
+    /// 重複を調べているのが UPDATE の行か
+    is_updating: bool = false,
 
     const Check = struct { name: []const u8, expr: *Expr };
     const Generated = struct { position: usize, expr: *Expr };
@@ -454,6 +458,7 @@ pub const TableWriter = struct {
             if (key != null) break true;
         } else false;
         if (keeps_identity and !changes_keys) return .written;
+        self.is_updating = replaced != null;
         if (try self.findUpsert(own, keys, upserts)) |outcome| return outcome;
         // 1 巡目は行を消さないので、rowid の重複は 2 巡目も同じ。先に 1 度だけ調べる
         const clashes_on_rowid = own == .rowid and own.rowid != self.fresh_rowid and
@@ -483,6 +488,7 @@ pub const TableWriter = struct {
         self.fired_replace_triggers = false;
         // トリガーが、更新する行を消したか、重複する行を足したかもしれない。残っていれば ABORT として扱う
         if (replaced) |identity| if (!try self.seek(identity)) return self.ctx.constraint("constraint failed", .{});
+        self.reloads_replaced = replaced != null;
         if (own == .rowid and (replaced == null or !self.isSameRow(replaced.?, own)) and try self.seek(own))
             return self.resolveClash(.{ .identity = own, .index = null }, .abort, &.{});
         for (self.indexes, 0..) |*index, position| {
@@ -518,6 +524,10 @@ pub const TableWriter = struct {
                 const fires_triggers = self.ctx.db.recursive_triggers and self.triggers.items.len > 0;
                 const changes = .{ self.ctx.db.changes, self.ctx.db.total_changes };
                 if (fires_triggers) self.fired_replace_triggers = true;
+                // SQLite と同じく、UPDATE の途中でインデックスの重複を置き換える間は、トリガーがこの表に書き込めない
+                const pinned = self.ctx.db.pinned_writer;
+                defer self.ctx.db.pinned_writer = pinned;
+                if (fires_triggers and self.is_updating and clash.index != null) self.ctx.db.pinned_writer = self;
                 _ = try self.deleteRow(clash.identity, fires_triggers, false);
                 self.ctx.db.changes, self.ctx.db.total_changes = changes;
                 return .written;
@@ -629,7 +639,13 @@ pub const TableWriter = struct {
     }
 
     /// values の rowid の別名列が NULL なら、新しい番号を割り当てて書き戻す
+    fn failIfPinned(self: *TableWriter) Error!void {
+        const pinned = self.ctx.db.pinned_writer orelse return;
+        if (pinned != self and pinned.table == self.table) return self.ctx.constraint("constraint failed", .{});
+    }
+
     pub fn insertRow(self: *TableWriter, values: []Value, explicit_rowid: ?Value, conflict: ?ast.ConflictAction, upserts: []const ast.Upsert) Error!struct { Outcome, Row } {
+        try self.failIfPinned();
         const requested = if (self.table.rowid_alias) |alias| values[alias] else explicit_rowid orelse .null;
         var row: Row = .{ .rowid = -1, .values = values };
         self.fresh_rowid = null;
@@ -669,6 +685,7 @@ pub const TableWriter = struct {
 
     /// is_assigned は列ごとに、UPDATE が値を代入したか。BEFORE UPDATE トリガーがある表でだけ渡す
     pub fn updateRow(self: *TableWriter, read: Row, values: []Value, is_assigned: ?[]const bool, explicit_rowid: ?Value, conflict: ?ast.ConflictAction) Error!struct { Outcome, Row } {
+        try self.failIfPinned();
         var old = read;
         var row: Row = .{ .rowid = old.rowid, .values = values };
         const requested: ?Value = explicit_rowid orelse if (self.table.rowid_alias) |alias| values[alias] else null;
@@ -705,6 +722,15 @@ pub const TableWriter = struct {
         }
         const outcome = try self.resolveClashes(row, replaced, keys, conflict, &.{});
         if (outcome != .written) return .{ outcome, row };
+        if (self.reloads_replaced) {
+            // REPLACE のトリガーが更新する行を変えたかもしれない。インデックスの古いキーは今の行のもの
+            self.reloads_replaced = false;
+            old = try self.load(replaced) orelse return error.Corrupt;
+            for (self.indexes, old_keys, keys) |*index, *old_key, *key| {
+                old_key.* = try index.keyOf(self, old);
+                key.* = try index.keyOf(self, row);
+            }
+        }
 
         for (self.indexes, old_keys, keys) |*index, old_key, key| {
             if (old_key != null and key != null and isSameKey(old_key.?, key.?)) continue;
@@ -736,6 +762,7 @@ pub const TableWriter = struct {
     /// 削除した行を返す。行がないか、トリガーが中止したら null。
     /// wants_row が false で、行の値を使う処理もない表では、値を読まずに削除して空の行を返す
     pub fn deleteRow(self: *TableWriter, identity: Identity, fires_triggers: bool, wants_row: bool) Error!?Row {
+        try self.failIfPinned();
         const uses_values = wants_row or self.indexes.len > 0 or self.triggers.items.len > 0 or self.foreign_keys.is_active;
         if (!uses_values) {
             if (!try self.seek(identity)) return null;

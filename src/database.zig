@@ -52,6 +52,8 @@ pub const Database = struct {
     enforces_foreign_keys: bool = true,
     /// DROP TABLE のために行を消している表。DELETE トリガーを起動しない
     dropping_table: ?*const schema_module.Table = null,
+    /// UPDATE の途中で、REPLACE の DELETE トリガーを実行している書き込み。その間、ほかからは同じ表に書き込めない
+    pinned_writer: ?*const @import("writer.zig").TableWriter = null,
     /// 次のコミットまで、全ての外部キーを遅延制約として扱う
     defers_foreign_keys: bool = false,
     /// トリガーが自分自身を起動してよいか。REPLACE で消える行の DELETE トリガーも、これが真のときだけ実行する

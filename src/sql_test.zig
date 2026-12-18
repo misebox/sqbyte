@@ -225,6 +225,10 @@ test "recursive_triggers で再帰と、REPLACE の DELETE トリガーが動く
     try expectFresh("PRAGMA recursive_triggers = ON;" ++ replaced, "1|2");
     try expectFresh("PRAGMA recursive_triggers = ON; CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE); CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO t VALUES(old.a, 'kept'); END;" ++
         "INSERT INTO t VALUES(1, 'x'); REPLACE INTO t VALUES(1, 'new')", "error: UNIQUE constraint failed: t.a");
+    const touching = "PRAGMA recursive_triggers = ON; CREATE TABLE t(a INTEGER PRIMARY KEY, u UNIQUE, b); CREATE INDEX tb ON t(b); INSERT INTO t VALUES(4, 1, 12), (9, 2, 13);" ++
+        "CREATE TRIGGER td DELETE ON t BEGIN UPDATE t SET b = a * 2; END;";
+    try expectFresh(touching ++ "UPDATE OR REPLACE t SET a = 4 WHERE a = 9; SELECT * FROM t; PRAGMA integrity_check", "4|2|13\nok");
+    try expectFresh(touching ++ "UPDATE OR REPLACE t SET u = 1 WHERE a = 9", "error: constraint failed");
 }
 
 test "スキーマを読む PRAGMA を表として読む" {

@@ -1352,7 +1352,7 @@ pub const Parser = struct {
                 .UNIQUE => {
                     self.advance();
                     const key = try self.arena.dupe(ast.KeyColumn, &.{.{ .name = column_name }});
-                    try builder.uniques.append(self.arena, .{ .columns = key, .is_primary = false, .conflict = try self.onConflict() });
+                    try builder.uniques.append(self.arena, .{ .columns = key, .is_primary = false, .is_column_constraint = true, .conflict = try self.onConflict() });
                 },
                 // SQLite と同じく、列制約として書いた DEFERRABLE は、表の直前の外部キーに付く
                 .DEFERRABLE => try self.deferLastForeignKey(builder),

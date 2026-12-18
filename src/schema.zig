@@ -113,6 +113,20 @@ pub fn isRowidName(name: []const u8) bool {
     return false;
 }
 
+/// ある表の列を指す名前を、束縛の間に集める。ALTER TABLE ... RENAME COLUMN が使う。
+/// 名前の文字列は解析した SQL の中を指しているので、書き換える位置が分かる
+pub const ColumnMentions = struct {
+    table: *const Table,
+    column: usize,
+    names: std.ArrayList([]const u8) = .empty,
+    /// その列でつなぐ USING か NATURAL JOIN があったか。名前を変えると結合の意味が変わる
+    join: ?enum { using, natural } = null,
+
+    pub fn note(self: *ColumnMentions, arena: Allocator, table: ?*const Table, column: ?usize, name: []const u8) Allocator.Error!void {
+        if (table == self.table and column == self.column) try self.names.append(arena, name);
+    }
+};
+
 pub const View = struct {
     name: []const u8,
     columns: []const []const u8,

@@ -370,6 +370,13 @@ const Editor = struct {
             return self.ctx.fail("no such table: {s}", .{definition.table});
         };
         if (table.is_read_only or std.ascii.startsWithIgnoreCase(table.name, "sqlite_")) return self.ctx.fail("table {s} may not be altered", .{table.name});
+        const when = switch (definition.action) {
+            .rename_table, .rename_column => " after rename",
+            .add_column => " after add column",
+            .drop_column => " after drop column",
+        };
+        // 変更の前から壊れているビューやトリガーがあれば、何も変えない
+        if (definition.action != .add_column) try self.verifyDependents("");
         const name = switch (definition.action) {
             .rename_table => |to| name: {
                 try self.renameTable(table, to);
@@ -389,18 +396,20 @@ const Editor = struct {
             },
         };
         _ = try self.openWriter(self.db.schema.findTable(name) orelse return error.Corrupt);
-        try self.verifyDependents();
+        try self.verifyDependents(when);
     }
 
     /// 変更した名前を参照しているビューやトリガーがあれば、変更を拒否する
-    fn verifyDependents(self: *Editor) Error!void {
+    fn verifyDependents(self: *Editor, when: []const u8) Error!void {
+        self.ctx.checks_names_only = true;
+        defer self.ctx.checks_names_only = false;
         for (self.db.schema.views.items) |view| {
             var compiler = self.binder();
-            _ = compiler.compileView(view) catch |err| return self.dependentFailure("view", view.name, err);
+            _ = compiler.compileView(view) catch |err| return self.dependentFailure("view", view.name, when, err);
         }
         for (self.db.schema.triggers.items) |trigger| {
             var compiler = self.binder();
-            self.verifyTrigger(&compiler, trigger) catch |err| return self.dependentFailure("trigger", trigger.name, err);
+            self.verifyTrigger(&compiler, trigger) catch |err| return self.dependentFailure("trigger", trigger.name, when, err);
         }
     }
 
@@ -411,9 +420,9 @@ const Editor = struct {
         try set.compile(&set.items[0], trigger.event != .insert, trigger.event != .delete);
     }
 
-    fn dependentFailure(self: *Editor, kind: []const u8, name: []const u8, err: Error) Error {
+    fn dependentFailure(self: *Editor, kind: []const u8, name: []const u8, when: []const u8, err: Error) Error {
         if (err != error.Sql) return err;
-        return self.ctx.fail("error in {s} {s} after ALTER: {s}", .{ kind, name, self.db.message.items });
+        return self.ctx.fail("error in {s} {s}{s}: {s}", .{ kind, name, when, try self.arena.dupe(u8, self.db.message.items) });
     }
 
     fn renameTable(self: *Editor, table: *const schema.Table, to: []const u8) Error!void {
@@ -475,7 +484,7 @@ const Editor = struct {
             if (item.kind == .alias) is_alias = true;
             if (item.kind == .common_table) is_common_table = true;
         }
-        const quoted = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try std.mem.replaceOwned(u8, self.arena, to, "\"", "\"\"")});
+        const quoted = try inQuotes(self.arena, to);
         var output: std.ArrayList(u8) = .empty;
         var copied: usize = 0;
         for (mentions.items) |item| {
@@ -497,19 +506,66 @@ const Editor = struct {
     }
 
     fn renameColumn(self: *Editor, table: *const schema.Table, from: []const u8, to: []const u8) Error!void {
-        if (table.columnPosition(from) == null) return self.ctx.fail("no such column: \"{s}\"", .{from});
-        if (!std.ascii.eqlIgnoreCase(from, to) and table.columnPosition(to) != null) return self.ctx.fail("duplicate column name: {s}", .{to});
+        const position = table.columnPosition(from) orelse return self.ctx.fail("no such column: \"{s}\"", .{from});
+        if (!std.ascii.eqlIgnoreCase(from, to) and table.columnPosition(to) != null) return self.ctx.fail("error in table {s} after rename: duplicate column name: {s}", .{ table.name, to });
+        const bodies = try self.renameColumnInBodies(table, position, from, to);
         for (try self.loadEntries()) |entry| {
             if (entry.values[Entry.sql] != .text) continue;
             const kind = entry.values[Entry.kind].text;
             const is_index = std.mem.eql(u8, kind, "index");
             const is_own = entry.has(Entry.table, table.name);
-            if (!std.mem.eql(u8, kind, "table") and !(is_index and is_own)) continue;
             const sql = &entry.values[Entry.sql].text;
-            sql.* = try renameColumnIn(self.arena, sql.*, is_own, table.name, from, to);
+            if (std.mem.eql(u8, kind, "table") or (is_index and is_own)) {
+                sql.* = try renameColumnIn(self.arena, sql.*, is_own, table.name, from, to);
+            } else for (bodies) |body| {
+                if (entry.has(Entry.kind, body.kind) and entry.has(Entry.name, body.name)) sql.* = body.text;
+            }
             try self.storeEntry(entry);
         }
         try self.reload();
+    }
+
+    const Body = struct { kind: []const u8, name: []const u8, text: []const u8 };
+
+    /// ビューとトリガーの定義を、table の position 番目の列を指す名前を to に変えて返す。
+    /// どの名前がその列を指すかは、変更前のスキーマで束縛して調べる
+    fn renameColumnInBodies(self: *Editor, table: *const schema.Table, position: usize, from: []const u8, to: []const u8) Error![]const Body {
+        var mentions: schema.ColumnMentions = .{ .table = table, .column = position };
+        self.ctx.column_mentions = &mentions;
+        self.ctx.checks_names_only = true;
+        defer {
+            self.ctx.column_mentions = null;
+            self.ctx.checks_names_only = false;
+        }
+        var bodies: std.ArrayList(Body) = .empty;
+        for (self.db.schema.views.items) |view| {
+            mentions.names = .empty;
+            mentions.join = null;
+            var compiler = self.binder();
+            // 名前の位置を view.text の中で得るため、解析し直した SELECT を束縛する
+            var located = view.*;
+            located.select_text = (try self.reparseBody(view.text)).create_view.select_text;
+            _ = compiler.compileView(&located) catch |err| return self.dependentFailure("view", view.name, "", err);
+            if (mentions.join) |join| return self.ctx.fail("cannot rename {s} because it {s} VIEW {s}", .{ from, if (join == .natural) "participates in a NATURAL JOIN in" else "appears in a USING clause of", view.name });
+            try bodies.append(self.arena, .{ .kind = "view", .name = view.name, .text = try replaceNames(self.arena, view.text, mentions.names.items, to) });
+        }
+        for (self.db.schema.triggers.items) |trigger| {
+            mentions.names = .empty;
+            mentions.join = null;
+            if (std.ascii.eqlIgnoreCase(trigger.table, table.name)) for ((try self.reparseBody(trigger.text)).create_trigger.update_columns) |name| {
+                if (std.ascii.eqlIgnoreCase(name, from)) try mentions.names.append(self.arena, name);
+            };
+            var compiler = self.binder();
+            self.verifyTrigger(&compiler, trigger) catch |err| return self.dependentFailure("trigger", trigger.name, "", err);
+            if (mentions.join) |join| return self.ctx.fail("cannot rename {s} because it {s} within TRIGGER {s}", .{ from, if (join == .natural) "participates in a NATURAL JOIN" else "appears in a USING clause", trigger.name });
+            try bodies.append(self.arena, .{ .kind = "trigger", .name = trigger.name, .text = try replaceNames(self.arena, trigger.text, mentions.names.items, to) });
+        }
+        return bodies.items;
+    }
+
+    fn reparseBody(self: *Editor, text: []const u8) Error!ast.Statement {
+        var parser = parser_module.Parser.init(self.arena, text, &self.parameters);
+        return parser.statement() catch |err| self.ctx.parseFailure(&parser, err);
     }
 
     /// 保存されている定義を解析し直し、列の位置を得る
@@ -718,8 +774,49 @@ const Editor = struct {
 pub fn quoteName(arena: Allocator, name: []const u8) Error![]const u8 {
     const token = tokenizer.nextToken(name, 0);
     if (token.tag == .identifier and token.start == 0 and token.end == name.len) return name;
+    return inQuotes(arena, name);
+}
+
+fn inQuotes(arena: Allocator, name: []const u8) Error![]const u8 {
     const escaped = try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"");
     return std.fmt.allocPrint(arena, "\"{s}\"", .{escaped});
+}
+
+/// names のうち sql の中を指しているものを、to に置き換える。引用符で囲んであった名前は、囲んだまま置き換える
+fn replaceNames(arena: Allocator, sql: []const u8, names: []const []const u8, to: []const u8) Error![]const u8 {
+    const Span = struct { start: usize, end: usize, is_quoted: bool = false };
+    var spans: std.ArrayList(Span) = .empty;
+    const base = @intFromPtr(sql.ptr);
+    for (names) |name| {
+        const address = @intFromPtr(name.ptr);
+        if (address < base or address + name.len > base + sql.len) continue;
+        const start = address - base;
+        const end = start + name.len;
+        const is_quoted = start > 0 and end < sql.len and switch (sql[start - 1]) {
+            '"', '`', '\'' => sql[end] == sql[start - 1],
+            '[' => sql[end] == ']',
+            else => false,
+        };
+        try spans.append(arena, if (is_quoted) .{ .start = start - 1, .end = end + 1, .is_quoted = true } else .{ .start = start, .end = end });
+    }
+    std.mem.sortUnstable(Span, spans.items, {}, struct {
+        fn lessThan(_: void, a: Span, b: Span) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+    const in_quotes = try inQuotes(arena, to);
+    const plain = try quoteName(arena, to);
+    var output: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    for (spans.items) |span| {
+        // 同じ名前を 2 回束縛することがある
+        if (span.start < copied) continue;
+        try output.appendSlice(arena, sql[copied..span.start]);
+        try output.appendSlice(arena, if (span.is_quoted) in_quotes else plain);
+        copied = span.end;
+    }
+    try output.appendSlice(arena, sql[copied..]);
+    return output.items;
 }
 
 const Rewriter = struct {
@@ -750,7 +847,8 @@ const Rewriter = struct {
 
     fn replace(self: *Rewriter, arena: Allocator, name: []const u8) Error!void {
         try self.output.appendSlice(arena, self.sql[self.copied..self.token.start]);
-        try self.output.appendSlice(arena, try quoteName(arena, name));
+        const is_quoted = self.token.tag == .quoted_identifier or self.token.tag == .string;
+        try self.output.appendSlice(arena, if (is_quoted) try inQuotes(arena, name) else try quoteName(arena, name));
         self.copied = self.token.end;
     }
 

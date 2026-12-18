@@ -119,6 +119,10 @@ pub const Context = struct {
     /// 外部キーの処理などで動かす文のうち、実行中でないもの
     programs: std.StringHashMapUnmanaged(std.ArrayList(Action)) = .empty,
     trigger_depth: u32 = 0,
+    /// 列の名前変更の間だけ、その列を指す名前を集める
+    column_mentions: ?*@import("schema.zig").ColumnMentions = null,
+    /// ALTER TABLE がビューとトリガーを調べている間か。SQLite は名前の解決だけを調べ、INSERT の値の数は調べない
+    checks_names_only: bool = false,
     /// インデックスなど、いつ計算しても同じ値になるべき式を評価中か
     is_deterministic: bool = false,
     /// RAISE で指定された動作

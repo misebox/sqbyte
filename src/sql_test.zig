@@ -183,6 +183,17 @@ test "ALTER TABLE と AUTOINCREMENT" {
     , "3|z|4\nCREATE INDEX i ON \"u\"(w)\nok");
 }
 
+test "列の名前変更はビューとトリガーの本体を書き換える" {
+    const setup = "CREATE TABLE t(a, b); CREATE TABLE u(a, x); CREATE VIEW v AS SELECT t.\"a\", u.a AS ua FROM t, u WHERE t.a = u.a ORDER BY t.a;" ++
+        "CREATE TRIGGER r AFTER UPDATE OF a ON t WHEN new.a > old.a BEGIN UPDATE u SET a = new.a WHERE a = old.a; INSERT INTO t(a) SELECT a FROM u; END;";
+    try expectFresh(setup ++ "ALTER TABLE t RENAME a TO z; SELECT sql FROM sqlite_schema WHERE name IN ('v', 'r') ORDER BY name",
+        \\CREATE TRIGGER r AFTER UPDATE OF z ON t WHEN new.z > old.z BEGIN UPDATE u SET a = new.z WHERE a = old.z; INSERT INTO t(z) SELECT a FROM u; END
+        \\CREATE VIEW v AS SELECT t."z", u.a AS ua FROM t, u WHERE t.z = u.a ORDER BY t.z
+    );
+    try expectFresh(setup ++ "CREATE VIEW w AS SELECT * FROM t JOIN u USING(a); ALTER TABLE t RENAME a TO z", "error: cannot rename a because it appears in a USING clause of VIEW w");
+    try expectFresh(setup ++ "CREATE VIEW w AS SELECT a FROM (SELECT a FROM t); ALTER TABLE t RENAME a TO z", "error: error in view w after rename: no such column: a");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

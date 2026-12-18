@@ -6,6 +6,7 @@ const context = @import("context.zig");
 const eval = @import("eval.zig");
 const os = @import("os.zig");
 const rowmap = @import("rowmap.zig");
+const sorter_module = @import("sorter.zig");
 const source_module = @import("source.zig");
 const value_module = @import("value.zig");
 const window = @import("window.zig");
@@ -306,21 +307,33 @@ fn lessThanSorted(sort_keys: []const SortKey, a: SortRow, b: SortRow) bool {
     };
 }
 
-/// limit があれば、上位の行だけを残しながら溜める
+/// limit があれば、上位の行だけを残しながら溜める。
+/// 溜めた行が budget を超えたら、並べ替えて一時ファイルに書き、メモリーを空ける
 const Sorter = struct {
     keys: []const SortKey,
     limit: ?usize,
     gpa: std.mem.Allocator,
     rows: *std.ArrayList(SortRow),
+    /// 行の値を置く領域。この並べ替えだけが使う
+    storage: *context.Temp,
+    runs: *?*sorter_module.Runs,
+    /// 一時ファイルの名前の元。null ならメモリーだけで並べ替える
+    temporary_base: ?[]const u8,
+    budget: usize,
     sequence: usize = 0,
     /// これ以上の行は結果に入らない
     cutoff: ?[]const Value = null,
 
     const min_buffered_rows = 64;
+    const rows_per_budget_check = 64;
 
-    fn add(self: *Sorter, arena: std.mem.Allocator, keys: []const Value, row: []const Value) Error!void {
+    fn add(self: *Sorter, keys: []const Value, row: []const Value) Error!void {
         if (self.limit == 0) return;
         if (self.cutoff) |cutoff| if (compareKeys(self.keys, keys, cutoff) != .lt) return;
+        if (self.sequence % rows_per_budget_check == 0 and self.temporary_base != null) {
+            if (self.storage.usedBytes() + self.rows.items.len * @sizeOf(SortRow) > self.budget) try self.writeRun();
+        }
+        const arena = self.storage.allocator();
         const values = try rowmap.dupeRow(arena, row);
         const kept_keys = try arena.alloc(Value, keys.len);
         // 結果の列をそのまま使うキーは、複製した行の値を指す
@@ -338,6 +351,32 @@ const Sorter = struct {
 
     fn sort(self: *Sorter) void {
         sortByKeys(self.rows.items, self.keys);
+    }
+
+    fn writeRun(self: *Sorter) Error!void {
+        if (self.rows.items.len == 0) return;
+        const runs = self.runs.* orelse created: {
+            const created = sorter_module.Runs.create(self.gpa, self.temporary_base.?, self.keys, self.rows.items[0].values.len) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                // 一時ファイルを作れないときは、メモリーだけで続ける
+                self.temporary_base = null;
+                return;
+            };
+            self.runs.* = created;
+            break :created created;
+        };
+        self.sort();
+        try runs.writeRun(self.rows.items);
+        self.rows.clearRetainingCapacity();
+        self.storage.release(.{});
+        self.cutoff = null;
+    }
+
+    /// 全ての行を加えた後に呼ぶ。一時ファイルを使ったときは、rows は空になり、行は runs から読む
+    fn finish(self: *Sorter) Error!void {
+        const runs = self.runs.* orelse return self.sort();
+        try self.writeRun();
+        try runs.startMerge();
     }
 };
 
@@ -442,6 +481,10 @@ pub const Query = struct {
     buffered: ?[]const SortRow = null,
     /// buffered の置き場所。伸びるたびに古い領域を返せるよう、アリーナではなく gpa に置く
     sort_rows: std.ArrayList(SortRow) = .empty,
+    /// 並べ替える行の値の置き場所
+    sort_storage: context.Temp,
+    /// 並べ替えがメモリーに収まらなかったときの、一時ファイルの行
+    runs: ?*sorter_module.Runs = null,
     buffer_position: usize = 0,
     materialized: ?[]const []const Value = null,
     materialized_run: u64 = 0,
@@ -452,6 +495,8 @@ pub const Query = struct {
         }
         self.storage.deinit();
         self.cache_storage.deinit();
+        self.closeRuns();
+        self.sort_storage.deinit();
         self.sort_rows.deinit(self.ctx.gpa);
         self.distinct.entries.deinit(self.ctx.gpa);
     }
@@ -459,6 +504,12 @@ pub const Query = struct {
     /// カーソルを閉じ、ページのピンを外す
     pub fn reset(self: *Query) void {
         for (self.cores) |*core| core.reset();
+        self.closeRuns();
+    }
+
+    fn closeRuns(self: *Query) void {
+        if (self.runs) |runs| runs.destroy();
+        self.runs = null;
     }
 
     /// 副問い合わせの 1 回の評価を終える。相関副問い合わせは外側の行ごとに開き直すので、根のページを持ち続ける。
@@ -472,6 +523,8 @@ pub const Query = struct {
 
     pub fn open(self: *Query) Error!void {
         self.storage.release(.{});
+        self.sort_storage.release(.{});
+        self.closeRuns();
         self.sort_rows.clearRetainingCapacity();
         self.buffered = null;
         self.buffer_position = 0;
@@ -497,7 +550,7 @@ pub const Query = struct {
     /// 表を走査している間は true。行ごとの一時領域は、次の行へ進むときに Source が解放する。
     /// 呼び出し側が open の直後の位置まで解放すると、内側の表を開いたときの値まで失う
     pub fn releasesRowsLate(self: *const Query) bool {
-        return self.buffered == null and self.cores.len > 0 and self.cores[self.core_position].loops.len > 0;
+        return self.buffered == null and self.runs == null and self.cores.len > 0 and self.cores[self.core_position].loops.len > 0;
     }
 
     fn evalLimit(self: *Query, expr: *const Expr) Error!i64 {
@@ -523,6 +576,10 @@ pub const Query = struct {
             if (self.buffer_position == rows.len) return false;
             @memcpy(self.row, rows[self.buffer_position].values);
             self.buffer_position += 1;
+            return true;
+        }
+        if (self.runs) |runs| {
+            @memcpy(self.row, try runs.next() orelse return false);
             return true;
         }
         if (self.recursion) |recursion| {
@@ -562,7 +619,17 @@ pub const Query = struct {
     fn sortRows(self: *Query) Error!void {
         const arena = self.storage.allocator();
         const limit: ?usize = if (self.remaining) |remaining| std.math.cast(usize, remaining +| self.to_skip) else null;
-        var sorter: Sorter = .{ .keys = self.sort_keys, .limit = limit, .gpa = self.ctx.gpa, .rows = &self.sort_rows };
+        const pager = &self.ctx.db.pager;
+        var sorter: Sorter = .{
+            .keys = self.sort_keys,
+            .limit = limit,
+            .gpa = self.ctx.gpa,
+            .rows = &self.sort_rows,
+            .storage = &self.sort_storage,
+            .runs = &self.runs,
+            .temporary_base = if (pager.file != null) pager.path else null,
+            .budget = @as(usize, pager.cache_limit) * pager.page_size,
+        };
         const keys = try arena.alloc(Value, self.sort_keys.len);
         const mark = self.ctx.temp.mark();
         for (self.cores) |*core| {
@@ -571,13 +638,13 @@ pub const Query = struct {
                 for (self.sort_keys, keys) |sort_key, *key| {
                     key.* = if (sort_key.column) |column| self.row[column] else try eval.eval(self.ctx, sort_key.expr.?);
                 }
-                try sorter.add(arena, keys, self.row);
+                try sorter.add(keys, self.row);
             }
             core.reset();
             self.ctx.temp.release(mark);
         }
-        sorter.sort();
-        self.buffered = sorter.rows.items;
+        try sorter.finish();
+        if (self.runs == null) self.buffered = sorter.rows.items;
     }
 
     /// UNION / INTERSECT / EXCEPT を左から順に適用する

@@ -529,6 +529,23 @@ test "キャッシュに収まらないトランザクションを、途中で�
     try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|3000|600000\nok");
 }
 
+test "メモリーに収まらない並べ替えは、一時ファイルを使っても同じ順になる" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var buffer: [128]u8 = undefined;
+    const db = try Database.open(testing.allocator, try temporaryPath(&directory, &buffer), .{});
+    defer db.close();
+    try db.exec(
+        \\PRAGMA cache_size = 10; CREATE TABLE t(a, b);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO t SELECT i * 7 % 13, 'row' || i FROM n;
+    );
+    // キーが等しい行は、表の順のまま返る
+    try expectSql(db,
+        \\SELECT sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT rowid AS id FROM t ORDER BY a DESC, length(b)));
+        \\SELECT b FROM t ORDER BY a, b DESC LIMIT 3 OFFSET 2000;
+    , "32065697110\nrow4599\nrow4586\nrow4573");
+}
+
 test "WAL では読み取り中も別の接続が書き込める" {
     var directory = testing.tmpDir(.{});
     defer directory.cleanup();

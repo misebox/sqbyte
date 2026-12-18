@@ -672,6 +672,14 @@ test "GLOB と LIKE の前方一致は、インデックスの文字列と BLOB 
     , "blob|ab2\ntext|ab1\ntext|AB1\ntext|aB3\nblob|Ab2");
 }
 
+test "OR の項ごとにインデックスを引き、項の順に重複なく返す" {
+    try expectFresh(
+        \\CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b);
+        \\INSERT INTO t VALUES(1, 5, 'x'), (2, 6, 'y'), (3, 7, 'x'), (4, 5, 'y'), (5, NULL, NULL);
+        \\SELECT id FROM t WHERE b = 'y' OR a = 5 OR id = 3;
+    , "2\n4\n1\n3");
+}
+
 test "バイト列への保存と読み込み" {
     const source = try Database.open(testing.allocator, ":memory:", .{});
     defer source.close();

@@ -670,7 +670,20 @@ const Editor = struct {
         if (!is_checked) return;
         const writer = try self.openWriter(changed);
         defer writer.reset();
-        try writer.checkAddedColumn();
+        writer.checkAddedColumn() catch |err| {
+            if (err != error.Constraint) return err;
+            // SQLite と同じく、列や制約の名前を付けない
+            const message = self.db.message.items;
+            const short = if (std.mem.startsWith(u8, message, "CHECK"))
+                "CHECK constraint failed"
+            else if (std.mem.startsWith(u8, message, "NOT NULL"))
+                "NOT NULL constraint failed"
+            else if (column.generated != null)
+                "constraint failed"
+            else
+                "type mismatch on DEFAULT";
+            return self.ctx.constraint("{s}", .{short});
+        };
     }
 
     fn hasRows(self: *Editor, table: *const schema.Table) Error!bool {

@@ -219,8 +219,13 @@ fn applyOffset(moment: *Moment, text: []const u8) bool {
     return false;
 }
 
+/// 現在時刻とタイムゾーンは、インデックス・生成列・CHECK の式では使えない
+fn failIfDeterministic(env: Environment) Error!void {
+    if (env.ctx.deterministic_in) |place| return env.ctx.fail("non-deterministic use of {s}() in {s}", .{ env.name, place });
+}
+
 fn currentMoment(env: Environment) Error!Moment {
-    if (env.ctx.is_deterministic) return env.ctx.fail("non-deterministic use of the current time in a table definition", .{});
+    try failIfDeterministic(env);
     return .{ .ms = os.nowMs() + unix_epoch_ms };
 }
 
@@ -243,6 +248,7 @@ fn momentOf(env: Environment, args: []const Value) Error!?Moment {
     for (args[1..], 0..) |arg, i| {
         if (arg == .null) return null;
         const modifier = try value_module.toText(arg, env.ctx.arena());
+        if (std.ascii.eqlIgnoreCase(modifier, "localtime") or std.ascii.eqlIgnoreCase(modifier, "utc")) try failIfDeterministic(env);
         if (!applyModifier(&moment, modifier, if (i == 0) raw_number else null)) return null;
     }
     return if (moment.ms < 0 or moment.ms > max_julian_ms) null else moment;

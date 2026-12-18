@@ -13,6 +13,8 @@ const Value = value_module.Value;
 pub const Environment = struct {
     ctx: *Context,
     collation: value_module.Collation,
+    /// 呼ばれている関数の名前
+    name: []const u8,
 };
 
 pub const Function = struct {

@@ -346,6 +346,9 @@ fn scanNumber(text: []const u8) Scanned {
     }
     var tag: Tag = .integer;
     var i = countDigits(text, 0);
+    // SQLite と同じく、区切りの `_` の位置が誤っていても、小数部までを 1 つの不正なトークンにする
+    const has_stray_separator = i + 1 < text.len and text[i] == '_' and text[i + 1] == '.';
+    if (has_stray_separator) i += 1;
     if (i < text.len and text[i] == '.') {
         tag = .float;
         i = countDigits(text, i + 1);
@@ -361,7 +364,7 @@ fn scanNumber(text: []const u8) Scanned {
     }
     const number_end = i;
     while (i < text.len and isIdentifierByte(text[i])) i += 1;
-    return .{ if (i == number_end) tag else .invalid, i };
+    return .{ if (i == number_end and !has_stray_separator) tag else .invalid, i };
 }
 
 fn scanParameter(text: []const u8) Scanned {

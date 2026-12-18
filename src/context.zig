@@ -125,6 +125,8 @@ pub const Context = struct {
     checks_names_only: bool = false,
     /// いつ計算しても同じ値になるべき式を評価中なら、その場所 (`an index` など)。エラーの文言に使う
     deterministic_in: ?[]const u8 = null,
+    /// 文の中でスキーマ名を付けて書かれた名前
+    qualified: []const Parser.Qualified = &.{},
     /// RAISE で指定された動作
     raised: ?@import("ast.zig").ConflictAction = null,
 
@@ -146,6 +148,14 @@ pub const Context = struct {
 
     pub fn fail(self: *Context, comptime format: []const u8, args: anytype) Error {
         return self.db.fail(error.Sql, format, args);
+    }
+
+    /// name が文の中で `main.t` のように書かれていれば、書かれたスキーマ名を付ける。なければ default_schema を付ける
+    pub fn noSuch(self: *Context, kind: []const u8, name: []const u8, default_schema: []const u8) Error {
+        const schema = for (self.qualified) |entry| {
+            if (entry.name == name.ptr) break entry.schema;
+        } else default_schema;
+        return self.fail("no such {s}: {s}{s}{s}", .{ kind, schema, if (schema.len > 0) "." else "", name });
     }
 
     pub fn constraint(self: *Context, comptime format: []const u8, args: anytype) Error {

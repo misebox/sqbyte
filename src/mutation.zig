@@ -126,6 +126,14 @@ pub const Mutation = struct {
             .is_view = is_view,
             .current = try binder.rowSource(table, alias orelse table.name),
         };
+        // SQLite と同じく、起動しないトリガーの本体のエラーも知らせる。コンパイル中のトリガーが自分を起動する場合と、
+        // REPLACE で消える行のための DELETE トリガーは、起動するときにコンパイルする
+        const set = &mutation.writer.triggers;
+        if (!ctx.checks_names_only) for (set.items) |*item| {
+            const trigger = item.definition;
+            const fires = trigger.event == event or event == .insert and trigger.event == .update;
+            if (fires and !trigger.is_compiling) try set.compile(item, trigger.event != .insert, trigger.event != .delete);
+        };
         return mutation;
     }
 

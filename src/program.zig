@@ -191,6 +191,9 @@ pub const TriggerSet = struct {
     }
 
     pub fn compile(self: *TriggerSet, item: *Trigger, has_old: bool, has_new: bool) Error!void {
+        const was_compiling = item.definition.is_compiling;
+        item.definition.is_compiling = true;
+        defer item.definition.is_compiling = was_compiling;
         const parameters = try self.arena.create(parser_module.Parameters);
         parameters.* = .{};
         var parser = parser_module.Parser.init(self.arena, item.definition.text, parameters);

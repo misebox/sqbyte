@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const btree = @import("btree.zig");
 const os = @import("os.zig");
 const schema = @import("schema.zig");
 const select_module = @import("select.zig");
@@ -87,6 +88,8 @@ const Planner = struct {
     /// 表ごとの、その表の列に対する条件
     constraints: []std.ArrayList(Constraint),
     fixed_positions: u64,
+    /// 表ごとの行数の見積もり
+    totals: []f64,
 
     order: [64]usize = undefined,
     choices: [64]Choice = undefined,
@@ -237,7 +240,7 @@ const Planner = struct {
 
     fn choose(self: *Planner, position: usize, placed: u64) Choice {
         const source = self.sources[position];
-        const total: f64 = if (source.scan == .table) table_rows else subquery_rows;
+        const total = self.totals[position];
         var best: Choice = .{ .rows = total, .cost = total };
         if (source.scan == .table) {
             if (self.findEquality(position, placed, rowid_column, null, false)) |constraint| {
@@ -271,7 +274,7 @@ const Planner = struct {
 
     fn chooseIndex(self: *Planner, position: usize, placed: u64, index: *const schema.Index) ?Choice {
         if (index.where_text != null) return null;
-        var choice: Choice = .{ .kind = .index, .index = index, .rows = table_rows, .cost = 0 };
+        var choice: Choice = .{ .kind = .index, .index = index, .rows = self.totals[position], .cost = 0 };
         var has_multiple = false;
         var count: f64 = 1;
         for (index.columns) |column| {
@@ -549,8 +552,18 @@ pub fn plan(arena: Allocator, query: *select_module.Query, core: *select_module.
     if (sources.len > 1 and filters.right_join == 0) try deriveTerms(arena, sources, &filters.terms);
     const constraints = try arena.alloc(std.ArrayList(Constraint), sources.len);
     @memset(constraints, .empty);
+    const totals = try arena.alloc(f64, sources.len);
+    for (sources, totals) |source, *total| {
+        total.* = if (source.scan == .table) Planner.table_rows else Planner.subquery_rows;
+        // 結合の順序は、表の大きさの違いで決まる。表が 1 つなら順序を選ばないので、ページを読まない。
+        // 小さい表どうしは順序で速さが変わらないので、下限を置いて FROM 句の順を保つ
+        if (sources.len > 1 and source.scan == .table) {
+            const entries = btree.estimateEntries(&query.ctx.db.pager, source.scan.table.table.root) catch continue;
+            total.* = @max(entries, Planner.subquery_rows);
+        }
+    }
     const planner = try arena.create(Planner);
-    planner.* = .{ .arena = arena, .sources = sources, .constraints = constraints, .fixed_positions = filters.fixed_positions };
+    planner.* = .{ .arena = arena, .sources = sources, .constraints = constraints, .fixed_positions = filters.fixed_positions, .totals = totals };
     for (sources, 0..) |source, position| {
         if (source.is_left) continue;
         for (filters.terms.items) |*term| {

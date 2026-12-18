@@ -529,6 +529,21 @@ pub fn countEntries(pager: *Pager, root: u32, depth: usize) Error!u64 {
     return total;
 }
 
+/// 左端の経路のページだけを読んで、エントリーの数を見積もる
+pub fn estimateEntries(pager: *Pager, root: u32) Error!f64 {
+    if (pager.page_count == 0) return 0;
+    var estimate: f64 = 1;
+    var number = root;
+    for (0..max_depth + 1) |_| {
+        const page = try getTreePage(pager, number);
+        defer pager.release(page);
+        if (isLeaf(page)) return estimate * @as(f64, @floatFromInt(cellCount(page)));
+        estimate *= @floatFromInt(@as(u32, cellCount(page)) + 1);
+        number = childOfCell(page, 0);
+    }
+    return error.Corrupt;
+}
+
 const Edit = struct {
     start: usize = 0,
     remove: usize = 0,

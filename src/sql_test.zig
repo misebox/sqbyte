@@ -246,6 +246,22 @@ test "書き込む先の列がないトリガーがあっても ALTER できる"
     try expectFresh(setup ++ "CREATE TRIGGER r3 INSERT ON t BEGIN UPDATE u SET x = nosuch; END; ALTER TABLE v RENAME TO w", "error: error in trigger r3: no such column: nosuch");
 }
 
+test "エラーの文言を SQLite に合わせる" {
+    const dated = "CREATE TABLE d(x, y CHECK(date(x) > '2000'));";
+    try expectFresh(dated ++ "INSERT INTO d VALUES('now', 1)", "error: non-deterministic use of date() in a CHECK constraint");
+    try expectFresh(dated ++ "INSERT INTO d VALUES('2017-07-20', 1); CREATE INDEX di ON d(datetime(x, 'localtime'))","error: non-deterministic use of datetime() in an index");
+    try expectFresh("CREATE TABLE g(x, y AS (date(x))); INSERT INTO g VALUES('now')", "error: non-deterministic use of date() in a generated column");
+    const strict = "CREATE TABLE s(a TEXT, b INT) STRICT; INSERT INTO s VALUES('x', 1);";
+    try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN e INT DEFAULT 'abc'", "error: type mismatch on DEFAULT");
+    try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN g INT AS (a)", "error: constraint failed");
+    try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN c INT CHECK(c IS NOT NULL)", "error: CHECK constraint failed");
+    try expectFresh(strict ++ "ALTER TABLE s ADD COLUMN n INT NOT NULL AS (nullif(b, 1))", "error: NOT NULL constraint failed");
+    try expectFresh("CREATE TABLE p(a, b); SELECT count(*) FROM p WHERE count(*) > 0", "error: misuse of aggregate: count()");
+    try expectFresh("CREATE TABLE p(a, b); SELECT a FROM p AS t ON b USING(a)", "error: near \"USING\": syntax error");
+    try expectFresh("SELECT 1_.4", "error: unrecognized token: \"1_.4\"");
+    try expectFresh("WITH i(x) AS (SELECT 1, 2 UNION ALL SELECT 1) SELECT * FROM i", "error: table i has 2 values for 1 columns");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

@@ -123,8 +123,8 @@ pub const Context = struct {
     column_mentions: ?*@import("schema.zig").ColumnMentions = null,
     /// ALTER TABLE がビューとトリガーを調べている間か。SQLite は式の中の名前だけを調べ、INSERT の値の数と、書き込む先の列名は調べない
     checks_names_only: bool = false,
-    /// インデックスなど、いつ計算しても同じ値になるべき式を評価中か
-    is_deterministic: bool = false,
+    /// いつ計算しても同じ値になるべき式を評価中なら、その場所 (`an index` など)。エラーの文言に使う
+    deterministic_in: ?[]const u8 = null,
     /// RAISE で指定された動作
     raised: ?@import("ast.zig").ConflictAction = null,
 

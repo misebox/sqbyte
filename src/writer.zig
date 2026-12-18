@@ -35,8 +35,8 @@ const IndexWriter = struct {
         if (self.index.isClustered()) return null;
         const ctx = writer.ctx;
         writer.checked.scan.row.show(row.rowid, row.values);
-        ctx.is_deterministic = true;
-        defer ctx.is_deterministic = false;
+        ctx.deterministic_in = "an index";
+        defer ctx.deterministic_in = null;
         if (self.where) |where| if (!try eval.isTrue(ctx, where)) return null;
         const key = try ctx.arena().alloc(Value, self.index.fields.len);
         for (self.index.fields, key, 0..) |field, *value, i| {
@@ -306,8 +306,8 @@ pub const TableWriter = struct {
 
     fn computeGenerated(self: *TableWriter, row: Row, wanted: enum { all, unstored }) Error!void {
         if (self.generated.items.len == 0) return;
-        self.ctx.is_deterministic = true;
-        defer self.ctx.is_deterministic = false;
+        self.ctx.deterministic_in = "a generated column";
+        defer self.ctx.deterministic_in = null;
         for (self.generated.items) |item| {
             const column = &self.table.columns[item.position];
             if (wanted == .unstored and !column.isVirtual()) continue;
@@ -430,6 +430,8 @@ pub const TableWriter = struct {
         }
         self.checked.scan.row.values = row.values;
         self.checked.scan.row.rowid = row.rowid;
+        self.ctx.deterministic_in = "a CHECK constraint";
+        defer self.ctx.deterministic_in = null;
         for (self.checks) |check| {
             const is_satisfied = value_module.toBool(try eval.eval(self.ctx, check.expr)) orelse true;
             if (is_satisfied) continue;

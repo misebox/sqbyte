@@ -365,7 +365,7 @@ noinline fn evalCall(ctx: *Context, call: *const ast.Call) Error!Value {
     var buffer: [4]Value = undefined;
     const args = if (call.args.len <= buffer.len) buffer[0..call.args.len] else try ctx.arena().alloc(Value, call.args.len);
     for (call.args, args) |arg, *value| value.* = try eval(ctx, arg);
-    return function.run(.{ .ctx = ctx, .collation = call.collation }, args);
+    return function.run(.{ .ctx = ctx, .collation = call.collation, .name = function.name }, args);
 }
 
 // ---- 型と照合順序の判定 ----

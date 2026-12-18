@@ -942,14 +942,17 @@ pub const Parser = struct {
         var item = try self.fromItem();
         try self.flatten(&items, &item);
         while (true) {
-            if (self.at(.ON) or self.at(.USING)) {
-                if (items.items.len == 0) return self.fail("a JOIN clause is required before {s}", .{@tagName(self.token.tag)});
-                if (item.is_natural) return self.fail("a NATURAL join may not have an ON or USING clause", .{});
-            }
+            const condition = self.token.tag;
             if (self.accept(.ON)) {
                 item.on = try self.expression();
             } else if (self.accept(.USING)) {
                 item.using = try self.parenthesizedNames();
+            }
+            if (condition == .ON or condition == .USING) {
+                // SQLite と同じく、条件が 2 つ続く構文エラーを先に報告する
+                if (self.at(.ON) or self.at(.USING)) return self.syntaxError();
+                if (items.items.len == 0) return self.fail("a JOIN clause is required before {s}", .{@tagName(condition)});
+                if (item.is_natural) return self.fail("a NATURAL join may not have an ON or USING clause", .{});
             }
             try items.append(self.arena, item);
             const join = try self.joinOperator() orelse return items.items;

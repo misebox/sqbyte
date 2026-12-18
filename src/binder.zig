@@ -41,6 +41,8 @@ pub const Scope = struct {
     is_before_windows: bool = false,
     /// ORDER BY を解決中か
     is_ordering: bool = false,
+    /// SELECT の WHERE を解決中か。集約関数のエラーの文言が変わる
+    is_filtering: bool = false,
     /// これまでに参照した sources のビット集合
     used_mask: u64 = 0,
     /// これまでに解決した FROM 句で、最後の RIGHT JOIN の位置。なければ 0
@@ -636,7 +638,7 @@ pub const Binder = struct {
         if (!aggregate.acceptsArguments(kind, &call) or (call.is_star and kind != .count))
             return self.ctx.fail("wrong number of arguments to function {s}()", .{call.name});
         const scope = self.scope orelse return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
-        if (scope.is_ordering and scope.aggregation == null) return self.ctx.fail("misuse of aggregate: {s}()", .{call.name});
+        if (scope.is_filtering or scope.is_ordering and scope.aggregation == null) return self.ctx.fail("misuse of aggregate: {s}()", .{call.name});
         if (!scope.is_after_grouping or scope.is_in_aggregate) return self.ctx.fail("misuse of aggregate function {s}()", .{call.name});
         if (call.is_distinct and call.args.len != 1) return self.ctx.fail("DISTINCT aggregates must have exactly one argument", .{});
         scope.is_in_aggregate = true;
@@ -863,6 +865,10 @@ pub const Binder = struct {
         self.parameters.count = count;
         self.ctes = ctes;
         self.resolving_ctes = &resolving;
+        // SQLite と同じく、列の名前の数は最初の SELECT と比べ、ほかのエラーより先に報告する
+        if (table.columns.len > 0) if (writtenWidth(select.cores[0])) |width| {
+            if (width != table.columns.len) return self.ctx.fail("table {s} has {d} values for {d} columns", .{ table.name, width, table.columns.len });
+        };
 
         const is_shadowed = if (select.with) |with| for (with.tables) |inner| {
             if (std.ascii.eqlIgnoreCase(inner.name, table.name)) break true;
@@ -875,6 +881,14 @@ pub const Binder = struct {
             return query;
         };
         return self.compileRecursion(select, first_recursive, table);
+    }
+
+    /// FROM のない SELECT の結果の列数。FROM があれば、表の名前のエラーが先になるので null
+    fn writtenWidth(core: ast.SelectCore) ?usize {
+        if (core.values.len > 0) return core.values[0].len;
+        if (core.from.len > 0) return null;
+        for (core.columns) |column| if (column.star != .none) return null;
+        return core.columns.len;
     }
 
     /// FROM 句に、修飾のない name がいくつあるか
@@ -1122,7 +1136,9 @@ pub const Binder = struct {
             if (contains(term.expr, .window)) break true;
         } else false else false;
 
+        scope.is_filtering = true;
         if (definition.where) |where| try self.addConjuncts(scope, where, &filters.terms);
+        scope.is_filtering = false;
         var key_positions: []const ?usize = &.{};
         if (is_aggregate) {
             const aggregation = try self.arena.create(select_module.Aggregation);

@@ -461,6 +461,15 @@ pub const Query = struct {
         for (self.cores) |*core| core.reset();
     }
 
+    /// 副問い合わせの 1 回の評価を終える。相関副問い合わせは外側の行ごとに開き直すので、根のページを持ち続ける。
+    /// 持ち続けたページは、文の終わりに Statement が reset で手放す
+    fn finish(self: *Query) void {
+        if (!self.is_correlated) return self.reset();
+        for (self.cores) |*core| {
+            for (core.loops) |source| source.park();
+        }
+    }
+
     pub fn open(self: *Query) Error!void {
         self.storage.release(.{});
         self.sort_rows.clearRetainingCapacity();
@@ -682,7 +691,7 @@ pub const Query = struct {
             const mark = self.ctx.temp.mark();
             defer self.ctx.temp.release(mark);
             try self.open();
-            defer self.reset();
+            defer self.finish();
             const is_found = try self.next();
             subquery.cache = .{ .run = self.ctx.run, .content = .{ .exists = is_found } };
         }
@@ -696,7 +705,7 @@ pub const Query = struct {
             const mark = self.ctx.temp.mark();
             defer self.ctx.temp.release(mark);
             try self.open();
-            defer self.reset();
+            defer self.finish();
             if (!try self.next()) @memset(self.row, .null);
             subquery.cache = .{ .run = self.ctx.run, .content = .{ .row = try rowmap.dupeRow(arena, self.row) } };
         }
@@ -719,7 +728,7 @@ pub const Query = struct {
             var set: RowMap = .init(collations);
             var has_null = false;
             try self.open();
-            defer self.reset();
+            defer self.finish();
             while (try self.next()) {
                 for (self.row, comparisons) |*value, comparison| {
                     if (value.* == .null) has_null = true;
@@ -764,7 +773,7 @@ pub const Query = struct {
             defer self.ctx.temp.release(mark);
             var values: std.ArrayList(Value) = .empty;
             try self.open();
-            defer self.reset();
+            defer self.finish();
             while (try self.next()) try values.append(arena, try self.row[0].dupe(arena));
             subquery.cache = .{ .run = self.ctx.run, .content = .{ .list = values.items } };
         }

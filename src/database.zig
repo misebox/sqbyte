@@ -692,6 +692,8 @@ pub const Statement = struct {
 
     fn stopReading(self: *Statement) void {
         if (std.mem.findScalar(*Statement, self.db.active.items, self)) |position| _ = self.db.active.swapRemove(position);
+        // 相関副問い合わせが持ち続けた根のページを手放す
+        for (self.ctx.queries.items) |query| query.reset();
         if (self.is_reading) self.db.pager.endRead();
         self.is_reading = false;
     }

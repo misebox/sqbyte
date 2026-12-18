@@ -596,6 +596,13 @@ pub const Cursor = struct {
         self.state = .unpositioned;
     }
 
+    /// 根のページだけを持ち続けて、位置を捨てる。すぐに同じ木を探し直すときに、根を取得し直さずに済む
+    pub fn park(self: *Cursor) void {
+        while (self.depth > 1) self.popPage();
+        self.indexes[0] = 0;
+        self.state = .unpositioned;
+    }
+
     /// 同じ木をたどる other と同じ位置へ移動する
     pub fn follow(self: *Cursor, other: *const Cursor) void {
         self.reset();

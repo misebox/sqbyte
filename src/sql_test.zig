@@ -280,6 +280,16 @@ test "定義が同じ表の間の INSERT ... SELECT * はレコードを写す" 
     const keyed = "CREATE TABLE p(id INTEGER PRIMARY KEY, v); INSERT INTO p VALUES(5, 'five'), (-3, 'neg'); CREATE TABLE q(id INTEGER PRIMARY KEY, v);";
     try expectFresh(keyed ++ "INSERT INTO q SELECT * FROM p; SELECT * FROM q", "-3|neg\n5|five");
     try expectFresh(keyed ++ "INSERT INTO q SELECT * FROM p; INSERT INTO q SELECT * FROM p", "error: UNIQUE constraint failed: q.id");
+    // 生成列と CHECK の式が同じなら、生成列の分だけ列が多い SELECT * も写す
+    const generated = "CREATE TABLE g(id INTEGER PRIMARY KEY, a CHECK(a > 0), b AS (a + 1), c AS ('X' || a) STORED); INSERT INTO g VALUES(1, 10), (2, 20);";
+    const same = "CREATE TABLE h(id INTEGER PRIMARY KEY, a CHECK(A>0), b AS (A+1), c AS ('X'||a) STORED); INSERT INTO h VALUES(2, 5);";
+    try expectFresh(generated ++ "CREATE TABLE h(id INTEGER PRIMARY KEY, a CHECK(A>0), b AS (A+1), c AS ('X'||a) STORED);" ++
+        "INSERT INTO h SELECT * FROM g; SELECT * FROM h", "1|10|11|X10\n2|20|21|X20");
+    try expectFresh(generated ++ same ++ "DELETE FROM g WHERE id = 2; INSERT INTO h SELECT * FROM g; SELECT * FROM h", "1|10|11|X10\n2|5|6|X5");
+    try expectFresh(generated ++ same ++ "INSERT INTO h SELECT * FROM g", "error: UNIQUE constraint failed: h.id");
+    try expectFresh(generated ++ same ++ "INSERT OR REPLACE INTO h SELECT * FROM g", "error: table h has 2 columns but 4 values were supplied");
+    try expectFresh(generated ++ "CREATE TABLE h(id INTEGER PRIMARY KEY, a CHECK(a > 0), b AS (a + 1), c AS ('x' || a) STORED);" ++
+        "INSERT INTO h SELECT * FROM g", "error: table h has 2 columns but 4 values were supplied");
 }
 
 test "WHERE のない UPDATE は、ページが分かれても全ての行を 1 度ずつ書き換える" {

@@ -206,6 +206,23 @@ pub fn nextToken(sql: []const u8, position: usize) Token {
     return .{ .tag = tag, .start = @intCast(start), .end = @intCast(start + len) };
 }
 
+/// 空白と、文字列の外の大文字小文字だけが違う SQL の断片か
+pub fn sameTokens(a: []const u8, b: []const u8) bool {
+    var left = nextToken(a, 0);
+    var right = nextToken(b, 0);
+    while (left.tag == right.tag) : ({
+        left = nextToken(a, left.end);
+        right = nextToken(b, right.end);
+    }) {
+        if (left.tag == .end) return true;
+        const left_text = a[left.start..left.end];
+        const right_text = b[right.start..right.end];
+        const is_same = if (left.tag == .string) std.mem.eql(u8, left_text, right_text) else std.ascii.eqlIgnoreCase(left_text, right_text);
+        if (!is_same) return false;
+    }
+    return false;
+}
+
 /// 最初の文が `;` で終わっていれば、その直後の位置。CREATE TRIGGER の本体の `;` では終わらない
 pub fn statementEnd(sql: []const u8) ?usize {
     const first = nextToken(sql, 0);

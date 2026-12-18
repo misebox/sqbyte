@@ -679,7 +679,18 @@ pub const TableWriter = struct {
         self.ctx.db.last_insert_rowid = chosen;
     }
 
-    /// values の rowid の別名列が NULL なら、新しい番号を割り当てて書き戻す
+    /// insertEncoded と同じ表に使う。同じ rowid の行があれば、一意制約の違反にする
+    pub fn insertEncodedUnique(self: *TableWriter, rowid: i64, bytes: []const u8, action: ast.ConflictAction) Error!void {
+        try self.failIfPinned();
+        if (try self.cursor.seekRowid(rowid)) {
+            const name = if (self.table.rowid_alias) |alias| self.table.columns[alias].name else "rowid";
+            return self.violate(action, "UNIQUE constraint failed: {s}.{s}", .{ self.table.name, name });
+        }
+        try self.cursor.insertRow(rowid, bytes);
+        self.ctx.db.countChange();
+        self.ctx.db.last_insert_rowid = rowid;
+    }
+
     fn failIfPinned(self: *TableWriter) Error!void {
         const pinned = self.ctx.db.pinned_writer orelse return;
         if (pinned != self and pinned.table == self.table) return self.ctx.constraint("constraint failed", .{});

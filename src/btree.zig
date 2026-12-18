@@ -585,6 +585,8 @@ pub const Cursor = struct {
     state: enum { unpositioned, valid, end } = .unpositioned,
     /// pages をたどったときの Pager.tree_version
     tree_version: u64 = 0,
+    /// 前回の park のときにいた葉のページ番号。葉にいなかったら 0
+    parked_leaf: u32 = 0,
 
     pub fn init(pager: *Pager, root: u32, kind: TreeKind, keys: []const record.KeyPart) Cursor {
         return .{ .pager = pager, .root = root, .kind = kind, .keys = keys };
@@ -596,11 +598,17 @@ pub const Cursor = struct {
         self.state = .unpositioned;
     }
 
-    /// 根のページだけを持ち続けて、位置を捨てる。すぐに同じ木を探し直すときに、根を取得し直さずに済む
+    /// ページを持ち続けて、すぐに同じ木を探し直すときに取得し直さずに済むようにする。
+    /// 2 回続けて同じ葉で終わったら、次も近くを探すとみて葉まで保つ (seekRowid が葉の中だけで探せる)。
+    /// そうでなければ根だけを保つ。ばらばらの位置を探すときに、当たらない葉を調べる手間をかけない
     pub fn park(self: *Cursor) void {
+        const leaf = if (self.depth > 0 and isLeaf(self.top())) self.top().number else 0;
+        const is_same_leaf = leaf != 0 and leaf == self.parked_leaf;
+        self.parked_leaf = leaf;
+        self.state = .unpositioned;
+        if (is_same_leaf) return;
         while (self.depth > 1) self.popPage();
         self.indexes[0] = 0;
-        self.state = .unpositioned;
     }
 
     /// 同じ木をたどる other と同じ位置へ移動する

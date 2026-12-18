@@ -726,6 +726,7 @@ pub const Binder = struct {
     pub fn querySource(self: *Binder, query: *Query, alias: []const u8) Error!*Source {
         const source = try self.arena.create(Source);
         const columns = try self.arena.dupe(ColumnInfo, query.columns);
+        try query.readAsSource(self.arena);
         source.* = .{ .ctx = self.ctx, .alias = alias, .columns = columns, .scan = .{ .rows = .{ .query = query } } };
         return source;
     }

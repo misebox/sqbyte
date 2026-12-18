@@ -763,6 +763,8 @@ pub const Query = struct {
     distinct: RowMap = .init(&.{}),
     /// distinct に置く行の数の上限。一時ファイルを作れない DB では上限がない
     max_distinct_rows: usize = std.math.maxInt(usize),
+    /// 返すときに、整数を実数にする列。readAsSource が決める
+    real_columns: []const u16 = &.{},
     distinct_spill: ?*DistinctSpill = null,
     remaining: ?u64 = null,
     to_skip: u64 = 0,
@@ -862,8 +864,67 @@ pub const Query = struct {
                 continue;
             }
             if (self.remaining) |*remaining| remaining.* -= 1;
+            for (self.real_columns) |column| switch (self.row[column]) {
+                .int => |int| self.row[column] = .{ .real = @floatFromInt(int) },
+                else => {},
+            };
             return true;
         }
+    }
+
+    /// FROM 句の副問い合わせ、ビュー、CTE として読むことを伝える。
+    /// SQLite は、UNION などでつないだ SELECT の式のうち、左から最初に親和性を持つ式が REAL の列で、
+    /// ほかの SELECT の式が文字列にならないとき、その列の整数を実数として返す
+    pub fn readAsSource(self: *Query, arena: std.mem.Allocator) Error!void {
+        var arms: std.ArrayList([]const *Expr) = .empty;
+        if (self.recursion) |recursion| {
+            try recursion.initial.appendArms(arena, &arms);
+            try recursion.step.appendArms(arena, &arms);
+        } else try self.appendArms(arena, &arms);
+        if (arms.items.len < 2) return;
+        for (arms.items) |arm| if (arm.len < self.columns.len) return;
+        var found: std.ArrayList(u16) = .empty;
+        columns: for (0..self.columns.len) |column| {
+            var affinity: ?value_module.Affinity = null;
+            for (arms.items) |arm| {
+                if (affinity == null) {
+                    affinity = eval.affinityOf(arm[column]);
+                    if (affinity != null) continue;
+                }
+                if (mayBeText(arm[column])) continue :columns;
+            }
+            if (affinity == .real and arms.items[0][column].* != .cast) try found.append(arena, @intCast(column));
+        }
+        self.real_columns = found.items;
+    }
+
+    fn appendArms(self: *const Query, arena: std.mem.Allocator, arms: *std.ArrayList([]const *Expr)) Error!void {
+        for (self.cores) |core| {
+            if (core.values.len > 0) try arms.appendSlice(arena, core.values) else try arms.append(arena, core.columns);
+        }
+    }
+
+    fn isNumeric(affinity: ?value_module.Affinity) bool {
+        return if (affinity) |known| known.isNumeric() else false;
+    }
+
+    /// 式の値が文字列になることがあるか。関数や副問い合わせの結果は、文字列になることがあるとみなす
+    fn mayBeText(expr: *const Expr) bool {
+        return switch (expr.*) {
+            .literal => |value| value == .text,
+            .column => |column| !isNumeric(column.source.columnAffinity(column.index)),
+            .group_value => |group| group.is_computed or !isNumeric(group.affinity),
+            .unary => |unary| unary.op == .plus and mayBeText(unary.operand),
+            .binary => |binary| binary.op == .concat,
+            .in_list, .in_select, .exists => false,
+            .case => |case| {
+                for (case.branches) |branch| if (mayBeText(branch.then)) return true;
+                return if (case.otherwise) |otherwise| mayBeText(otherwise) else false;
+            },
+            .cast => |cast| !cast.affinity.isNumeric(),
+            .collate => |collate| mayBeText(collate.operand),
+            else => true,
+        };
     }
 
     fn produce(self: *Query) Error!bool {

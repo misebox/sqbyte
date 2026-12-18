@@ -591,14 +591,14 @@ fn satisfyOrder(arena: Allocator, query: *select_module.Query, core: *select_mod
 }
 
 /// UNION だけでつないだ SELECT の全てが、結果の列の順に行を返せるなら、その順に読む経路にする。
-/// 実行のときは、並べ替えずに併合する。対象は、1 つの表を読むだけの SELECT。
+/// 実行のときは、並べ替えずに併合する。対象は、1 つの表を読むだけの、DISTINCT のない SELECT。
 /// 条件のない走査は、順に並んだインデックスか rowid の順に替える。インデックスは必要な列が揃ったものだけを使う
 pub fn orderUnion(arena: Allocator, query: *select_module.Query) Error!void {
     if (query.cores.len < 2 or query.recursion != null) return;
     const keys = try query.unionKeys(arena) orelse return;
     const paths = try arena.alloc(Path, query.cores.len);
     for (query.cores, paths) |*core, *path| {
-        if (core.loops.len != 1 or core.aggregation != null or core.windows != null) return;
+        if (core.loops.len != 1 or core.aggregation != null or core.windows != null or core.is_distinct) return;
         const source = core.loops[0];
         if (source.scan != .table) return;
         const terms = try orderTerms(arena, core, source, keys) orelse return;

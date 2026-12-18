@@ -1287,21 +1287,22 @@ pub const Query = struct {
             {
                 merge.enter(self.ctx, position);
                 defer merge.enter(self.ctx, position);
-                try core.open(self.ctx, self.storage.allocator());
+                try self.openCore(core);
             }
             try self.advanceInOrderedUnion(merge, position);
         }
     }
 
+    /// 行を進める処理は nextOfCore を通す。Core の関数を直接呼ぶと、呼び出し元が増えてインライン展開されなくなり、
+    /// 複合でない SELECT まで遅くなる (相関副問い合わせで約 1.4 倍)
     fn advanceInOrderedUnion(self: *Query, merge: *OrderedUnion, position: usize) Error!void {
-        const core = &self.cores[position];
         const width = self.row.len;
         merge.enter(self.ctx, position);
         defer merge.enter(self.ctx, position);
         merge.rows[position] = null;
-        if (!try core.advance(self.ctx)) return;
+        if (!try self.nextOfCore(&self.cores[position])) return;
         const row = merge.values[position * width ..][0..width];
-        try core.evalColumns(self.ctx, row);
+        @memcpy(row, self.row);
         merge.rows[position] = row;
     }
 
@@ -1313,13 +1314,14 @@ pub const Query = struct {
             if (chosen == null or compareColumns(merge.keys, found, chosen.?) != .gt) chosen = found;
         }
         merge.output.release(.{});
-        @memcpy(self.row, try rowmap.dupeRow(merge.output.allocator(), chosen orelse return false));
+        const returned = try rowmap.dupeRow(merge.output.allocator(), chosen orelse return false);
         for (0..merge.rows.len) |position| {
             while (merge.rows[position]) |row| {
-                if (!self.isSameRow(self.row, row)) break;
+                if (!self.isSameRow(returned, row)) break;
                 try self.advanceInOrderedUnion(merge, position);
             }
         }
+        @memcpy(self.row, returned);
         return true;
     }
 

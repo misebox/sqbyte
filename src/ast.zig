@@ -414,6 +414,12 @@ pub const Alter = struct {
         rename_column: struct { from: []const u8, to: []const u8 },
         add_column: struct { definition: ColumnDef, text: []const u8, has_key: bool, checks: usize },
         drop_column: []const u8,
+        drop_constraint: []const u8,
+        drop_not_null: []const u8,
+        /// text は NOT NULL と、それに続く ON CONFLICT 句
+        set_not_null: struct { column: []const u8, text: []const u8 },
+        /// text は書かれたままの制約、condition は CHECK の括弧の中
+        add_check: struct { name: ?[]const u8, text: []const u8, condition: []const u8 },
     },
 };
 

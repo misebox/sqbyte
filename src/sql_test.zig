@@ -202,6 +202,19 @@ test "BEFORE トリガーが対象の行を変えても、インデックスが�
         "UPDATE t SET f = 'z'; UPDATE t SET d = 7; SELECT * FROM t WHERE d = 7; PRAGMA integrity_check", "1|y|7\nok");
 }
 
+test "ALTER TABLE で制約を追加・削除する" {
+    const setup = "PRAGMA foreign_keys = OFF; CREATE TABLE t(a, b CONSTRAINT c1 CHECK(b > 0) NOT NULL, c CONSTRAINT u UNIQUE, CONSTRAINT f FOREIGN KEY(a) REFERENCES p(x)); INSERT INTO t VALUES(1, 2, NULL);";
+    try expectFresh(setup ++ "ALTER TABLE t DROP CONSTRAINT c1; ALTER TABLE t DROP CONSTRAINT f; ALTER TABLE t ALTER b DROP NOT NULL; SELECT sql FROM sqlite_schema WHERE name = 't'", "CREATE TABLE t(a, b, c CONSTRAINT u UNIQUE)");
+    const added = "ALTER TABLE t ADD CONSTRAINT c2 CHECK (a < 5); ALTER TABLE t ALTER COLUMN a SET NOT NULL ON CONFLICT IGNORE;";
+    try expectFresh(setup ++ added ++ "SELECT sql FROM sqlite_schema WHERE name = 't'", "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE, b CONSTRAINT c1 CHECK(b > 0) NOT NULL, c CONSTRAINT u UNIQUE, CONSTRAINT f FOREIGN KEY(a) REFERENCES p(x), CONSTRAINT c2 CHECK (a < 5))");
+    try expectFresh(setup ++ added ++ "INSERT INTO t VALUES(NULL, 1, 1); INSERT INTO t VALUES(9, 1, 1)", "error: CHECK constraint failed: c2");
+    try expectFresh(setup ++ "ALTER TABLE t DROP CONSTRAINT u", "error: constraint may not be dropped: u");
+    try expectFresh(setup ++ "ALTER TABLE t DROP CONSTRAINT nosuch", "error: no such constraint: nosuch");
+    try expectFresh(setup ++ "ALTER TABLE t ADD CONSTRAINT c1 CHECK (a > 0)", "error: constraint c1 already exists");
+    try expectFresh(setup ++ "ALTER TABLE t ADD CHECK (a > 1)", "error: constraint failed");
+    try expectFresh(setup ++ "ALTER TABLE t ALTER c SET NOT NULL", "error: constraint failed");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

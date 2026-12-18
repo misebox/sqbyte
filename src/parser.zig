@@ -1484,8 +1484,11 @@ pub const Parser = struct {
     }
 
     fn tableConstraint(self: *Parser, builder: *TableBuilder, table_name: []const u8) Error!void {
-        const constraint_name = if (self.accept(.CONSTRAINT)) try self.name() else null;
+        var constraint_name: ?[]const u8 = null;
+        while (self.accept(.CONSTRAINT)) constraint_name = try self.name();
         switch (self.token.tag) {
+            // SQLite と同じく、名前だけで本体のない制約を読み捨てる
+            .comma, .right_paren => if (constraint_name == null) return self.syntaxError(),
             .PRIMARY, .UNIQUE => {
                 const is_primary = self.accept(.PRIMARY);
                 if (is_primary) {
@@ -1667,10 +1670,34 @@ pub const Parser = struct {
             return .{ .alter = .{ .table = table, .action = .{ .rename_column = .{ .from = from, .to = try self.name() } } } };
         }
         if (self.accept(.DROP)) {
+            if (self.accept(.CONSTRAINT)) return .{ .alter = .{ .table = table, .action = .{ .drop_constraint = try self.name() } } };
             _ = self.accept(.COLUMN);
             return .{ .alter = .{ .table = table, .action = .{ .drop_column = try self.name() } } };
         }
+        if (self.accept(.ALTER)) {
+            _ = self.accept(.COLUMN);
+            const column = try self.name();
+            if (self.accept(.DROP)) {
+                try self.expect(.NOT);
+                try self.expect(.NULL);
+                return .{ .alter = .{ .table = table, .action = .{ .drop_not_null = column } } };
+            }
+            try self.expect(.SET);
+            const start = self.token.start;
+            try self.expect(.NOT);
+            try self.expect(.NULL);
+            _ = try self.onConflict();
+            return .{ .alter = .{ .table = table, .action = .{ .set_not_null = .{ .column = column, .text = self.textSince(start) } } } };
+        }
         try self.expect(.ADD);
+        if (self.at(.CONSTRAINT) or self.at(.CHECK)) {
+            const start = self.token.start;
+            const constraint_name = if (self.accept(.CONSTRAINT)) try self.name() else null;
+            try self.expect(.CHECK);
+            const condition = try self.parenthesizedText();
+            _ = try self.onConflict();
+            return .{ .alter = .{ .table = table, .action = .{ .add_check = .{ .name = constraint_name, .text = self.textSince(start), .condition = condition } } } };
+        }
         _ = self.accept(.COLUMN);
         const start = self.token.start;
         var builder: TableBuilder = .{};

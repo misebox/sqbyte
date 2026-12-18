@@ -73,6 +73,8 @@ pub const Binder = struct {
     ctes: ?*const CteScope = null,
     resolving_ctes: ?*const ResolvingCte = null,
     nesting: u32 = 0,
+    /// ビューかトリガーの定義を束縛しているか。SQLite と同じく、見つからない表の名前に `main.` を付ける
+    is_in_definition: bool = false,
     /// 文が読み取るテーブル
     read_tables: std.ArrayList(*const schema.Table) = .empty,
 
@@ -804,7 +806,7 @@ pub const Binder = struct {
             return self.querySource(try self.compileView(view), alias);
         }
         if (pragmaName(item.name)) |pragma_name| return self.pragmaSource(pragma_name, &.{}, alias);
-        return self.ctx.fail("no such table: {s}", .{item.name});
+        return self.noSuchTable(item.name);
     }
 
     /// INDEXED BY の名前が table のインデックスかを確かめる。表でないものにはインデックスがない
@@ -816,16 +818,23 @@ pub const Binder = struct {
         return self.ctx.fail("no such index: {s}", .{name});
     }
 
+    pub fn noSuchTable(self: *Binder, name: []const u8) Error {
+        return self.ctx.fail("no such table: {s}{s}", .{ if (self.is_in_definition) "main." else "", name });
+    }
+
     pub fn compileView(self: *Binder, view: *schema.View) Error!*Query {
         if (view.is_expanding) return self.ctx.fail("view {s} is circularly defined", .{view.name});
         view.is_expanding = true;
         defer view.is_expanding = false;
         const saved_scope = self.scope;
         const saved_ctes = self.ctes;
+        const was_in_definition = self.is_in_definition;
         defer {
             self.scope = saved_scope;
             self.ctes = saved_ctes;
+            self.is_in_definition = was_in_definition;
         }
+        self.is_in_definition = true;
         self.scope = null;
         self.ctes = null;
         const query = try self.compileSelect(try self.parseSelect(view.select_text));

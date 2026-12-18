@@ -197,7 +197,7 @@ pub const TriggerSet = struct {
         if (has_old) try sources.append(self.arena, self.old);
         if (has_new) try sources.append(self.arena, self.new);
         var scope: Scope = .{ .sources = sources.items };
-        var binder: Binder = .{ .ctx = self.ctx, .arena = self.arena, .schema = self.ctx.db.schema, .parameters = parameters, .scope = &scope };
+        var binder: Binder = .{ .ctx = self.ctx, .arena = self.arena, .schema = self.ctx.db.schema, .parameters = parameters, .scope = &scope, .is_in_definition = true };
         if (definition.when) |when| try binder.bind(when);
         item.when = definition.when;
         const actions = try self.arena.alloc(Action, definition.body.len);

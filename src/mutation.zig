@@ -103,7 +103,7 @@ pub const Mutation = struct {
             is_view = true;
             definitions = view.triggers;
             break :view try tableOfView(binder, view);
-        } else return ctx.fail("no such table: {s}", .{name});
+        } else return binder.noSuchTable(name);
 
         var triggers: std.ArrayList(*schema.Trigger) = .empty;
         for (definitions) |trigger| {

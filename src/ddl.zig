@@ -118,7 +118,18 @@ const Editor = struct {
     // ---- CREATE ----
 
     /// 名前を使えるなら true。IF NOT EXISTS で何もしなくてよければ false
+    /// 表かビューの定義 `CREATE TABLE 名前 ...` の、書かれたままの名前。SQLite はエラーにこの形で出す
+    fn writtenName(text: []const u8) []const u8 {
+        const keyword = tokenizer.nextToken(text, tokenizer.nextToken(text, 0).end);
+        const name = tokenizer.nextToken(text, keyword.end);
+        return text[name.start..name.end];
+    }
+
     fn claimName(self: *Editor, name: []const u8, kind: ast.ObjectKind, if_not_exists: bool) Error!bool {
+        return self.claimWrittenName(name, null, kind, if_not_exists);
+    }
+
+    fn claimWrittenName(self: *Editor, name: []const u8, written: ?[]const u8, kind: ast.ObjectKind, if_not_exists: bool) Error!bool {
         const known = self.db.schema;
         if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) return self.ctx.fail("object name reserved for internal use: {s}", .{name});
         const holder: ?ast.ObjectKind = if (kind == .trigger)
@@ -134,14 +145,14 @@ const Editor = struct {
         if (holder) |found| {
             const is_same_space = (found == .index) == (kind == .index);
             if (is_same_space and if_not_exists) return false;
-            if (is_same_space) return self.ctx.fail("{s} {s} already exists", .{ @tagName(found), name });
+            if (is_same_space) return self.ctx.fail("{s} {s} already exists", .{ @tagName(found), written orelse name });
             return self.ctx.fail("there is already {s} named {s}", .{ if (found == .index) "an index" else "a table", name });
         }
         return true;
     }
 
     fn createTable(self: *Editor, requested: *const ast.CreateTable) Error!void {
-        if (!try self.claimName(requested.name, .table, requested.if_not_exists)) return;
+        if (!try self.claimWrittenName(requested.name, writtenName(requested.text), .table, requested.if_not_exists)) return;
         const select = requested.as_select orelse return self.addTable(requested);
 
         var compiler = self.binder();
@@ -292,7 +303,7 @@ const Editor = struct {
     }
 
     fn createView(self: *Editor, definition: *const ast.CreateView) Error!void {
-        if (!try self.claimName(definition.name, .view, definition.if_not_exists)) return;
+        if (!try self.claimWrittenName(definition.name, writtenName(definition.text), .view, definition.if_not_exists)) return;
         try self.addEntry("view", definition.name, definition.name, 0, definition.text);
         try self.reload();
     }
@@ -371,8 +382,13 @@ const Editor = struct {
         };
         const table = self.db.schema.findTable(definition.table) orelse {
             const view = self.db.schema.findView(definition.table) orelse return self.ctx.fail("no such table: {s}", .{definition.table});
-            if (edits_constraints) return self.ctx.fail("cannot edit constraints of view \"{s}\"", .{view.name});
-            return self.ctx.fail("view {s} may not be altered", .{definition.table});
+            return switch (definition.action) {
+                .rename_table => self.ctx.fail("view {s} may not be altered", .{definition.table}),
+                .rename_column => self.ctx.fail("cannot rename columns of view \"{s}\"", .{view.name}),
+                .drop_column => self.ctx.fail("cannot drop column from view \"{s}\"", .{view.name}),
+                .add_column => self.ctx.fail("Cannot add a column to a view", .{}),
+                else => self.ctx.fail("cannot edit constraints of view \"{s}\"", .{view.name}),
+            };
         };
         if (table.is_read_only or std.ascii.startsWithIgnoreCase(table.name, "sqlite_")) return self.ctx.fail("table {s} may not be altered", .{table.name});
         if (edits_constraints) return self.editConstraints(table, definition);
@@ -668,13 +684,22 @@ const Editor = struct {
         if (table.columns.len == 1) return self.ctx.fail("cannot drop column \"{s}\": no other columns exist", .{name});
         const definition = try self.reparse(table);
         for (definition.uniques) |unique| {
-            for (unique.columns) |key| if (std.ascii.eqlIgnoreCase(key.name, name))
-                return self.ctx.fail("cannot drop {s} column: \"{s}\"", .{ if (unique.is_primary) "PRIMARY KEY" else "UNIQUE", name });
+            for (unique.columns) |key| {
+                if (!std.ascii.eqlIgnoreCase(key.name, name)) continue;
+                if (unique.is_primary or unique.is_column_constraint)
+                    return self.ctx.fail("cannot drop {s} column: \"{s}\"", .{ if (unique.is_primary) "PRIMARY KEY" else "UNIQUE", name });
+                return self.ctx.fail("error in table {s} after drop column: no such column: {s}", .{ table.name, name });
+            }
         }
         // 列の名前だけのインデックスと外部キーは、列が消えてもスキーマの読み込みが通ってしまうので、ここで調べる
-        for (table.indexes) |index| for (index.columns) |column| {
-            if (column.column != null and column.column.? == position) return self.ctx.fail("error in index {s} after drop column: no such column: {s}", .{ index.name, name });
-        };
+        for (table.indexes) |index| {
+            if (index.is_implicit) continue;
+            var uses_column = if (index.where_text) |where| mentionsName(where, name) else false;
+            for (index.columns) |column| {
+                if (if (column.column) |used| used == position else mentionsName(column.text, name)) uses_column = true;
+            }
+            if (uses_column) return self.ctx.fail("error in index {s} after drop column: no such column: {s}", .{ index.name, name });
+        }
         const columns = definition.columns;
         // 前後どちらかのカンマも一緒に消す
         const start = if (position + 1 < columns.len) columns[position].start else columns[position - 1].end;
@@ -687,9 +712,19 @@ const Editor = struct {
         const remaining = (parser.statement() catch |err| return self.ctx.parseFailure(&parser, err)).create_table;
         if (unknownForeignKeyColumn(&remaining)) |column|
             return self.ctx.fail("error in table {s} after drop column: unknown column \"{s}\" in foreign key definition", .{ table.name, column });
-        try self.replaceTableText(table, text);
-        const changed = self.db.schema.findTable(name_of_table) orelse return error.Corrupt;
+        // 残った CHECK や生成列が消した列を使っていれば、定義の読み込みか束縛が失敗する
+        const changed = self.replaceAndOpen(table, name_of_table, text) catch |err| {
+            if (err != error.Sql) return err;
+            return self.ctx.fail("error in table {s} after drop column: {s}", .{ name_of_table, try self.arena.dupe(u8, self.db.message.items) });
+        };
         if (storage) |stored_position| try self.removeStoredColumn(changed, stored_position);
+    }
+
+    fn replaceAndOpen(self: *Editor, table: *const schema.Table, name: []const u8, text: []const u8) Error!*const schema.Table {
+        try self.replaceTableText(table, text);
+        const changed = self.db.schema.findTable(name) orelse return error.Corrupt;
+        _ = try self.openWriter(changed);
+        return changed;
     }
 
     fn removeStoredColumn(self: *Editor, table: *const schema.Table, position: usize) Error!void {
@@ -827,6 +862,15 @@ pub fn quoteName(arena: Allocator, name: []const u8) Error![]const u8 {
 fn inQuotes(arena: Allocator, name: []const u8) Error![]const u8 {
     const escaped = try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"");
     return std.fmt.allocPrint(arena, "\"{s}\"", .{escaped});
+}
+
+/// 式の中に、名前 name のトークンがあるか
+fn mentionsName(text: []const u8, name: []const u8) bool {
+    var token = tokenizer.nextToken(text, 0);
+    while (token.tag != .end) : (token = tokenizer.nextToken(text, token.end)) {
+        if (isNamed(text[token.start..token.end], name)) return true;
+    }
+    return false;
 }
 
 /// CREATE TABLE の定義の中の制約を、SQLite と同じ規則でたどる。

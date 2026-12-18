@@ -37,6 +37,7 @@ const Kind = enum {
     page_count,
     page_size,
     quick_check,
+    recursive_triggers,
     schema_version,
     synchronous,
     table_info,
@@ -78,6 +79,7 @@ pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
         .freelist_count => &.{"freelist_count"},
         .page_count => &.{"page_count"},
         .page_size => if (has_argument) &.{} else &.{"page_size"},
+        .recursive_triggers => if (has_argument) &.{} else &.{"recursive_triggers"},
         .schema_version => &.{"schema_version"},
         .synchronous => if (has_argument) &.{} else &.{"synchronous"},
         .user_version => if (has_argument) &.{} else &.{"user_version"},
@@ -89,7 +91,7 @@ pub fn columnNames(name: []const u8, has_argument: bool) []const []const u8 {
 /// 読み取りを始めずに実行する PRAGMA か。WAL の操作は、必要なロックを自分で取る
 pub fn isSetting(name: []const u8) bool {
     return switch (kindOf(name) orelse return true) {
-        .busy_timeout, .synchronous, .foreign_keys, .defer_foreign_keys => true,
+        .busy_timeout, .synchronous, .foreign_keys, .defer_foreign_keys, .recursive_triggers => true,
         .journal_mode, .wal_autocheckpoint, .wal_checkpoint => true,
         else => false,
     };
@@ -195,6 +197,11 @@ pub fn runInto(ctx: *Context, arena: Allocator, name: []const u8, argument: ?[]c
             db.enforces_foreign_keys = toFlag(argument.?);
             db.schema.is_stale = true;
         },
+        .recursive_triggers => if (is_set) {
+            // 文が読み込むトリガーが変わるので、準備済みの文を作り直させる
+            db.recursive_triggers = toFlag(argument.?);
+            db.schema.is_stale = true;
+        } else try report.addInt(@intFromBool(db.recursive_triggers)),
         .defer_foreign_keys => if (is_set) {
             db.defers_foreign_keys = toFlag(argument.?);
         } else try report.addInt(@intFromBool(db.defers_foreign_keys)),

@@ -109,6 +109,8 @@ pub const Mutation = struct {
         for (definitions) |trigger| {
             const is_upsert = event == .insert and trigger.event == .update and changed_columns.len > 0;
             if ((trigger.event == event or is_upsert) and watches(trigger, changed_columns)) try triggers.append(binder.arena, trigger);
+            // REPLACE で消える行のための DELETE トリガー
+            if (ctx.db.recursive_triggers and trigger.event == .delete and event != .delete and !is_view) try triggers.append(binder.arena, trigger);
         }
         if (is_view and triggers.items.len == 0) return ctx.fail("cannot modify {s} because it is a view", .{name});
         const mutation = try binder.arena.create(Mutation);

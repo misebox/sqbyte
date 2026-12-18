@@ -270,6 +270,18 @@ test "同じイベントのトリガーは、後から作ったものから実�
         "INSERT INTO t VALUES(1); SELECT group_concat(x, ' ') FROM (SELECT x FROM log ORDER BY rowid)", "b1 a2 a1");
 }
 
+test "定義が同じ表の間の INSERT ... SELECT * はレコードを写す" {
+    const source = "CREATE TABLE s(a INT, b TEXT DEFAULT 'd', c REAL); INSERT INTO s VALUES('1', 2, 3), (NULL, zeroblob(5000), '4.5'); ALTER TABLE s ADD COLUMN e DEFAULT 'added';";
+    const shown = "SELECT rowid, a, typeof(b), length(b), c, e FROM t";
+    try expectFresh(source ++ "CREATE TABLE t(a INT, b TEXT DEFAULT 'd', c REAL, e DEFAULT 'added'); INSERT INTO t SELECT * FROM s; INSERT INTO t SELECT * FROM s;" ++
+        "SELECT changes(), last_insert_rowid(); " ++ shown ++ " WHERE rowid > 2", "2|4\n3|1|text|1|3|added\n4|NULL|blob|5000|4.5|added");
+    // DEFAULT が違えば、列の少ない古いレコードを写せない
+    try expectFresh(source ++ "CREATE TABLE t(a INT, b TEXT DEFAULT 'd', c REAL, e DEFAULT 'other'); INSERT INTO t SELECT * FROM s; " ++ shown ++ " WHERE rowid = 1", "1|1|text|1|3|added");
+    const keyed = "CREATE TABLE p(id INTEGER PRIMARY KEY, v); INSERT INTO p VALUES(5, 'five'), (-3, 'neg'); CREATE TABLE q(id INTEGER PRIMARY KEY, v);";
+    try expectFresh(keyed ++ "INSERT INTO q SELECT * FROM p; SELECT * FROM q", "-3|neg\n5|five");
+    try expectFresh(keyed ++ "INSERT INTO q SELECT * FROM p; INSERT INTO q SELECT * FROM p", "error: UNIQUE constraint failed: q.id");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

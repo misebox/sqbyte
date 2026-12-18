@@ -519,6 +519,14 @@ test "キャッシュに収まらないトランザクションを、途中で�
     const reopened = try Database.open(testing.allocator, path, .{});
     defer reopened.close();
     try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|2231051|300000\nok");
+
+    // WAL では、途中で書き出したフレームを他の接続が読まない
+    try expectSql(db, "PRAGMA journal_mode = wal; BEGIN; UPDATE t SET a = 0, b = zeroblob(400);" ++ sums, "wal\n1500|0|600000");
+    try testing.expect(db.pager.spilled_page_count != 0);
+    try expectSql(reopened, sums, "1500|2231051|300000");
+    try expectSql(db, "ROLLBACK;" ++ sums, "1500|2231051|300000");
+    try expectSql(db, "BEGIN; UPDATE t SET a = 2, b = zeroblob(400); COMMIT;" ++ sums, "1500|3000|600000");
+    try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|3000|600000\nok");
 }
 
 test "WAL では読み取り中も別の接続が書き込める" {

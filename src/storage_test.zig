@@ -158,7 +158,7 @@ test "セーブポイントとロールバックで元の内容に戻る" {
         _ = try cursor.seekRowid(@intCast(i));
         try cursor.deleteCurrent();
     }
-    pager.rollbackToSavepoint(outer);
+    try pager.rollbackToSavepoint(outer);
     try expectSameRows(&cursor, &model);
     cursor.reset();
     pager.rollback();

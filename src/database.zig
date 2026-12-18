@@ -360,7 +360,12 @@ pub const Database = struct {
     pub fn rollbackToSavepoint(self: *Database, name: []const u8) Error!void {
         const position = try self.findSavepoint(name);
         try self.drainActive();
-        if (self.savepoints.items[position].depth) |depth| self.pager.rollbackToSavepoint(depth) else self.pager.rollback();
+        if (self.savepoints.items[position].depth) |depth| {
+            self.pager.rollbackToSavepoint(depth) catch |err| {
+                self.rollbackTransaction();
+                return err;
+            };
+        } else self.pager.rollback();
         self.truncateSavepoints(position + 1);
     }
 
@@ -394,7 +399,7 @@ pub const Database = struct {
         const leaves_partial_write = depth == null and err != error.Constraint and err != error.Sql;
         if (action == .rollback or leaves_partial_write) return self.rollbackTransaction();
         const known = depth orelse return;
-        if (action != .fail) self.pager.rollbackToSavepoint(known);
+        if (action != .fail) self.pager.rollbackToSavepoint(known) catch return self.rollbackTransaction();
         self.pager.releaseSavepoint(known) catch self.rollbackTransaction();
     }
 };

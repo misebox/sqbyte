@@ -1484,8 +1484,11 @@ pub const Parser = struct {
     }
 
     fn tableConstraint(self: *Parser, builder: *TableBuilder, table_name: []const u8) Error!void {
-        const constraint_name = if (self.accept(.CONSTRAINT)) try self.name() else null;
+        var constraint_name: ?[]const u8 = null;
+        while (self.accept(.CONSTRAINT)) constraint_name = try self.name();
         switch (self.token.tag) {
+            // SQLite と同じく、名前だけで本体のない制約を読み捨てる
+            .comma, .right_paren => if (constraint_name == null) return self.syntaxError(),
             .PRIMARY, .UNIQUE => {
                 const is_primary = self.accept(.PRIMARY);
                 if (is_primary) {

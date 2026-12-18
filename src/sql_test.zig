@@ -514,6 +514,8 @@ test "キャッシュに収まらないトランザクションを、途中で�
         \\BEGIN; DELETE FROM t WHERE id % 2 = 0; SAVEPOINT s; UPDATE t SET b = zeroblob(500); INSERT INTO t SELECT id + 5000, a, b FROM t;
         \\ROLLBACK TO s; UPDATE t SET a = 1 WHERE id < 100; COMMIT;
     ++ sums ++ "PRAGMA integrity_check", "1500|2231051|300000\nok");
+    // セーブポイントの元の内容は、メモリーの上限を超えると一時ファイルに置く
+    try testing.expect(db.pager.statement_file != null);
     const reopened = try Database.open(testing.allocator, path, .{});
     defer reopened.close();
     try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|2231051|300000\nok");

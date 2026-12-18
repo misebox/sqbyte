@@ -282,6 +282,14 @@ test "定義が同じ表の間の INSERT ... SELECT * はレコードを写す" 
     try expectFresh(keyed ++ "INSERT INTO q SELECT * FROM p; INSERT INTO q SELECT * FROM p", "error: UNIQUE constraint failed: q.id");
 }
 
+test "WHERE のない UPDATE は、ページが分かれても全ての行を 1 度ずつ書き換える" {
+    const setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT UNIQUE);" ++
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO t SELECT i * 3, i % 97, 'name' || i FROM n;";
+    try expectFresh(setup ++ "UPDATE t SET b = b || hex(zeroblob(id % 700)), a = a + 1; SELECT count(*), sum(a), changes() FROM t; PRAGMA integrity_check", "2000|96950|2000\nok");
+    try expectFresh(setup ++ "UPDATE t SET b = 'same'", "error: UNIQUE constraint failed: t.b");
+    try expectFresh("CREATE TABLE u(a); INSERT INTO u VALUES(1), (2), (3); UPDATE u SET a = (SELECT max(a) FROM u) + 1; SELECT group_concat(a) FROM u", "4,4,4");
+}
+
 test "スキーマを読む PRAGMA を表として読む" {
     const setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL) STRICT; CREATE TABLE u(c); CREATE VIEW v AS SELECT a, b FROM t;";
     try expectFresh(setup ++ "SELECT name, ncol, strict FROM pragma_table_list WHERE schema = 'main' AND name <> 'sqlite_schema' ORDER BY name", "t|2|1\nu|1|0\nv|2|0");

@@ -202,6 +202,11 @@ pub const TableScan = struct {
         if (self.path.index != null) self.index_cursor.reset();
     }
 
+    fn park(self: *TableScan) void {
+        self.cursor.park();
+        if (self.path.index != null) self.index_cursor.park();
+    }
+
     fn open(self: *TableScan, source: *Source) Error!void {
         const ctx = source.ctx;
         self.is_started = false;
@@ -715,6 +720,14 @@ pub const Source = struct {
             .table => |*scan| scan.reset(),
             .rows => |*rows| if (rows.query) |query| query.reset(),
             .row => {},
+        }
+    }
+
+    /// reset と同じだが、表とインデックスの根のページは持ち続ける。文の終わりに reset を呼ぶこと
+    pub fn park(self: *Source) void {
+        switch (self.scan) {
+            .table => |*scan| scan.park(),
+            else => self.reset(),
         }
     }
 

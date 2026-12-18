@@ -92,6 +92,14 @@ test "副問い合わせ・複合 SELECT・CTE" {
     try expectFresh(setup ++ "SELECT a, (SELECT sum(b) FROM t AS i WHERE i.a <= t.a) FROM t", "1|10\n2|30\n3|60");
     try expectFresh(setup ++ "SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t WHERE b > 10) AND EXISTS(SELECT 1)", "2\n3");
     try expectFresh(setup ++ "SELECT 4 NOT IN (SELECT a FROM t UNION ALL SELECT NULL)", "NULL");
+    // 相関副問い合わせが読む表を、同じ文が書き換える
+    try expectFresh(
+        \\CREATE TABLE k(id INTEGER PRIMARY KEY, a); CREATE INDEX ka ON k(a);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO k SELECT i, i % 7 FROM n;
+        \\DELETE FROM k WHERE EXISTS (SELECT 1 FROM k y WHERE y.id = k.id + 1 AND y.a > 3);
+        \\UPDATE k SET a = (SELECT count(*) FROM k y WHERE y.a = k.a);
+        \\SELECT count(*), sum(a) FROM k; PRAGMA integrity_check;
+    , "287|10399\nok");
     try expectFresh("SELECT 2 UNION SELECT 1 UNION SELECT 2 ORDER BY 1; SELECT 1 INTERSECT SELECT 2; SELECT 1 EXCEPT SELECT 2", "1\n2\n1");
     try expectFresh(
         \\WITH RECURSIVE f(n, x, y) AS (SELECT 1, 0, 1 UNION ALL SELECT n + 1, y, x + y FROM f WHERE n < 50)

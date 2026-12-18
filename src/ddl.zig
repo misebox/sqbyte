@@ -401,6 +401,8 @@ const Editor = struct {
 
     /// 変更した名前を参照しているビューやトリガーがあれば、変更を拒否する
     fn verifyDependents(self: *Editor, when: []const u8) Error!void {
+        self.ctx.checks_names_only = true;
+        defer self.ctx.checks_names_only = false;
         for (self.db.schema.views.items) |view| {
             var compiler = self.binder();
             _ = compiler.compileView(view) catch |err| return self.dependentFailure("view", view.name, when, err);
@@ -530,7 +532,11 @@ const Editor = struct {
     fn renameColumnInBodies(self: *Editor, table: *const schema.Table, position: usize, from: []const u8, to: []const u8) Error![]const Body {
         var mentions: schema.ColumnMentions = .{ .table = table, .column = position };
         self.ctx.column_mentions = &mentions;
-        defer self.ctx.column_mentions = null;
+        self.ctx.checks_names_only = true;
+        defer {
+            self.ctx.column_mentions = null;
+            self.ctx.checks_names_only = false;
+        }
         var bodies: std.ArrayList(Body) = .empty;
         for (self.db.schema.views.items) |view| {
             mentions.names = .empty;

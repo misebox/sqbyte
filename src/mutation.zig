@@ -181,7 +181,7 @@ pub const Mutation = struct {
             const width = query.columns.len;
             if (definition.columns.len > 0 and width != definition.columns.len)
                 return ctx.fail("{d} values for {d} columns", .{ width, definition.columns.len });
-            if (definition.columns.len == 0 and width != self.targets.len)
+            if (definition.columns.len == 0 and width != self.targets.len and !ctx.checks_names_only)
                 return ctx.fail("table {s} has {d} columns but {d} values were supplied", .{ table.name, self.targets.len, width });
             self.source = query;
             const reads_target = for (binder.read_tables.items[reads_before..]) |read| {

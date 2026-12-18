@@ -103,6 +103,8 @@ pub const Pager = struct {
     requested_auto_vacuum: ?AutoVacuum = null,
     /// ページの親子関係が変わるたびに増える。カーソルが位置を使い回せるかの判定に使う
     tree_version: u64 = 0,
+    /// B 木のセルを書くか消すたびに増える。追記した rowid を次の行に使えるかの判定に使う
+    cell_writes: u64 = 0,
 
     buckets: []?*Page = &.{},
     pages: std.ArrayList(*Page) = .empty,

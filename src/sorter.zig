@@ -190,8 +190,9 @@ const Reader = struct {
             std.mem.copyForwards(u8, reader.bytes.items[0..buffered], reader.bytes.items[reader.consumed..]);
             reader.bytes.items.len = buffered;
             reader.consumed = 0;
-            const wanted: usize = @intCast(@min(unread, @max(count - buffered, io_size)));
-            try reader.bytes.ensureUnusedCapacity(runs.gpa, wanted);
+            // ランの数だけバッファーがあるので、1 行が収まる限り io_size より大きくしない
+            const wanted: usize = @intCast(@min(unread, @max(count, io_size) - buffered));
+            try reader.bytes.ensureTotalCapacityPrecise(runs.gpa, buffered + wanted);
             const target = reader.bytes.unusedCapacitySlice()[0..wanted];
             if (try runs.file.read(target, reader.position) != wanted) return error.Io;
             reader.bytes.items.len += wanted;

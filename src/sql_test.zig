@@ -562,6 +562,16 @@ test "メモリーに収まらない並べ替えは、一時ファイルを使�
         \\SELECT count(*), sum(x) FROM (SELECT rowid AS x FROM t UNION SELECT a FROM t UNION SELECT rowid + 0.0 FROM t);
         \\SELECT typeof(x), x FROM (SELECT rowid AS x FROM t UNION SELECT rowid + 0.0 FROM t) LIMIT 1;
     , "2101243144\n11|row4000\n5|row4001\n5001|12502500\nreal|1");
+    // ウィンドウ関数は、ウィンドウごとに並べ替えた行を一時ファイルから読む
+    try expectSql(db,
+        \\SELECT sum(id * r), sum(id * k), sum(s) FROM (SELECT id, row_number() OVER (PARTITION BY a ORDER BY b DESC) AS r, rank() OVER (ORDER BY a) AS k, sum(id) OVER (PARTITION BY id % 7 ORDER BY id ROWS 2 PRECEDING) AS s FROM g);
+        \\SELECT id, row_number() OVER (PARTITION BY a ORDER BY b DESC), lag(id) OVER (ORDER BY a, id) FROM g LIMIT 2 OFFSET 4000;
+    , "32186315|54769160418|53883112\n1335|3|5627\n5055|1|3052");
+    try expectSql(db,
+        \\CREATE INDEX gb ON g(b DESC, a); CREATE UNIQUE INDEX gab ON g(a, b);
+        \\SELECT id FROM g ORDER BY b DESC, a LIMIT 2 OFFSET 3000; PRAGMA integrity_check;
+    , "3699\n3698\nok");
+    try expectSql(db, "CREATE UNIQUE INDEX ga ON g(a)", "error: UNIQUE constraint failed: g.a");
 }
 
 test "WAL では読み取り中も別の接続が書き込める" {

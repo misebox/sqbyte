@@ -3,12 +3,14 @@ const aggregate = @import("aggregate.zig");
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
 const os = @import("os.zig");
+const rowmap = @import("rowmap.zig");
 const select_module = @import("select.zig");
 const value_module = @import("value.zig");
 const Allocator = std.mem.Allocator;
 const Context = @import("context.zig").Context;
 const Error = os.Error;
 const Expr = ast.Expr;
+const SortBuffer = select_module.SortBuffer;
 const SortKey = select_module.SortKey;
 const Value = value_module.Value;
 
@@ -66,42 +68,66 @@ pub const Column = struct {
     value: Value = .null,
 };
 
-const Row = struct { values: []Value, sequence: usize };
+const Row = struct { values: []Value };
 
-/// 1 つの SELECT のウィンドウ関数全体。全ての行を集めてから計算する
+/// 1 つの SELECT のウィンドウ関数全体。全ての行を集めてから計算する。
+/// 行は、ウィンドウごとに並べ替えて、区切りごとにメモリーへ読んで計算する。
+/// 並べ替えは、メモリーに収まらなければ一時ファイルを使う。1 つの区切りの行は全てメモリーに置く
 pub const Stage = struct {
     named: []const ast.Window,
     columns: std.ArrayList(*Column) = .empty,
     windows: std.ArrayList(*Window) = .empty,
-    rows: []Row = &.{},
-    position: usize = 0,
+    /// あるウィンドウが読む行と、計算した行を次のウィンドウの順に並べるもの。ウィンドウごとに入れ替わる
+    buffers: [2]SortBuffer = .{ .{}, .{} },
+    /// 全てのウィンドウを計算し終えた行が入っている方
+    output: u1 = 0,
 
     pub fn run(self: *Stage, core: *select_module.Core, ctx: *Context, arena: Allocator) Error!void {
-        var rows: std.ArrayList(Row) = .empty;
+        self.close();
+        self.output = 0;
+        const pager = &ctx.db.pager;
+        // 2 つの並べ替えで、cache_size の量の 1/4 ずつを使う
+        const budget = @as(usize, pager.cache_limit) * pager.page_size / 4;
+        const windows = self.windows.items;
+        // 行の順序を SQLite に合わせるため、最初に現れたウィンドウを最後に処理する
+        var remaining = windows.len;
+        var input = &self.buffers[0];
+        input.start(ctx.gpa, windows[remaining - 1].keys, pager, budget);
+        const values = try arena.alloc(Value, self.columns.items.len);
         while (try core.nextInput(ctx)) {
             const mark = ctx.temp.mark();
             defer ctx.temp.release(mark);
-            const values = try arena.alloc(Value, self.columns.items.len);
             for (self.columns.items, values) |column, *value| {
-                value.* = if (column.source) |source| try (try eval.eval(ctx, source)).dupe(arena) else .null;
+                value.* = if (column.source) |source| try eval.eval(ctx, source) else .null;
             }
-            try rows.append(arena, .{ .values = values, .sequence = rows.items.len });
+            try input.add(values);
         }
-        self.rows = rows.items;
-        self.position = 0;
-        // 行の順序を SQLite に合わせるため、最初に現れたウィンドウを最後に処理する
-        var remaining = self.windows.items.len;
+        try input.finish();
         while (remaining > 0) {
             remaining -= 1;
-            try self.windows.items[remaining].run(ctx, arena, self.rows);
+            self.output = ~self.output;
+            const computed = &self.buffers[self.output];
+            // 最後のウィンドウの後は、並べ替えずに順に置く
+            computed.start(ctx.gpa, if (remaining > 0) windows[remaining - 1].keys else &.{}, pager, budget);
+            input.handStorageTo(computed);
+            try windows[remaining].run(ctx, input, computed);
+            try computed.finish();
+            // 残った行は一時ファイルから読むので、溜めるのに使った領域は次の並べ替えに渡すか返す
+            if (remaining == 0) computed.releaseStorage();
+            input.close();
+            input = computed;
         }
     }
 
-    pub fn next(self: *Stage) bool {
-        if (self.position == self.rows.len) return false;
-        for (self.columns.items, self.rows[self.position].values) |column, value| column.value = value;
-        self.position += 1;
+    pub fn next(self: *Stage) Error!bool {
+        const values = try self.buffers[self.output].next() orelse return false;
+        for (self.columns.items, values) |column, value| column.value = value;
         return true;
+    }
+
+    /// 何度呼んでもよい
+    pub fn close(self: *Stage) void {
+        for (&self.buffers) |*buffer| buffer.close();
     }
 };
 
@@ -112,38 +138,34 @@ pub const Window = struct {
     partition_count: usize,
     functions: std.ArrayList(*Function) = .empty,
 
-    fn run(self: *const Window, ctx: *Context, arena: Allocator, rows: []Row) Error!void {
-        if (self.keys.len > 0) std.mem.sortUnstable(Row, rows, self.keys, lessThan);
-        for (rows, 0..) |*row, i| row.sequence = i;
-
+    /// input は keys の順に並んでいる
+    fn run(self: *const Window, ctx: *Context, input: *SortBuffer, output: *SortBuffer) Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const partition_keys = self.keys[0..self.partition_count];
         const order = self.keys[self.partition_count..];
-        var groups: std.ArrayList(usize) = .empty;
-        var starts: std.ArrayList(usize) = .empty;
-        var first: usize = 0;
-        while (first < rows.len) {
-            groups.clearRetainingCapacity();
-            starts.clearRetainingCapacity();
-            var end = first;
-            while (end < rows.len and isSame(self.keys[0..self.partition_count], rows[first], rows[end])) : (end += 1) {
-                if (end == first or !isSame(order, rows[end - 1], rows[end])) try starts.append(arena, end - first);
+        var pending = try input.next();
+        while (pending != null) {
+            _ = arena_state.reset(.retain_capacity);
+            var rows: std.ArrayList(Row) = .empty;
+            var groups: std.ArrayList(usize) = .empty;
+            var starts: std.ArrayList(usize) = .empty;
+            while (pending) |found| : (pending = try input.next()) {
+                const position = rows.items.len;
+                if (position > 0 and !isSame(partition_keys, rows.items[0].values, found)) break;
+                if (position == 0 or !isSame(order, rows.items[position - 1].values, found)) try starts.append(arena, position);
                 try groups.append(arena, starts.items.len - 1);
+                try rows.append(arena, .{ .values = try rowmap.dupeRow(arena, found) });
             }
-            const partition: Partition = .{ .rows = rows[first..end], .groups = groups.items, .starts = starts.items, .order = order };
+            const partition: Partition = .{ .rows = rows.items, .groups = groups.items, .starts = starts.items, .order = order };
             for (self.functions.items) |function| try function.run(ctx, arena, partition);
-            first = end;
+            for (rows.items) |row| try output.add(row.values);
         }
     }
 
-    fn lessThan(keys: []const SortKey, a: Row, b: Row) bool {
-        return switch (select_module.compareColumns(keys, a.values, b.values)) {
-            .lt => true,
-            .gt => false,
-            .eq => a.sequence < b.sequence,
-        };
-    }
-
-    fn isSame(keys: []const SortKey, a: Row, b: Row) bool {
-        return select_module.compareColumns(keys, a.values, b.values) == .eq;
+    fn isSame(keys: []const SortKey, a: []const Value, b: []const Value) bool {
+        return select_module.compareColumns(keys, a, b) == .eq;
     }
 };
 

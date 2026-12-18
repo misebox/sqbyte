@@ -505,6 +505,14 @@ pub const Mutation = struct {
     fn assign(self: *Mutation, old: Row, assignments: []const Assignment, supplied: ?[]const Value, conflict: ?ast.ConflictAction) Error!void {
         const values = try self.ctx.arena().dupe(Value, old.values);
         var explicit_rowid: ?Value = null;
+        var is_assigned: ?[]bool = null;
+        if (self.writer.triggers.has(.before, .update)) {
+            is_assigned = try self.ctx.arena().alloc(bool, values.len);
+            @memset(is_assigned.?, false);
+            for (assignments) |assignment| if (assignment.position) |position| {
+                is_assigned.?[position] = true;
+            };
+        }
         for (assignments, 0..) |assignment, i| {
             // 式が読むのは old の値なので、結果は代入先へ直接書ける
             const position = assignment.position orelse {
@@ -513,7 +521,7 @@ pub const Mutation = struct {
             };
             if (supplied) |row| values[position] = row[i] else try eval.evalInto(self.ctx, assignment.expr, &values[position]);
         }
-        const outcome, const row = try self.writer.updateRow(old, values, explicit_rowid, conflict);
+        const outcome, const row = try self.writer.updateRow(old, values, is_assigned, explicit_rowid, conflict);
         if (outcome == .written) try self.addResult(row);
     }
 

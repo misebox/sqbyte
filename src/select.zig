@@ -1372,6 +1372,10 @@ pub const Query = struct {
                 row.sequence = i;
             }
             sortByKeys(rows.items, self.sort_keys);
+        } else if (self.cores[self.cores.len - 1].op == .union_all) {
+            // SQLite は UNION ALL だけでない複合 SELECT の結果を、全ての列の順に返す。
+            // 最後が UNION ALL でなければ、dedupe が並べ替えている
+            sortByKeys(rows.items, column_keys);
         }
         self.buffered = rows.items;
     }

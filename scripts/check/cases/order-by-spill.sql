@@ -1,0 +1,16 @@
+PRAGMA cache_size=50;
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL, d);
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<60000) INSERT INTO t SELECT n, n*7919%1000, 'name' || (n*31%5000), n*0.5, CASE n%7 WHEN 0 THEN NULL WHEN 1 THEN n WHEN 2 THEN n*1.5 WHEN 3 THEN 'text' || n WHEN 4 THEN zeroblob(n%50) WHEN 5 THEN '' ELSE -n END FROM c;
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY a, b DESC));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY b COLLATE NOCASE, c*-1));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY d, id DESC));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY d DESC NULLS FIRST, a));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY a));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY length(b), a % 10 DESC));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t ORDER BY a LIMIT 30000 OFFSET 20000));
+SELECT count(*), sum(id * pos) FROM (SELECT id, row_number() OVER () AS pos FROM (SELECT id FROM t UNION ALL SELECT a FROM t ORDER BY 1 DESC));
+SELECT id, a, b, c, typeof(d), length(d) FROM t ORDER BY b, a, id LIMIT 5;
+SELECT id, a, b, c, typeof(d), d FROM t ORDER BY d DESC, id LIMIT 5 OFFSET 30000;
+SELECT id, quote(d) FROM t ORDER BY a DESC, c LIMIT 8 OFFSET 59990;
+SELECT sum(length(b)), sum(c), count(d), sum(typeof(d) = 'blob') FROM (SELECT * FROM t ORDER BY c DESC);
+SELECT a, (SELECT group_concat(id) FROM (SELECT id FROM t x WHERE x.a = g.a ORDER BY c DESC LIMIT 3)) FROM (SELECT DISTINCT a FROM t WHERE a < 3) g ORDER BY a;

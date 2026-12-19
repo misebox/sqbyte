@@ -1,0 +1,10 @@
+.{
+    .name = .replay,
+    .version = "0.0.0",
+    .fingerprint = 0xd937f4f2a5bc4b9e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .sqbyte = .{ .path = "../../.." },
+    },
+    .paths = .{""},
+}

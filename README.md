@@ -104,9 +104,12 @@ macOS (Apple Silicon)、SQLite 3.55.0 と比較。
 `scripts/perf.py` は、起動、速度、メモリー、プランナーの 4 つを SQLite と比べる。
 
 ```sh
+scripts/check/setup.sh
 zig build -Doptimize=fast
-python3 scripts/perf.py --sqlite <sqlite3 の CLI>
+python3 scripts/perf.py --sqlite tmp/check/sqlite/sqlite3
 ```
+
+`scripts/check/setup.sh` は、比べる相手の SQLite を `tmp/check/` に取得してビルドする。結果を SQLite と比べるスクリプト (全体照合、ファズ、強制終了からの復旧) は `scripts/check/` にある。使い方は [scripts/check/README.md](scripts/check/README.md)。
 
 46 項目の結果 (30 万行の表、キャッシュ 8 MB、SQLite を 1 とした比):
 

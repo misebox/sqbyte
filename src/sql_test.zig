@@ -352,6 +352,13 @@ test "複合 SELECT は、最初に照合順序を持つ SELECT の照合順序�
     try expectFresh(setup ++ "SELECT count(*) FROM (SELECT a||'' AS v FROM t UNION ALL SELECT n FROM t) WHERE v = 'X'", "1");
 }
 
+test "UNION ALL だけでない複合 SELECT は、全ての列の順に返す" {
+    try expectFresh("SELECT 2 UNION SELECT 3 UNION ALL SELECT 1", "1\n2\n3");
+    try expectFresh("SELECT 5 UNION ALL SELECT 2 UNION SELECT 3 UNION ALL SELECT 2 LIMIT 3", "2\n2\n3");
+    try expectFresh("SELECT 3 EXCEPT SELECT 2 UNION ALL SELECT 1", "1\n3");
+    try expectFresh("SELECT 3 UNION ALL SELECT 2 UNION ALL SELECT 1", "3\n2\n1");
+}
+
 test "UPSERT の対象が指す一意制約" {
     const setup = "CREATE TABLE t(x, y TEXT COLLATE NOCASE, z); CREATE UNIQUE INDEX t1 ON t('x' || x); CREATE UNIQUE INDEX t2 ON t(y) WHERE x = 'p'; CREATE UNIQUE INDEX t3 ON t(z, lower(y)); INSERT INTO t VALUES('p', 'one', 10);";
     const mismatch = "error: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint";

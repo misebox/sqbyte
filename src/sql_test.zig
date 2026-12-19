@@ -534,6 +534,23 @@ test "キャッシュに収まらないトランザクションを、途中で�
     try expectSql(db, "ROLLBACK;" ++ sums, "1500|2231051|300000");
     try expectSql(db, "BEGIN; UPDATE t SET a = 2, b = zeroblob(400); COMMIT;" ++ sums, "1500|3000|600000");
     try expectSql(reopened, sums ++ "PRAGMA integrity_check", "1500|3000|600000\nok");
+
+    // 変更したページを全て書き出した後でも、コミットのフレームを書く
+    var sum: u32 = 3000;
+    var commits_after_full_spill: u32 = 0;
+    var limit: u32 = 200;
+    while (limit <= 3000) : (limit += 200) {
+        var sql_buffer: [128]u8 = undefined;
+        var expected_buffer: [64]u8 = undefined;
+        sum += limit / 2;
+        const expected = try std.fmt.bufPrint(&expected_buffer, "1500|{d}|600000", .{sum});
+        try expectSql(db, try std.fmt.bufPrint(&sql_buffer, "BEGIN; UPDATE t SET a = a + 1 WHERE id < {d}; " ++ sums, .{limit}), expected);
+        if (db.pager.dirty_pages.items.len == 0 and db.pager.spilled_page_count != 0) commits_after_full_spill += 1;
+        try expectSql(db, "COMMIT;" ++ sums, expected);
+        try expectSql(reopened, sums, expected);
+    }
+    try testing.expect(commits_after_full_spill != 0);
+    try expectSql(reopened, "PRAGMA integrity_check", "ok");
 }
 
 test "メモリーに収まらない並べ替えは、一時ファイルを使っても同じ順になる" {

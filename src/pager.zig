@@ -672,7 +672,15 @@ pub const Pager = struct {
         self.sortDirtyPages();
         var pages: []const *Page = self.dirty_pages.items;
         while (pages.len > 0 and pages[pages.len - 1].number > self.page_count) pages.len -= 1;
-        if (pages.len == 0) return;
+        // 書き出したフレームは、コミットのフレームが続かなければ捨てられる。
+        // 変更済みのページが残っていなければ、ページ 1 をコミットのフレームにする
+        var first: [1]*Page = undefined;
+        if (pages.len == 0) {
+            if (self.spilled_page_count == 0) return;
+            first[0] = try self.get(1);
+            pages = &first;
+        }
+        defer if (pages.ptr == &first) self.release(first[0]);
         try wal.append(pages, self.page_count, .{
             .syncs_header = self.synchronous != .off,
             .syncs_commit = self.synchronous == .full,

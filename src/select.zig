@@ -196,7 +196,7 @@ pub const Aggregation = struct {
             .states = try arena.alloc(aggregate.State, self.calls.items.len),
             .bare = try arena.alloc(Value, self.bare.items.len),
         };
-        @memset(group.states, .{});
+        for (self.calls.items, group.states) |call, *state| state.* = .init(call.kind);
         @memset(group.bare, .null);
         return group;
     }
@@ -229,7 +229,7 @@ pub const Aggregation = struct {
             var is_first = true;
             while (try core.nextCombination(ctx)) : (is_first = false) {
                 try self.stepGroup(ctx, arena, group, is_first);
-                if (core.stops_after_match and group.states[0].best != .null) break;
+                if (core.stops_after_match and group.states[0].data.best != .null) break;
             }
             return;
         }

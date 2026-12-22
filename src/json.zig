@@ -164,12 +164,239 @@ const Validator = struct {
     }
 };
 
-/// 検証し、空白を除いた JSON を返す。以降の関数は全てこの形を前提にする
+/// JSON5 を、空白のない標準の JSON に直す。標準の JSON として読めなかった入力にだけ使う
+const Json5 = struct {
+    arena: Allocator,
+    text: []const u8,
+    position: usize = 0,
+    depth: usize = 0,
+    output: std.ArrayList(u8) = .empty,
+
+    const Failure = Error || error{Malformed};
+
+    fn convert(arena: Allocator, text: []const u8) Failure![]const u8 {
+        var self: Json5 = .{ .arena = arena, .text = text };
+        try self.value();
+        self.skipSpace();
+        return if (self.position == text.len) self.output.items else error.Malformed;
+    }
+
+    fn peek(self: *const Json5, offset: usize) u8 {
+        const position = self.position + offset;
+        return if (position < self.text.len) self.text[position] else 0;
+    }
+
+    fn accept(self: *Json5, char: u8) bool {
+        if (self.peek(0) != char) return false;
+        self.position += 1;
+        return true;
+    }
+
+    fn append(self: *Json5, text: []const u8) Error!void {
+        try self.output.appendSlice(self.arena, text);
+    }
+
+    fn skipSpace(self: *Json5) void {
+        while (true) {
+            const length = spaceLength(self.text[self.position..]);
+            if (length == 0) return;
+            self.position += length;
+        }
+    }
+
+    /// 先頭にある 1 つの空白かコメントの長さ
+    fn spaceLength(text: []const u8) usize {
+        if (text.len == 0) return 0;
+        switch (text[0]) {
+            '\t'...'\r', ' ' => return 1,
+            '/' => {
+                if (std.mem.startsWith(u8, text, "/*")) return if (std.mem.findPos(u8, text, 2, "*/")) |end| end + 2 else 0;
+                if (!std.mem.startsWith(u8, text, "//")) return 0;
+                for (2..text.len) |i| {
+                    if (text[i] == '\n' or text[i] == '\r') return i + 1;
+                    if (startsWithLineSeparator(text[i..])) return i + 3;
+                }
+                return text.len;
+            },
+            0...8, 14...31, '!'...'.', '0'...0x7f => return 0,
+            else => {},
+        }
+        const length = std.unicode.utf8ByteSequenceLength(text[0]) catch return 0;
+        if (length > text.len) return 0;
+        return switch (std.unicode.utf8Decode(text[0..length]) catch return 0) {
+            0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => length,
+            else => 0,
+        };
+    }
+
+    fn startsWithLineSeparator(text: []const u8) bool {
+        return std.mem.startsWith(u8, text, "\u{2028}") or std.mem.startsWith(u8, text, "\u{2029}");
+    }
+
+    fn value(self: *Json5) Failure!void {
+        self.skipSpace();
+        switch (self.peek(0)) {
+            '"', '\'' => try self.string(),
+            '[', '{' => try self.container(),
+            '+', '-', '.', '0'...'9' => try self.number(),
+            else => {
+                const found = self.word();
+                for ([_][]const u8{ "null", "true", "false" }) |known| if (std.mem.eql(u8, found, known)) return self.append(known);
+                if (isInfinity(found)) return self.append(infinity);
+                for ([_][]const u8{ "nan", "qnan", "snan" }) |known| if (std.ascii.eqlIgnoreCase(found, known)) return self.append("null");
+                return error.Malformed;
+            },
+        }
+    }
+
+    const infinity = "9e999";
+
+    fn isInfinity(text: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(text, "inf") or std.ascii.eqlIgnoreCase(text, "infinity");
+    }
+
+    fn word(self: *Json5) []const u8 {
+        const start = self.position;
+        while (std.ascii.isAlphanumeric(self.peek(0))) self.position += 1;
+        return self.text[start..self.position];
+    }
+
+    fn container(self: *Json5) Failure!void {
+        self.depth += 1;
+        defer self.depth -= 1;
+        if (self.depth > max_depth) return error.Malformed;
+        const is_object = self.peek(0) == '{';
+        const close: u8 = if (is_object) '}' else ']';
+        try self.append(if (is_object) "{" else "[");
+        self.position += 1;
+        var is_first = true;
+        while (true) : (is_first = false) {
+            self.skipSpace();
+            // 最後のコンマの後でも閉じてよい
+            if (self.accept(close)) break;
+            if (!is_first) try self.append(",");
+            if (is_object) {
+                if (self.peek(0) == '"' or self.peek(0) == '\'') try self.string() else try self.identifier();
+                self.skipSpace();
+                if (!self.accept(':')) return error.Malformed;
+                try self.append(":");
+            }
+            try self.value();
+            self.skipSpace();
+            if (self.accept(',')) continue;
+            if (!self.accept(close)) return error.Malformed;
+            break;
+        }
+        try self.append(&.{close});
+    }
+
+    /// 引用符のないキー
+    fn identifier(self: *Json5) Failure!void {
+        const start = self.position;
+        while (true) : (self.position += 1) switch (self.peek(0)) {
+            'a'...'z', 'A'...'Z', '_', '$' => {},
+            '0'...'9' => if (self.position == start) return error.Malformed,
+            '\\' => if (self.peek(1) != 'u' or !self.hasHex(2, 4)) return error.Malformed,
+            0x80...0xff => if (spaceLength(self.text[self.position..]) > 0) break,
+            else => break,
+        };
+        if (self.position == start) return error.Malformed;
+        for ([_][]const u8{ "\"", self.text[start..self.position], "\"" }) |part| try self.append(part);
+    }
+
+    fn hasHex(self: *const Json5, offset: usize, count: usize) bool {
+        for (offset..offset + count) |i| if (!std.ascii.isHex(self.peek(i))) return false;
+        return true;
+    }
+
+    fn string(self: *Json5) Failure!void {
+        const quote = self.peek(0);
+        self.position += 1;
+        try self.append("\"");
+        while (true) {
+            const char = self.peek(0);
+            if (char == 0) return error.Malformed;
+            self.position += 1;
+            if (char == quote) return self.append("\"");
+            if (char == '\\') try self.escape() else try appendEscaped(self.arena, &self.output, char);
+        }
+    }
+
+    fn escape(self: *Json5) Failure!void {
+        const char = self.peek(0);
+        switch (char) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => try self.append(&.{ '\\', char }),
+            'u' => if (self.hasHex(1, 4)) try self.append("\\u") else return error.Malformed,
+            'x' => if (self.hasHex(1, 2)) try self.append("\\u00") else return error.Malformed,
+            'v' => try self.append("\\u000b"),
+            '0' => if (std.ascii.isDigit(self.peek(1))) return error.Malformed else try self.append("\\u0000"),
+            '\'' => try self.append("'"),
+            // 行の継続は何も残さない
+            '\n' => {},
+            '\r' => self.position += @intFromBool(self.peek(1) == '\n'),
+            else => {
+                if (!startsWithLineSeparator(self.text[self.position..])) return error.Malformed;
+                self.position += 2;
+            },
+        }
+        self.position += 1;
+    }
+
+    fn number(self: *Json5) Failure!void {
+        const is_negative = self.accept('-');
+        if (!is_negative) _ = self.accept('+');
+        if (self.peek(0) == '0' and (self.peek(1) == 'x' or self.peek(1) == 'X') and self.hasHex(2, 1)) return self.hexadecimal(is_negative);
+        if (is_negative) try self.append("-");
+        if (std.ascii.isAlphabetic(self.peek(0))) return if (isInfinity(self.word())) self.append(infinity) else error.Malformed;
+        const whole = self.digits();
+        if (whole.len > 1 and whole[0] == '0') return error.Malformed;
+        try self.append(if (whole.len > 0) whole else "0");
+        if (self.accept('.')) {
+            const fraction = self.digits();
+            if (whole.len + fraction.len == 0) return error.Malformed;
+            try self.append(".");
+            try self.append(if (fraction.len > 0) fraction else "0");
+        } else if (whole.len == 0) return error.Malformed;
+        const start = self.position;
+        if (!self.accept('e') and !self.accept('E')) return;
+        if (!self.accept('+')) _ = self.accept('-');
+        if (self.digits().len == 0) return error.Malformed;
+        try self.append(self.text[start..self.position]);
+    }
+
+    fn digits(self: *Json5) []const u8 {
+        const start = self.position;
+        while (std.ascii.isDigit(self.peek(0))) self.position += 1;
+        return self.text[start..self.position];
+    }
+
+    /// 10 進数に直す。64 ビットに入らなければ実数にする
+    fn hexadecimal(self: *Json5, is_negative: bool) Error!void {
+        self.position += 2;
+        var bits: u64 = 0;
+        var scale: f64 = 1;
+        while (std.fmt.charToDigit(self.peek(0), 16)) |digit| : (self.position += 1) {
+            if (bits >> 60 == 0) bits = bits << 4 | digit else scale *= 16;
+        } else |_| {}
+        const signed: i128 = if (is_negative) -@as(i128, bits) else bits;
+        const converted: Value = if (scale == 1 and std.math.cast(i64, signed) != null)
+            .{ .int = @intCast(signed) }
+        else
+            .{ .real = scale * @as(f64, @floatFromInt(signed)) };
+        if (converted == .real and std.math.isInf(converted.real)) return self.append(if (is_negative) "-" ++ infinity else infinity);
+        try self.append(try value_module.toText(converted, self.arena));
+    }
+};
+
+/// 検証し、空白を除いた標準の JSON を返す。以降の関数は全てこの形を前提にする
 fn parse(ctx: *Context, value: Value) Error!?[]const u8 {
     if (value == .null) return null;
     const text = try value_module.toText(value, ctx.arena());
     var validator: Validator = .{ .text = text };
-    if (!validator.isValid()) return ctx.fail("malformed JSON", .{});
+    if (!validator.isValid()) return Json5.convert(ctx.arena(), text) catch |err| switch (err) {
+        error.Malformed => ctx.fail("malformed JSON", .{}),
+        else => |other| other,
+    };
     if (!validator.has_space) return text;
     const compact = try ctx.arena().alloc(u8, text.len);
     var len: usize = 0;
@@ -267,8 +494,16 @@ fn unescape(arena: Allocator, text: []const u8) Error![]const u8 {
         }
         const escaped = text[i + 1];
         i += 2;
+        // JSON5 のエスケープは、パスの中にだけ現れる
+        if (escaped == 'x' and i + 2 <= text.len) {
+            len += std.unicode.utf8Encode(std.fmt.parseInt(u8, text[i..][0..2], 16) catch 0xff, result[len..][0..2]) catch unreachable;
+            i += 2;
+            continue;
+        }
         if (escaped != 'u' or i + 4 > text.len) {
             result[len] = switch (escaped) {
+                '0' => 0,
+                'v' => 0x0b,
                 'b' => 0x08,
                 'f' => 0x0c,
                 'n' => '\n',
@@ -322,7 +557,12 @@ fn typeName(text: []const u8) []const u8 {
 
 fn appendQuoted(arena: Allocator, output: *std.ArrayList(u8), text: []const u8) Error!void {
     try output.append(arena, '"');
-    for (text) |char| switch (char) {
+    for (text) |char| try appendEscaped(arena, output, char);
+    try output.append(arena, '"');
+}
+
+inline fn appendEscaped(arena: Allocator, output: *std.ArrayList(u8), char: u8) Error!void {
+    switch (char) {
         '"', '\\' => try output.appendSlice(arena, &.{ '\\', char }),
         0x08 => try output.appendSlice(arena, "\\b"),
         0x0c => try output.appendSlice(arena, "\\f"),
@@ -333,8 +573,7 @@ fn appendQuoted(arena: Allocator, output: *std.ArrayList(u8), text: []const u8) 
             const digits = "0123456789abcdef";
             try output.appendSlice(arena, &.{ '\\', 'u', '0', '0', digits[char >> 4], digits[char & 15] });
         } else try output.append(arena, char),
-    };
-    try output.append(arena, '"');
+    }
 }
 
 fn toJson(env: Environment, args: []const Value) Error!Value {
@@ -720,9 +959,13 @@ fn valid(env: Environment, args: []const Value) Error!Value {
     const flags = if (args.len == 2) value_module.toInt(args[1]) else 1;
     if (flags < 1 or flags > 15) return env.ctx.fail("FLAGS parameter to json_valid() must be between 1 and 15", .{});
     if (args[0] == .null) return .null;
-    const accepts_text = flags & 3 != 0;
-    var validator: Validator = .{ .text = try value_module.toText(args[0], env.ctx.arena()) };
-    return .fromBool(accepts_text and validator.isValid());
+    if (flags & 3 == 0) return .fromBool(false);
+    const arena = env.ctx.arena();
+    var validator: Validator = .{ .text = try value_module.toText(args[0], arena) };
+    if (validator.isValid()) return .fromBool(true);
+    if (flags & 2 == 0) return .fromBool(false);
+    _ = Json5.convert(arena, validator.text) catch |err| return if (err == error.Malformed) .fromBool(false) else @as(Error, @errorCast(err));
+    return .fromBool(true);
 }
 
 fn pretty(env: Environment, args: []const Value) Error!Value {

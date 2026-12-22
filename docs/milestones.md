@@ -8,7 +8,7 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 
 | 項目 | 目標 | 現在 | SQLite 3.55.0 |
 | --- | --- | --- | --- |
-| 動的ライブラリ (サイズ優先) | 数値目標なし | 510 KB (`strip -x` の後は 455 KB) | 911 KB (`-Os`) |
+| 動的ライブラリ (サイズ優先) | 数値目標なし | 511 KB (`strip -x` の後は 455 KB) | 911 KB (`-Os`) |
 | 速度 (18 種類のクエリの合計) | SQLite と同等以上 | 約 0.9 倍の時間 | `-O2` ビルド、キャッシュ 64 MB |
 | 速度 (全件の `UPDATE`) | SQLite の 2 倍以下 | 約 1.0 倍の時間 | `-O2` ビルド |
 | 起動、速度、メモリー、プランナー (`scripts/perf.py` の 46 項目) | SQLite より劣る項目がない | 劣る項目なし | `-O2` ビルド、キャッシュ 8 MB |
@@ -100,11 +100,16 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 
 JSON 関数は、ビルドオプション `-Djson=false` でバイナリから外せる。
 
+JSON5 の入力は、読むときに標準の JSON に直す。そのため、次の 2 つが SQLite と違う。
+
+- `json_each` / `json_tree` の `fullkey` と `path` は、キーのエスケープを標準の JSON の書き方で返す (`\x41` は `\u0041` になる)
+- 64 ビットに入らない 16 進数の `json_type` は `real` (SQLite は `integer`)
+
 ## 未対応
 
 - WAL モードの DB を、`-shm` ファイルに書き込めない環境で開くこと
 - 副問い合わせから外側の問い合わせの集約を参照する式
-- JSON5、JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
+- JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
 - スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
 - `INTERSECT`、`EXCEPT`、`ORDER BY` の照合順序が列と違う `UNION`、ウィンドウ関数の 1 つの区切りで、行を一時ファイルに出すこと (全ての行をメモリーに置く)
 - インデックスのない結合で、ハッシュ表を一時ファイルに出すこと (行ごとに 16 バイトをメモリーに置く)

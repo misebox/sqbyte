@@ -154,6 +154,23 @@ test "JSON" {
     try expectFresh("SELECT json_set('{}', 'a', 1)", "error: bad JSON path: 'a'");
 }
 
+test "JSON5 の入力" {
+    if (!@import("build_options").json) return error.SkipZigTest;
+    try expectFresh(
+        \\SELECT json('{a:1, $b_2 : ''x"\''y'', /* c */ "d":[+1,.5,-2.,0x1F,-Infinity,NaN,], // e
+        \\}'), json('"\x41\v\0' || char(92, 10) || 'z"');
+        \\SELECT json_valid('{a:1}'), json_valid('{a:1}', 2), json_valid('{a:1,,}', 2), '{a:0xff}' ->> 'a', json_set('{a:1}', '$.a', 2);
+    ,
+        \\{"a":1,"$b_2":"x\"'y","d":[1,0.5,-2.0,31,-9e999,null]}|"\u0041\u000b\u0000z"
+        \\0|1|0|255|{"a":2}
+    );
+    for ([_][]const u8{ "[,]", "[1,,]", "{1:2}", "01", "+", ".", "0x", "[1 /* ]", "''x", "{a b:1}" }) |text| {
+        const sql = try std.fmt.allocPrint(std.testing.allocator, "SELECT json('{s}')", .{text});
+        defer std.testing.allocator.free(sql);
+        try expectFresh(sql, "error: malformed JSON");
+    }
+}
+
 test "制約と UPSERT" {
     const setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE COLLATE NOCASE, n INT NOT NULL DEFAULT 7 CHECK(n > 0)); INSERT INTO t(k) VALUES('a');";
     try expectFresh(setup ++ "INSERT INTO t(k) VALUES('b'), ('A')", "error: UNIQUE constraint failed: t.k");

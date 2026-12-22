@@ -9,8 +9,30 @@ def val(d):
     if d>0 and k<.3: return [val(d-1) for _ in range(r.randint(0,3))]
     if d>0 and k<.65: return {r.choice(K):val(d-1) for _ in range(r.randint(0,4))}
     return r.choice([None,True,False,0,-5,12345678901,1.5,-0.25,1e30,"","s","[1]","q\"'\\","é😀","\t\n/","null"])
+def space(): return r.choice([""]*8+[" ","/* c */","/**/","\u00a0","\u2003","\ufeff","\x0b"])
+def string5(s):
+    mark=r.choice("'\""); o=""
+    for c in s:
+        if c in (mark,"\\"): o+="\\"+c
+        elif c<" ": o+=r.choice([c,"\\x%02x"%ord(c),"\\u%04X"%ord(c)])
+        else: o+=c
+        if r.random()<.08: o+=r.choice(["\\'","\\\"","\\\u2028","\\x4a","\\/"])
+    return mark+o+mark
+def json5(v):
+    """JSON5 だけの書き方を混ぜる"""
+    if isinstance(v,list): t="["+",".join(json5(x) for x in v)+("," if v and r.random()<.3 else "")+"]"
+    elif isinstance(v,dict):
+        t="{"+",".join(space()+(k if k.isidentifier() and r.random()<.7 else string5(k))+space()+":"+json5(x) for k,x in v.items())+("," if v and r.random()<.3 else "")+"}"
+    elif isinstance(v,str): t=string5(v)
+    elif v is None or isinstance(v,bool) or r.random()<.3: t=json.dumps(v)
+    else: t=r.choice(["+1","-.5",".25","3.","+4.e2","0x1F","-0xabc","0x0","-0x0","-0x8000000000000000","Infinity","-Infinity","+inf","NaN","QNaN"])
+    return space()+t+space()
 def text(v): 
-    t=json.dumps(v,ensure_ascii=r.random()<.5,indent=r.choice([None,None,1]))
+    if r.random()<.5: return json.dumps(v,ensure_ascii=r.random()<.5,indent=r.choice([None,None,1]))
+    t=json5(v)
+    # 一部は 1 文字だけ壊し、受け付けるかどうかも比べる
+    if r.random()<.3:
+        i=r.randrange(len(t)+1); t=t[:i]+r.choice(["",",",":","'","\"","\\","/","*","0","x","e",".","+","-","a","$","\u00a0","}","]"])+t[i+r.randint(0,1):]
     return t
 def path():
     p="$"
@@ -27,15 +49,16 @@ def sqlv():
 out=[]
 for i in range(n):
     d=q(text(val(3))); p,p2=q(path()),q(path())
-    f=r.choice(["json({d})","json_extract({d},{p})","json_extract({d},{p},{p2})","{d}->{p}","{d}->>{p}","json_set({d},{p},{v})","json_insert({d},{p},{v},{p2},{v2})","json_replace({d},{p},{v})","json_remove({d},{p},{p2})","json_remove({d},{p})","json_type({d},{p})","json_array_length({d},{p})","json_patch({d},{d2})","json_pretty({d})","json_array_insert({d},{p},{v})","json_array({v},json({d}),{d})","json_object('k',json_extract({d},{p}),'j',{v})","json_valid({d})","{d}->>{k}","json_quote(json_extract({d},{p}))"])
+    f=r.choice(["json({d})","json_extract({d},{p})","json_extract({d},{p},{p2})","{d}->{p}","{d}->>{p}","json_set({d},{p},{v})","json_insert({d},{p},{v},{p2},{v2})","json_replace({d},{p},{v})","json_remove({d},{p},{p2})","json_remove({d},{p})","json_type({d},{p})","json_array_length({d},{p})","json_patch({d},{d2})","json_pretty({d})","json_array_insert({d},{p},{v})","json_array({v},json({d}),{d})","json_object('k',json_extract({d},{p}),'j',{v})","json_valid({d})","json_valid({d},2)","{d}->>{k}","json_quote(json_extract({d},{p}))"])
     e=f.replace("{d}",d).replace("{p}",p).replace("{p2}",p2).replace("{v}",sqlv()).replace("{v2}",sqlv()).replace("{d2}",q(text(val(3)))).replace("{k}",r.choice(["0","1","-1","'a'","'a b'","'[0]'","'x.y'"]))
     if r.random()<.15:
-        t=r.choice(["json_tree","json_each"]); c="key,value,type,atom,fullkey,path"
+        t=r.choice(["json_tree","json_each"]); c="key,value,type,atom"+("" if "\\" in d else ",fullkey,path") # キーのエスケープの書き方は SQLite と違う
         out.append(f"select '#{i}';select {c} from {t}({d}"+(f",{p}" if r.random()<.5 else "")+");")
     else: out.append(f"select '#{i}';select {e},typeof({e});")
-open(S+"jz.sql","w").write("\n".join(x.replace("\n"," ") for x in out))
+INPUT=S+f"jz_{seed}.sql"
+open(INPUT,"w").write("\n".join(x.replace("\n"," ") for x in out))
 def run(p):
-    x=subprocess.run([p,":memory:"],stdin=open(S+"jz.sql","rb"),capture_output=True); o=x.stdout.decode(errors="replace")
+    x=subprocess.run([p,":memory:"],stdin=open(INPUT,"rb"),capture_output=True); o=x.stdout.decode(errors="replace")
     d={}
     for b in ("\n"+o).split("\n#")[1:]:
         h,_,rows=b.partition("\n"); d[int(h)]=rows

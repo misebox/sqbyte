@@ -274,7 +274,7 @@ pub const Function = struct {
     fn accumulate(self: *const Function, ctx: *Context, arena: Allocator, frames: *Frames, kind: aggregate.Kind) Error!void {
         const rows = frames.partition.rows;
         const mark = ctx.temp.mark();
-        var state: aggregate.State = .{};
+        var state: aggregate.State = .init(kind);
         // 集計済みの範囲
         var low: usize = 0;
         var high: usize = 0;
@@ -282,7 +282,7 @@ pub const Function = struct {
             defer ctx.temp.release(mark);
             const is_moved = frames.moveTo(i);
             if (self.frame.exclusion != .none) {
-                state = .{};
+                state = .init(kind);
                 for (frames.start..@max(frames.start, frames.end)) |position| {
                     if (!frames.isExcluded(position, i)) try self.step(ctx, arena, &state, kind, rows[position]);
                 }
@@ -292,7 +292,7 @@ pub const Function = struct {
                     continue;
                 }
                 if (frames.start > low and !aggregate.State.canRemove(kind)) {
-                    state = .{};
+                    state = .init(kind);
                     low = frames.start;
                     high = low;
                 }

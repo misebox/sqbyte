@@ -54,16 +54,35 @@ pub fn acceptsArguments(kind: Kind, call: *const ast.Call) bool {
 
 pub const State = struct {
     count: i64 = 0,
-    int_sum: i64 = 0,
-    real_sum: f64 = 0,
-    /// Kahan-Babuska-Neumaier 法の補正項
-    correction: f64 = 0,
+    data: Data,
     is_real: bool = false,
     has_overflow: bool = false,
-    best: Value = .null,
-    text: std.ArrayList(u8) = .empty,
     /// DISTINCT か ORDER BY のときだけ作る。グループごとの大きさを抑えるため、別に確保する
     extra: ?*Extra = null,
+
+    /// 使う項目は集約の種類で決まる。グループごとの大きさを抑えるため、同じ場所に置く
+    const Data = union {
+        sum: Sum,
+        /// min / max の値
+        best: Value,
+        /// group_concat と JSON の集約の、途中の文字列
+        text: std.ArrayList(u8),
+    };
+
+    const Sum = struct {
+        int: i64 = 0,
+        real: f64 = 0,
+        /// Kahan-Babuska-Neumaier 法の補正項
+        correction: f64 = 0,
+    };
+
+    pub fn init(kind: Kind) State {
+        return .{ .data = switch (kind) {
+            .count, .sum, .total, .avg => .{ .sum = .{} },
+            .min, .max => .{ .best = .null },
+            .group_concat, .json_group_array, .json_group_object => .{ .text = .empty },
+        } };
+    }
 
     const Extra = struct {
         seen: rowmap.RowMap = .init(&.{}),
@@ -154,8 +173,8 @@ pub const State = struct {
             },
             .min, .max => {
                 const wanted: std.math.Order = if (kind == .min) .lt else .gt;
-                if (self.count > 0 and value_module.compare(value.*, self.best, collation) != wanted) return false;
-                self.best = try value.dupe(arena);
+                if (self.count > 0 and value_module.compare(value.*, self.data.best, collation) != wanted) return false;
+                self.data.best = try value.dupe(arena);
                 self.count += 1;
                 return true;
             },
@@ -167,19 +186,20 @@ pub const State = struct {
 
     noinline fn appendText(self: *State, ctx: *Context, arena: Allocator, kind: Kind, args: []const Value) Error!void {
         const value = args[0];
-        if (kind == .json_group_array) return if (build_options.json) json.appendArrayItem(arena, &self.text, value);
+        const joined = &self.data.text;
+        if (kind == .json_group_array) return if (build_options.json) json.appendArrayItem(arena, joined, value);
         const text = try value_module.toText(value, ctx.arena());
-        if (kind == .json_group_object) return if (build_options.json) json.appendMember(arena, &self.text, text, args[1]);
+        if (kind == .json_group_object) return if (build_options.json) json.appendMember(arena, joined, text, args[1]);
         const separator = if (self.count == 0) "" else if (args.len == 2) try value_module.toText(args[1], ctx.arena()) else ",";
-        const length = self.text.items.len + separator.len + text.len;
-        if (length > self.text.capacity) {
+        const length = joined.items.len + separator.len + text.len;
+        if (length > joined.capacity) {
             // ウィンドウ関数の途中の結果が参照しているので、古い領域は解放しない
             var grown: std.ArrayList(u8) = try .initCapacity(arena, length * 2);
-            grown.appendSliceAssumeCapacity(self.text.items);
-            self.text = grown;
+            grown.appendSliceAssumeCapacity(joined.items);
+            joined.* = grown;
         }
-        self.text.appendSliceAssumeCapacity(separator);
-        self.text.appendSliceAssumeCapacity(text);
+        joined.appendSliceAssumeCapacity(separator);
+        joined.appendSliceAssumeCapacity(text);
     }
 
     pub fn canRemove(kind: Kind) bool {
@@ -207,9 +227,9 @@ pub const State = struct {
 
     fn addInt(self: *State, int: i64) void {
         if (!self.is_real) {
-            const result = @addWithOverflow(self.int_sum, int);
+            const result = @addWithOverflow(self.data.sum.int, int);
             if (result[1] == 0) {
-                self.int_sum = result[0];
+                self.data.sum.int = result[0];
                 return;
             }
             self.has_overflow = true;
@@ -223,20 +243,22 @@ pub const State = struct {
     }
 
     fn addTerm(self: *State, term: f64) void {
+        const sum = &self.data.sum;
         if (!self.is_real) {
             self.is_real = true;
-            self.real_sum = @floatFromInt(self.int_sum);
+            sum.real = @floatFromInt(sum.int);
         }
-        const sum = self.real_sum + term;
-        if (std.math.isFinite(sum)) {
-            self.correction += if (@abs(self.real_sum) > @abs(term)) (self.real_sum - sum) + term else (term - sum) + self.real_sum;
+        const added = sum.real + term;
+        if (std.math.isFinite(added)) {
+            sum.correction += if (@abs(sum.real) > @abs(term)) (sum.real - added) + term else (term - added) + sum.real;
         }
-        self.real_sum = sum;
+        sum.real = added;
     }
 
     fn realSum(self: *const State) f64 {
-        if (!self.is_real) return @floatFromInt(self.int_sum);
-        return if (std.math.isFinite(self.real_sum)) self.real_sum + self.correction else self.real_sum;
+        const sum = self.data.sum;
+        if (!self.is_real) return @floatFromInt(sum.int);
+        return if (std.math.isFinite(sum.real)) sum.real + sum.correction else sum.real;
     }
 
     pub fn finish(self: *const State, ctx: *Context, kind: Kind) Error!Value {
@@ -244,17 +266,17 @@ pub const State = struct {
             .count => .{ .int = self.count },
             .json_group_array, .json_group_object => {
                 if (!build_options.json) unreachable;
-                return .{ .text = try if (kind == .json_group_array) json.finishArray(ctx.arena(), self.text.items) else json.finishObject(ctx.arena(), self.text.items) };
+                return .{ .text = try if (kind == .json_group_array) json.finishArray(ctx.arena(), self.data.text.items) else json.finishObject(ctx.arena(), self.data.text.items) };
             },
             .total => .fromReal(self.realSum()),
             .sum => {
                 if (self.count == 0) return .null;
                 if (self.has_overflow) return ctx.fail("integer overflow", .{});
-                return if (self.is_real) .fromReal(self.realSum()) else .{ .int = self.int_sum };
+                return if (self.is_real) .fromReal(self.realSum()) else .{ .int = self.data.sum.int };
             },
             .avg => if (self.count == 0) .null else .fromReal(self.realSum() / @as(f64, @floatFromInt(self.count))),
-            .min, .max => self.best,
-            .group_concat => if (self.count == 0) .null else .{ .text = self.text.items },
+            .min, .max => self.data.best,
+            .group_concat => if (self.count == 0) .null else .{ .text = self.data.text.items },
         };
     }
 };

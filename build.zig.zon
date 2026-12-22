@@ -1,6 +1,6 @@
 .{
     .name = .sqbyte,
-    .version = "0.3.0",
+    .version = "0.3.1",
     .fingerprint = 0x444252c1d8c0b208,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

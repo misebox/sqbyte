@@ -127,10 +127,26 @@ export interface ImportRequest {
 // so it does not end up in logs or in the Referer of a download.
 const token = new URLSearchParams(location.search).get("token") ?? "";
 
+/** The file given to sqbyte-web does not exist yet. */
+export class MissingDatabase extends Error {
+  /** The absolute path of the file. */
+  readonly path: string;
+  /** Why the file cannot be created there, or null. */
+  readonly problem: string | null;
+
+  constructor(path: string, problem: string | null) {
+    super("no database yet");
+    this.path = path;
+    this.problem = problem;
+  }
+}
+
 async function send(path: string, init: RequestInit): Promise<Response> {
   const response = await fetch(path, { ...init, headers: { "x-sqbyte-token": token } });
   if (response.ok) return response;
   const body = await response.json().catch(() => undefined);
+  const missing = body?.missing;
+  if (typeof missing?.path === "string") throw new MissingDatabase(missing.path, typeof missing.problem === "string" ? missing.problem : null);
   throw new Error(typeof body?.error === "string" ? body.error : response.statusText);
 }
 
@@ -154,6 +170,8 @@ function viewParameters(view: View): Record<string, string> {
 
 export const api = {
   info: () => request<DatabaseInfo>("/api/tables"),
+  /** Creates the missing file and opens it. "existed" means another program created it first, so it was opened as is. */
+  create: () => request<{ opened: "created" | "existed" }>("/api/create", { method: "POST" }),
   erd: () => request<Erd>("/api/erd"),
   structure: (table: string) => request<Structure>(tablePath("structure", table)),
   open: (table: string, view: View) => request<Opened>(tablePath("open", table, viewParameters(view))),

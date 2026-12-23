@@ -22,6 +22,39 @@ body {
   padding: var(--so-space-5);
 }
 
+/* ---- Creating a missing file ---- */
+
+.start {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-3);
+  max-width: 640px;
+  margin: 0 auto;
+  padding: var(--so-space-6) var(--so-space-5);
+}
+
+.start p {
+  margin: 0;
+}
+
+.start__title {
+  margin: 0;
+  font-size: var(--so-font-size-xl);
+}
+
+.start__path {
+  padding: var(--so-space-2) var(--so-space-3);
+  border-radius: var(--so-radius);
+  background: var(--so-bg-subtle);
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+
+.start__actions {
+  display: flex;
+  gap: var(--so-space-2);
+}
+
 /* ---- Layout ---- */
 
 .app {

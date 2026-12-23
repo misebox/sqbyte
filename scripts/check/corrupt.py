@@ -37,7 +37,7 @@ for i in range(int(sys.argv[1])):
             with open(f"{S}/crash-{i}.db", "wb") as f:
                 f.write(data)
             if results["kept"] < 4:
-                print(i, r.returncode, "\n".join(l for l in r.stderr.decode(errors="replace").splitlines() if "src/" in l or "panic" in l)[:900])
+                print(i, r.returncode, "\n".join(l for l in r.stderr.decode(errors="replace").splitlines() if "src/" in l or "cli/" in l or "panic" in l)[:900])
             results["kept"] += 1
     except subprocess.TimeoutExpired:
         results["timeout"] += 1

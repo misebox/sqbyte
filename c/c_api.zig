@@ -1,14 +1,12 @@
 //! include/sqbyte.h の実装。WASM からも同じ関数を使う
 const std = @import("std");
-const os = @import("os.zig");
-const database = @import("database.zig");
-const value_module = @import("value.zig");
-const Database = database.Database;
-const Statement = database.Statement;
-const Error = database.Error;
-const Value = database.Value;
+const sqbyte = @import("sqbyte");
+const Database = sqbyte.Database;
+const Statement = sqbyte.Statement;
+const Error = sqbyte.Error;
+const Value = sqbyte.Value;
 
-const gpa = if (os.is_wasm) std.heap.wasm_allocator else std.heap.c_allocator;
+const gpa = if (sqbyte.is_wasm) std.heap.wasm_allocator else std.heap.c_allocator;
 
 const ok = 0;
 const row_available = 1;
@@ -55,8 +53,7 @@ const Cursor = struct {
 };
 
 export fn sqbyte_version() [*:0]const u8 {
-    const version: [:0]const u8 = @import("build_options").version ++ "";
-    return version.ptr;
+    return sqbyte.version.ptr;
 }
 
 // ---- 接続 ----
@@ -189,11 +186,11 @@ export fn sqbyte_column_type(cursor: *const Cursor, index: c_int) c_int {
 }
 
 export fn sqbyte_column_int(cursor: *const Cursor, index: c_int) i64 {
-    return value_module.toInt(cursor.column(index));
+    return sqbyte.toInt(cursor.column(index));
 }
 
 export fn sqbyte_column_real(cursor: *const Cursor, index: c_int) f64 {
-    return value_module.toReal(cursor.column(index));
+    return sqbyte.toReal(cursor.column(index));
 }
 
 export fn sqbyte_column_bytes(cursor: *const Cursor, index: c_int, length: *usize) ?[*]const u8 {

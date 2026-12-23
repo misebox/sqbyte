@@ -57,6 +57,15 @@ export function Inspector(props: InspectorProps) {
     ({ cell, key, column }) => void loadImage(cell, key, column),
   );
 
+  const imageUrl = () => {
+    const current = image();
+    return current && "url" in current ? current.url : undefined;
+  };
+  const imageFailure = () => {
+    const current = image();
+    return current && "failure" in current ? current.failure : undefined;
+  };
+
   const outgoing = () =>
     props.foreignKeys.flatMap((key) => {
       const to = key.to.filter((name) => name !== null);
@@ -111,16 +120,8 @@ export function Inspector(props: InspectorProps) {
           </p>
         )}
       </Show>
-      <Show when={image()}>
-        {(known) => {
-          const value = known();
-          return "url" in value ? (
-            <img class="inspector__image" src={value.url} alt={`${props.columnName} image`} />
-          ) : (
-            <p class="muted">{value.failure}</p>
-          );
-        }}
-      </Show>
+      <Show when={imageUrl()}>{(url) => <img class="inspector__image" src={url()} alt={`${props.columnName} image`} />}</Show>
+      <Show when={imageFailure()}>{(message) => <p class="muted">{message()}</p>}</Show>
       <For each={outgoing()}>
         {(link) => (
           <Button size="sm" variant="ghost" onClick={() => props.onOpenTable(link.key.table, filtered(link.condition))}>

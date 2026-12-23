@@ -477,9 +477,8 @@ export function TableView(props: TableViewProps) {
       <Show
         when={editor()}
         fallback={
-          <Show when={value()}>
-            {(known) => {
-              const current = known();
+          <Show when={value()} keyed>
+            {(current) => {
               if (current.source === "default") {
                 return <span class="cell cell--default">{columnInfos()[cellProps.column]?.hidden ? "generated" : "default"}</span>;
               }

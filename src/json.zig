@@ -757,14 +757,21 @@ fn edit(ctx: *Context, document: []const u8, path: Path, kind: Edit, value: []co
         },
         .missing => |missing| {
             if (kind == .replace or kind == .remove) return document;
-            if (kind == .array_insert and path.text[path.text.len - 1] != ']') return failNotArray(ctx, path);
+            const is_array_insert = kind == .array_insert;
+            if (is_array_insert and missing.key != null and !endsWithIndex(missing.rest)) return failNotArray(ctx, path);
             var added: std.ArrayList(u8) = .empty;
             if (!missing.is_first) try added.append(arena, ',');
             if (missing.key) |key| try appendLabel(arena, &added, key);
-            if (!try appendNested(ctx, &added, path, missing.rest, value)) return document;
+            if (!try appendNested(ctx, &added, path, missing.rest, value, is_array_insert)) return document;
             return splice(arena, document, missing.position, missing.position, &.{added.items});
         },
     }
+}
+
+/// json_array_insert でキーを作る段に来たとき、その後ろのパスが配列の要素で終わるか。
+/// SQLite と同じく、残りを解析せずに最後の文字で決める
+fn endsWithIndex(rest: Path) bool {
+    return !rest.isAtEnd() and rest.text[rest.text.len - 1] == ']';
 }
 
 fn failNotArray(ctx: *Context, path: Path) Error {
@@ -777,12 +784,13 @@ fn appendLabel(arena: Allocator, output: *std.ArrayList(u8), key: []const u8) Er
 }
 
 /// パスの残りに合わせて、入れ子のオブジェクトと配列を作る。作れなければ false
-fn appendNested(ctx: *Context, output: *std.ArrayList(u8), full_path: Path, rest: Path, value: []const u8) Error!bool {
+fn appendNested(ctx: *Context, output: *std.ArrayList(u8), full_path: Path, rest: Path, value: []const u8, is_array_insert: bool) Error!bool {
     const arena = ctx.arena();
     var path = rest;
     var closers: std.ArrayList(u8) = .empty;
     while (!path.isAtEnd()) switch (path.next() catch return full_path.fail(ctx)) {
         .key => |key| {
+            if (is_array_insert and !endsWithIndex(path)) return failNotArray(ctx, full_path);
             try output.append(arena, '{');
             try appendLabel(arena, output, try key.decode(arena));
             try closers.append(arena, '}');

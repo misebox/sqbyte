@@ -1,7 +1,8 @@
-//! HTTP の処理。要求ごとに Host とトークンを確かめてから、ページか JSON API を返す
+//! HTTP の処理。要求ごとに Host と、トークンかログインのセッションを確かめてから、ページか JSON API を返す
 const std = @import("std");
 const sqbyte = @import("sqbyte");
 const api = @import("api.zig");
+const auth = @import("auth.zig");
 const edit = @import("edit.zig");
 const erd = @import("erd.zig");
 const json = @import("json.zig");
@@ -32,8 +33,12 @@ pub const Server = struct {
     path: []const u8,
     wal_path: []const u8,
     file_name: []const u8,
+    /// login が null のときだけ使う
     token: [token_length]u8,
-    port: u16,
+    hosts: HostCheck,
+    /// --host で待ち受けるときのログイン。null ならトークンで確かめる
+    login: ?*auth.Login = null,
+    login_mutex: Io.Mutex = .init,
     is_read_only: bool,
     page: []const u8,
     /// 最後に見た DB ファイルの状態
@@ -50,28 +55,41 @@ pub const Server = struct {
         var connection: http.Server = .init(&reader.interface, &writer.interface);
         while (true) {
             var request = connection.receiveHead() catch return;
-            self.handle(&request) catch return;
+            self.handle(&request, stream.socket.address) catch return;
             if (!request.head.keep_alive) return;
         }
     }
 
-    fn handle(self: *Server, request: *http.Server.Request) !void {
+    fn handle(self: *Server, request: *http.Server.Request, peer: Io.net.IpAddress) !void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
         // 別のサイトからの DNS リバインディングを断る
-        if (!isAllowedHost(headerValue(request, "host") orelse "", self.port)) return respondText(request, .forbidden, "Host is not allowed\n");
+        const host = headerValue(request, "host") orelse "";
+        if (!isAllowedHost(host, self.hosts)) return respondText(request, .forbidden, "Host is not allowed\n");
         const target = try arena.dupe(u8, request.head.target);
         const path, const query = splitTarget(target);
         if (std.mem.eql(u8, path, "/")) {
             const token = try queryParameter(arena, query, "token") orelse "";
-            if (!self.hasToken(token)) return respondText(request, .forbidden, "Open the URL printed by sqbyte-web\n");
+            if (self.login == null and !self.hasToken(token)) return respondText(request, .forbidden, "Open the URL printed by sqbyte-web\n");
             return request.respond(self.page, .{ .extra_headers = &(common_headers ++ page_headers) });
         }
         if (!std.mem.startsWith(u8, path, "/api/")) return respondText(request, .not_found, "Not found\n");
+        if (request.head.method != .GET and !auth.isSameOrigin(headerValue(request, "origin"), headerValue(request, "sec-fetch-site"), host)) {
+            return respondError(request, .forbidden, "requests from other sites are not allowed");
+        }
         // トークンは独自のヘッダーで受ける。別のサイトの fetch はヘッダーを付けると事前の確認が要り、このサーバーはそれに応じない
-        if (!self.hasToken(headerValue(request, token_header) orelse "")) return respondError(request, .forbidden, "missing or wrong token");
+        if (self.login) |login| {
+            if (std.mem.eql(u8, path, "/api/login")) return self.handleLogin(request, arena, login, peer);
+            if (std.mem.eql(u8, path, "/api/session")) return self.handleSession(request, login);
+            switch (self.checkSession(request, login)) {
+                .allowed => {},
+                .no_session => return respondError(request, .unauthorized, "not signed in"),
+                .wrong_token => return respondError(request, .forbidden, "missing or wrong token"),
+            }
+            if (std.mem.eql(u8, path, "/api/logout")) return self.handleLogout(request, login);
+        } else if (!self.hasToken(headerValue(request, token_header) orelse "")) return respondError(request, .forbidden, "missing or wrong token");
         if (std.mem.eql(u8, path, "/api/create")) return self.handleCreate(request);
         const db = try self.openedDatabase() orelse return self.respondMissing(request, arena);
 
@@ -106,6 +124,77 @@ pub const Server = struct {
             .existed => "{\"opened\":\"existed\"}",
         };
         return request.respond(body, .{ .extra_headers = &(common_headers ++ json_headers) });
+    }
+
+    /// POST /api/login。本文はパスワード。合えばセッションの Cookie を渡し、CSRF トークンを返す
+    fn handleLogin(self: *Server, request: *http.Server.Request, arena: Allocator, login: *auth.Login, peer: Io.net.IpAddress) !void {
+        if (request.head.method != .POST) return respondError(request, .method_not_allowed, "method not allowed");
+        const password = readBody(arena, request, auth.max_password_length) catch |err| switch (err) {
+            error.BadRequest => return respondError(request, .bad_request, "the password is too long"),
+            else => |known| return known,
+        };
+        switch (try self.attemptLogin(login, auth.addressKey(peer), password)) {
+            .locked_ms => |wait_ms| {
+                var buffer: [16]u8 = undefined;
+                const seconds = std.fmt.bufPrint(&buffer, "{d}", .{@divFloor(wait_ms + 999, 1000)}) catch unreachable;
+                var headers = common_headers ++ json_headers ++ [_]http.Header{.{ .name = "retry-after", .value = "" }};
+                headers[headers.len - 1].value = seconds;
+                return request.respond("{\"error\":\"too many failed attempts\"}", .{ .status = .too_many_requests, .extra_headers = &headers });
+            },
+            .failures => |count| {
+                log(self.io, "sqbyte-web: wrong password from {f} ({d} in a row)\n", .{ peer, count });
+                return respondError(request, .unauthorized, "wrong password");
+            },
+            .session => |session| {
+                var cookie_buffer: [128]u8 = undefined;
+                const cookie = std.fmt.bufPrint(&cookie_buffer, "{s}={s}; " ++ cookie_attributes, .{ auth.cookie_name, &session.id }) catch unreachable;
+                return respondCsrf(request, &session.csrf, cookie);
+            },
+        }
+    }
+
+    /// パスワードを確かめる。同じアドレスから並べて送っても待つ時間を飛ばせないように、確かめるのと数えるのを 1 つのロックの中で行う
+    fn attemptLogin(self: *Server, login: *auth.Login, address: [16]u8, password: []const u8) !union(enum) { locked_ms: i64, failures: u32, session: auth.Session } {
+        self.login_mutex.lock(self.io) catch return error.Canceled;
+        defer self.login_mutex.unlock(self.io);
+        const now = self.nowMs();
+        const wait_ms = login.lockedFor(address, now);
+        if (wait_ms > 0) return .{ .locked_ms = wait_ms };
+        if (!login.passwordMatches(password)) return .{ .failures = login.recordFailure(address, now) };
+        login.clearFailures(address);
+        return .{ .session = try login.createSession(self.io, now) };
+    }
+
+    /// GET /api/session。Cookie のセッションが生きていれば、その CSRF トークンを返す。画面を開き直したときに使う
+    fn handleSession(self: *Server, request: *http.Server.Request, login: *auth.Login) !void {
+        if (request.head.method != .GET) return respondError(request, .method_not_allowed, "method not allowed");
+        const id = auth.cookieValue(headerValue(request, "cookie") orelse "", auth.cookie_name) orelse "";
+        self.login_mutex.lock(self.io) catch return error.Canceled;
+        const csrf = if (login.findSession(id, self.nowMs())) |session| session.csrf else null;
+        self.login_mutex.unlock(self.io);
+        const known = csrf orelse return respondError(request, .unauthorized, "not signed in");
+        return respondCsrf(request, &known, null);
+    }
+
+    /// POST /api/logout。セッションを終え、Cookie を消させる
+    fn handleLogout(self: *Server, request: *http.Server.Request, login: *auth.Login) !void {
+        if (request.head.method != .POST) return respondError(request, .method_not_allowed, "method not allowed");
+        const id = auth.cookieValue(headerValue(request, "cookie") orelse "", auth.cookie_name) orelse "";
+        self.login_mutex.lock(self.io) catch return error.Canceled;
+        login.endSession(id);
+        self.login_mutex.unlock(self.io);
+        const headers = common_headers ++ json_headers ++ [_]http.Header{.{ .name = "set-cookie", .value = auth.cookie_name ++ "=; Max-Age=0; " ++ cookie_attributes }};
+        return request.respond("{}", .{ .extra_headers = &headers });
+    }
+
+    fn checkSession(self: *Server, request: *http.Server.Request, login: *auth.Login) auth.Access {
+        self.login_mutex.lock(self.io) catch return .no_session;
+        defer self.login_mutex.unlock(self.io);
+        return login.check(headerValue(request, "cookie"), headerValue(request, token_header), self.nowMs());
+    }
+
+    fn nowMs(self: *const Server) i64 {
+        return Io.Clock.boot.now(self.io).toMilliseconds();
     }
 
     /// DB がまだないことを、ファイルの絶対パスと、作れないならその理由を付けて返す
@@ -304,6 +393,25 @@ const bytes_type = "application/octet-stream";
 const json_headers = [_]http.Header{
     .{ .name = "content-type", .value = json_type },
 };
+/// TLS は扱わないので Secure は付けない。Max-Age を付けず、ブラウザーを閉じると消える
+const cookie_attributes = "HttpOnly; SameSite=Strict; Path=/";
+
+/// CSRF トークンを返す。cookie があれば Set-Cookie で渡す
+fn respondCsrf(request: *http.Server.Request, csrf: *const auth.Secret, cookie: ?[]const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const body = std.fmt.bufPrint(&buffer, "{{\"csrf\":\"{s}\"}}", .{csrf}) catch unreachable;
+    var headers = common_headers ++ json_headers ++ [_]http.Header{.{ .name = "set-cookie", .value = "" }};
+    headers[headers.len - 1].value = cookie orelse "";
+    return request.respond(body, .{ .extra_headers = if (cookie == null) headers[0 .. headers.len - 1] else &headers });
+}
+
+fn log(io: Io, comptime format: []const u8, args: anytype) void {
+    var buffer: [256]u8 = undefined;
+    // 位置を指定して書くと、ファイルに向けたときに前の行を上書きする
+    var stderr = Io.File.stderr().writerStreaming(io, &buffer);
+    stderr.interface.print(format, args) catch {};
+    stderr.interface.flush() catch {};
+}
 
 fn respondText(request: *http.Server.Request, status: http.Status, text: []const u8) !void {
     return request.respond(text, .{ .status = status, .extra_headers = &(common_headers ++ [_]http.Header{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }}) });
@@ -354,17 +462,38 @@ fn queryParameter(arena: Allocator, query: []const u8, name: []const u8) !?[]con
     return null;
 }
 
-/// localhost か 127.0.0.1 に、待ち受けているポートを付けた Host だけを通す
-pub fn isAllowedHost(host: []const u8, port: u16) bool {
+/// 通す Host。どれも待ち受けているポートを付けたものだけを通す
+pub const HostCheck = struct {
+    port: u16,
+    names: []const []const u8 = &.{ "localhost", "127.0.0.1" },
+    /// IP アドレスで書いた Host を全て通す。DNS リバインディングでは Host が攻撃者の名前になるので、IP アドレスなら通してよい
+    allows_ip_literals: bool = false,
+};
+
+pub fn isAllowedHost(host: []const u8, check: HostCheck) bool {
     var buffer: [8]u8 = undefined;
-    const port_text = std.fmt.bufPrint(&buffer, ":{d}", .{port}) catch unreachable;
+    const port_text = std.fmt.bufPrint(&buffer, ":{d}", .{check.port}) catch unreachable;
     const name = if (std.mem.endsWith(u8, host, port_text))
         host[0 .. host.len - port_text.len]
-    else if (port == 80)
+    else if (check.port == 80)
         host
     else
         return false;
-    return std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "127.0.0.1");
+    if (check.allows_ip_literals and isIpLiteral(name)) return true;
+    for (check.names) |allowed| {
+        if (std.ascii.eqlIgnoreCase(name, allowed)) return true;
+    }
+    return false;
+}
+
+/// 192.0.2.1 か [2001:db8::1]
+fn isIpLiteral(name: []const u8) bool {
+    if (name.len > 2 and name[0] == '[' and name[name.len - 1] == ']') {
+        _ = Io.net.IpAddress.parseIp6(name[1 .. name.len - 1], 0) catch return false;
+        return true;
+    }
+    _ = Io.net.IpAddress.parseIp4(name, 0) catch return false;
+    return true;
 }
 
 /// 一致しない位置によって時間が変わらないように比べる
@@ -385,15 +514,29 @@ pub fn makeToken(io: Io) ![token_length]u8 {
 
 const testing = std.testing;
 
-test "Host は localhost か 127.0.0.1 と、待ち受けているポートだけ" {
-    try testing.expect(isAllowedHost("127.0.0.1:8080", 8080));
-    try testing.expect(isAllowedHost("LocalHost:8080", 8080));
-    try testing.expect(isAllowedHost("localhost", 80));
-    try testing.expect(!isAllowedHost("localhost", 8080));
-    try testing.expect(!isAllowedHost("localhost:8081", 8080));
-    try testing.expect(!isAllowedHost("evil.example.com:8080", 8080));
-    try testing.expect(!isAllowedHost("127.0.0.1.example.com:8080", 8080));
-    try testing.expect(!isAllowedHost("", 8080));
+test "Host は既定では localhost か 127.0.0.1 と、待ち受けているポートだけ" {
+    try testing.expect(isAllowedHost("127.0.0.1:8080", .{ .port = 8080 }));
+    try testing.expect(isAllowedHost("LocalHost:8080", .{ .port = 8080 }));
+    try testing.expect(isAllowedHost("localhost", .{ .port = 80 }));
+    try testing.expect(!isAllowedHost("localhost", .{ .port = 8080 }));
+    try testing.expect(!isAllowedHost("localhost:8081", .{ .port = 8080 }));
+    try testing.expect(!isAllowedHost("evil.example.com:8080", .{ .port = 8080 }));
+    try testing.expect(!isAllowedHost("127.0.0.1.example.com:8080", .{ .port = 8080 }));
+    try testing.expect(!isAllowedHost("192.0.2.1:8080", .{ .port = 8080 }));
+    try testing.expect(!isAllowedHost("", .{ .port = 8080 }));
+}
+
+test "--host のときは、IP アドレスの Host と --allow-host の名前を通す" {
+    const check: HostCheck = .{ .port = 8080, .names = &.{ "localhost", "db.example" }, .allows_ip_literals = true };
+    try testing.expect(isAllowedHost("192.0.2.1:8080", check));
+    try testing.expect(isAllowedHost("[2001:db8::1]:8080", check));
+    try testing.expect(isAllowedHost("DB.example:8080", check));
+    try testing.expect(isAllowedHost("localhost:8080", check));
+    try testing.expect(!isAllowedHost("192.0.2.1:8081", check));
+    try testing.expect(!isAllowedHost("evil.example:8080", check));
+    try testing.expect(!isAllowedHost("192.0.2.1.evil.example:8080", check));
+    try testing.expect(!isAllowedHost("[evil]:8080", check));
+    try testing.expect(!isAllowedHost("db.example", check));
 }
 
 test "トークンは長さと全ての文字が一致したときだけ通す" {
@@ -433,7 +576,7 @@ test "DB がない間は作れる。作ったら開き、2 度目は作り直さ
         .wal_path = wal_path,
         .file_name = "new.db",
         .token = try makeToken(io),
-        .port = 8080,
+        .hosts = .{ .port = 8080 },
         .is_read_only = false,
         .page = "",
     };
@@ -454,6 +597,7 @@ test "DB がない間は作れる。作ったら開き、2 度目は作り直さ
 
 test {
     _ = api;
+    _ = auth;
     _ = edit;
     _ = erd;
     _ = json;

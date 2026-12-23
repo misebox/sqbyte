@@ -51,8 +51,8 @@ function prefersDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
-/** notice is shown once when the app opens, or not at all when empty. */
-export function App(props: { notice: string }) {
+/** notice is shown once when the app opens, or not at all when empty. onSignOut is given when the server asks for a password. */
+export function App(props: { notice: string; onSignOut: (() => void) | undefined }) {
   const [openNotice, setOpenNotice] = createSignal(props.notice);
   const [info, setInfo] = createSignal<Load<DatabaseInfo>>({ status: "loading" });
   const [selection, setSelection] = createSignal<Selection>({ kind: "sql" });
@@ -282,6 +282,13 @@ export function App(props: { notice: string }) {
         <Button variant="ghost" size="sm" onClick={() => applyTheme(!isDark())}>
           {isDark() ? "Light" : "Dark"}
         </Button>
+        <Show when={props.onSignOut}>
+          {(signOut) => (
+            <Button variant="ghost" size="sm" onClick={() => signOut()()}>
+              Sign out
+            </Button>
+          )}
+        </Show>
       </header>
       <nav class="app__side" aria-label="Tables">
         <button

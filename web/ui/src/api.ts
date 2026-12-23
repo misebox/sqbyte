@@ -124,8 +124,55 @@ export interface ImportRequest {
 }
 
 // The token comes only in the page's URL. Every request sends it in a header, never in a URL,
-// so it does not end up in logs or in the Referer of a download.
-const token = new URLSearchParams(location.search).get("token") ?? "";
+// so it does not end up in logs or in the Referer of a download. With --host the URL has no token:
+// the page signs in with a password, and the header carries the CSRF token of the session instead.
+const urlToken = new URLSearchParams(location.search).get("token");
+let headerToken = urlToken ?? "";
+
+/** True when sqbyte-web was started with --host and asks for a password. */
+export const usesPassword = urlToken === null;
+
+let onSignedOut = () => {};
+
+/** Calls handler when the server answers that the session has ended. */
+export function handleSignedOut(handler: () => void) {
+  onSignedOut = handler;
+}
+
+async function errorOf(response: Response): Promise<string> {
+  const body = await response.json().catch(() => undefined);
+  return typeof body?.error === "string" ? body.error : response.statusText;
+}
+
+async function takeCsrf(response: Response) {
+  const body = await response.json();
+  if (typeof body?.csrf !== "string") throw new Error("The server sent no CSRF token.");
+  headerToken = body.csrf;
+}
+
+export const session = {
+  /** Takes over the session of the cookie, if it is still alive. */
+  resume: async (): Promise<boolean> => {
+    const response = await fetch("/api/session");
+    if (response.status === 401) return false;
+    if (!response.ok) throw new Error(await errorOf(response));
+    await takeCsrf(response);
+    return true;
+  },
+  signIn: async (password: string) => {
+    const response = await fetch("/api/login", { method: "POST", body: password });
+    if (response.status === 401) throw new Error("Wrong password.");
+    if (response.status === 429) {
+      throw new Error(`Too many failed attempts. Try again in ${response.headers.get("retry-after") ?? "a few"} seconds.`);
+    }
+    if (!response.ok) throw new Error(await errorOf(response));
+    await takeCsrf(response);
+  },
+  signOut: async () => {
+    await send("/api/logout", { method: "POST" });
+    headerToken = "";
+  },
+};
 
 /** The file given to sqbyte-web does not exist yet. */
 export class MissingDatabase extends Error {
@@ -142,8 +189,9 @@ export class MissingDatabase extends Error {
 }
 
 async function send(path: string, init: RequestInit): Promise<Response> {
-  const response = await fetch(path, { ...init, headers: { "x-sqbyte-token": token } });
+  const response = await fetch(path, { ...init, headers: { "x-sqbyte-token": headerToken } });
   if (response.ok) return response;
+  if (response.status === 401 && usesPassword) onSignedOut();
   const body = await response.json().catch(() => undefined);
   const missing = body?.missing;
   if (typeof missing?.path === "string") throw new MissingDatabase(missing.path, typeof missing.problem === "string" ? missing.problem : null);

@@ -2,6 +2,7 @@
 const std = @import("std");
 const sqbyte = @import("sqbyte");
 const api = @import("api.zig");
+const erd = @import("erd.zig");
 const json = @import("json.zig");
 const http = std.http;
 const Io = std.Io;
@@ -87,6 +88,7 @@ pub const Server = struct {
             try api.writeTableList(w, self.db);
             return w.writeByte('}');
         }
+        if (std.mem.eql(u8, path, "/api/erd")) return erd.writeErd(arena, w, self.db);
         const table = try queryParameter(arena, query, "table") orelse return error.BadRequest;
         if (std.mem.eql(u8, path, "/api/structure")) return api.writeStructure(arena, w, self.db, table);
         if (std.mem.eql(u8, path, "/api/open")) return api.writeOpen(arena, w, self.db, table);
@@ -113,8 +115,9 @@ const common_headers = [_]http.Header{
 };
 const page_headers = [_]http.Header{
     .{ .name = "content-type", .value = "text/html; charset=utf-8" },
-    // スクリプトと CSS はページに埋め込んであり、外のものは読まない
-    .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" },
+    // スクリプトと CSS はページに埋め込んであり、外のものは読まない。
+    // 'wasm-unsafe-eval' は、ページに埋め込んだ rusterd の WASM をコンパイルするため。JS の eval は許さない
+    .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" },
 };
 const json_headers = [_]http.Header{
     .{ .name = "content-type", .value = "application/json" },
@@ -232,5 +235,6 @@ test "query の値を戻す" {
 
 test {
     _ = api;
+    _ = erd;
     _ = json;
 }

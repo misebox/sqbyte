@@ -273,6 +273,57 @@ body {
   white-space: pre-wrap;
 }
 
+/* ---- ER diagram ---- */
+
+.er {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-3);
+  height: 100%;
+  box-sizing: border-box;
+  padding: var(--so-space-3);
+}
+
+.er__bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--so-space-3);
+  align-items: center;
+}
+
+.er__details {
+  display: flex;
+  gap: var(--so-space-1);
+}
+
+.er__focus {
+  display: flex;
+  gap: var(--so-space-2);
+  align-items: center;
+}
+
+.er__select {
+  max-width: 240px;
+  padding: var(--so-space-1) var(--so-space-2);
+  border: 1px solid var(--so-border-control);
+  border-radius: var(--so-radius);
+  background: var(--so-bg);
+  color: var(--so-text);
+  font: inherit;
+}
+
+.er__hint {
+  margin: 0;
+}
+
+.er__canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+}
+
 /* ---- SQL editor ---- */
 
 .sql-editor {

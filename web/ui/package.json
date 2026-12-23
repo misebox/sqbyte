@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@solidjs/web": "2.0.6",
+    "rusterd": "0.3.0",
     "solid-js": "2.0.6"
   },
   "devDependencies": {

@@ -14,13 +14,15 @@ function summary(result: StatementResult): string {
 }
 
 export interface SqlEditorProps {
+  sql: string;
+  onSqlChange: (sql: string) => void;
   readOnly: boolean;
   /** Called after statements that may have changed the database ran. */
   onWrite: () => void;
 }
 
 export function SqlEditor(props: SqlEditorProps) {
-  const [sql, setSql] = createSignal("");
+  const sql = () => props.sql;
   const [isRunning, setIsRunning] = createSignal(false);
   const [response, setResponse] = createSignal<SqlResponse>();
   const [failure, setFailure] = createSignal("");
@@ -51,7 +53,8 @@ export function SqlEditor(props: SqlEditorProps) {
     <div class="sql-editor">
       <textarea
         class="sql-editor__input"
-        onInput={(event) => setSql(event.currentTarget.value)}
+        value={props.sql}
+        onInput={(event) => props.onSqlChange(event.currentTarget.value)}
         onKeyDown={handleKeyDown}
         placeholder="SELECT * FROM ..."
         spellcheck={false}

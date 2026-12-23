@@ -891,3 +891,155 @@ body {
   color: var(--so-text);
 }
 
+
+/* Dialog.css */
+.so-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.5);
+  z-index: var(--so-z-overlay);
+  animation: so-dialog-backdrop-in 0.2s ease-out;
+}
+
+.so-dialog-backdrop--closing {
+  animation: so-dialog-backdrop-out 0.15s ease-in forwards;
+}
+
+.so-dialog {
+  background-color: var(--so-bg);
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+  box-shadow: var(--so-shadow-lg);
+  max-height: 85vh;
+  max-height: 85dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: so-dialog-in 0.2s ease-out;
+}
+
+.so-dialog--closing {
+  animation: so-dialog-out 0.15s ease-in forwards;
+}
+
+/* --- Sizes --- */
+
+.so-dialog--sm {
+  width: 400px;
+  max-width: 90vw;
+}
+
+.so-dialog--md {
+  width: 560px;
+  max-width: 90vw;
+}
+
+.so-dialog--lg {
+  width: 720px;
+  max-width: 90vw;
+}
+
+/* A <form> wrapped around the sections stands in for the dialog as the flex
+   column, so the footer stays in view and the body is what scrolls. */
+.so-dialog > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* --- Sections --- */
+
+.so-dialog__header {
+  padding: var(--so-space-4) var(--so-space-5);
+  border-bottom: 1px solid var(--so-border);
+  font-weight: 600;
+  font-size: var(--so-font-size-lg);
+  color: var(--so-text);
+  flex-shrink: 0;
+}
+
+/* Sits directly under the header, so it carries the header's side padding but
+   none of its weight. */
+.so-dialog__description {
+  padding: var(--so-space-3) var(--so-space-5) 0;
+  color: var(--so-text-muted);
+  font-size: var(--so-font-size-sm);
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.so-dialog__body {
+  padding: var(--so-space-4) var(--so-space-5);
+  overflow-y: auto;
+  flex: 1;
+  /* Keeps a scroll that reaches the end from carrying on into the page behind. */
+  overscroll-behavior: contain;
+  color: var(--so-text);
+}
+
+.so-dialog__footer {
+  padding: var(--so-space-3) var(--so-space-5);
+  border-top: 1px solid var(--so-border);
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--so-space-2);
+  flex-shrink: 0;
+}
+
+/* --- Animations --- */
+
+@keyframes so-dialog-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes so-dialog-backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes so-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes so-dialog-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .so-dialog-backdrop,
+  .so-dialog-backdrop--closing,
+  .so-dialog,
+  .so-dialog--closing {
+    /* Near-zero rather than none, so animationend still unmounts the dialog. */
+    animation-duration: 0.01ms;
+  }
+}
+

@@ -92,6 +92,12 @@ body {
   font-size: var(--so-font-size-sm);
 }
 
+.side-item__unsaved {
+  margin-inline-start: auto;
+  color: var(--so-color-warning-base);
+  font-size: var(--so-font-size-sm);
+}
+
 .app__main {
   min-width: 0;
   min-height: 0;
@@ -136,6 +142,221 @@ body {
 .cell--blob {
   color: var(--so-color-info-base);
   font-family: ui-monospace, monospace;
+}
+
+/* An empty string shows a faint mark, so it never looks like NULL or like a missing value. */
+.cell--text:empty::before {
+  content: "empty";
+  color: var(--so-text-muted);
+  font-size: 0.85em;
+  opacity: 0.6;
+}
+
+.cell--default {
+  color: var(--so-text-muted);
+  font-style: italic;
+  opacity: 0.7;
+}
+
+/* ---- Table view ---- */
+
+.table-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-2);
+  flex: 1;
+  min-height: 0;
+}
+
+.table-view__bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--so-space-2);
+  align-items: center;
+}
+
+.table-view__where {
+  font-family: ui-monospace, monospace;
+  font-size: var(--so-font-size-sm);
+  color: var(--so-text-muted);
+}
+
+.table-view__filter {
+  flex: 1;
+  min-width: 240px;
+  padding: var(--so-space-1) var(--so-space-2);
+  border: 1px solid var(--so-border-control);
+  border-radius: var(--so-radius);
+  background: var(--so-bg);
+  color: var(--so-text);
+  font-family: ui-monospace, monospace;
+  font-size: var(--so-font-size-sm);
+}
+
+.table-view__sql {
+  display: flex;
+  gap: var(--so-space-2);
+  align-items: center;
+  padding: var(--so-space-1) var(--so-space-2);
+  border-radius: var(--so-radius);
+  background: var(--so-bg-subtle);
+  font-size: var(--so-font-size-sm);
+}
+
+.table-view__sql code {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+}
+
+.table-view__note,
+.table-view__hint {
+  margin: 0;
+  font-size: var(--so-font-size-sm);
+}
+
+.table-view__failed {
+  display: block;
+  margin: var(--so-space-1) 0;
+  font-family: ui-monospace, monospace;
+  white-space: pre-wrap;
+}
+
+.table-view__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: var(--so-space-3);
+}
+
+.table-view__grid {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  outline: none;
+}
+
+.grid-cell {
+  cursor: default;
+}
+
+.grid-cell:has(.cell-edited) {
+  background: color-mix(in srgb, var(--so-color-warning-base) 22%, transparent);
+}
+
+.grid-cell--active {
+  outline: 2px solid var(--so-color-primary-base);
+  outline-offset: -2px;
+}
+
+.grid-row--new {
+  background: color-mix(in srgb, var(--so-color-success-base) 12%, transparent);
+}
+
+.grid-row--deleted {
+  background: color-mix(in srgb, var(--so-color-danger-base) 12%, transparent);
+  text-decoration: line-through;
+  color: var(--so-text-muted);
+}
+
+.grid-row--selected {
+  background: color-mix(in srgb, var(--so-color-primary-base) 14%, transparent);
+}
+
+.row-number,
+.block-grid__number {
+  cursor: pointer;
+  user-select: none;
+}
+
+.result__heading,
+.block-grid__heading {
+  cursor: pointer;
+  user-select: none;
+}
+
+.cell-editor {
+  display: flex;
+  height: 100%;
+  margin: -4px -8px;
+}
+
+.block-grid__cell .cell-editor {
+  margin: 0 -8px;
+}
+
+.cell-editor__input {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  outline: 2px solid var(--so-color-primary-base);
+  outline-offset: -2px;
+  background: var(--so-bg);
+  color: var(--so-text);
+  font: inherit;
+}
+
+.cell-editor__null {
+  padding: 0 4px;
+  border: 0;
+  background: var(--so-bg-subtle);
+  color: var(--so-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+/* ---- Inspector ---- */
+
+.inspector {
+  flex: 0 0 300px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-2);
+  overflow: auto;
+  padding: var(--so-space-2) var(--so-space-3);
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+  font-size: var(--so-font-size-sm);
+}
+
+.inspector__header {
+  display: flex;
+  flex-direction: column;
+}
+
+.inspector__value {
+  overflow-wrap: anywhere;
+}
+
+.inspector__value .cell {
+  white-space: pre-wrap;
+}
+
+.inspector__text {
+  margin: 0;
+  padding: var(--so-space-2);
+  border-radius: var(--so-radius);
+  background: var(--so-bg-subtle);
+  font-family: ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inspector__image {
+  max-width: 100%;
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+}
+
+.inspector__section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--so-space-1);
 }
 
 /* ---- All rows ---- */

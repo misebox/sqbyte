@@ -282,7 +282,7 @@ pub fn writeStructure(arena: Allocator, w: *Writer, db: *Database, name: []const
     const quoted = try quoteIdentifier(arena, name);
     try w.writeAll("{\"name\":");
     try json.writeString(w, name);
-    try w.print(",\"type\":\"{s}\",\"sql\":", .{if (relation.is_view) "view" else "table"});
+    try w.print(",\"type\":\"{s}\",\"withoutRowid\":{},\"sql\":", .{ if (relation.is_view) "view" else "table", relation.is_without_rowid });
     {
         const statement = try prepare(db, "SELECT sql FROM sqlite_schema WHERE name = ?", &.{.{ .text = name }});
         defer statement.deinit();
@@ -607,7 +607,7 @@ test "表の一覧と構造" {
     , fixture.take());
     try writeStructure(arena, w, fixture.db, "c\"1");
     try testing.expectEqualStrings(
-        \\{"name":"c\"1","type":"table","sql":"CREATE TABLE \"c\"\"1\"(a, b, pid REFERENCES p(id) ON DELETE CASCADE, PRIMARY KEY(b, a)) WITHOUT ROWID","columns":[{"name":"a","type":"","notNull":true,"default":null,"primaryKey":2,"hidden":0},{"name":"b","type":"","notNull":true,"default":null,"primaryKey":1,"hidden":0},{"name":"pid","type":"","notNull":false,"default":null,"primaryKey":0,"hidden":0}],"indexes":[{"name":"ci","unique":false,"origin":"c","partial":false,"columns":["pid"]},{"name":"sqlite_autoindex_c\"1_1","unique":true,"origin":"pk","partial":false,"columns":["b","a"]}],"foreignKeys":[{"table":"p","onUpdate":"NO ACTION","onDelete":"CASCADE","from":["pid"],"to":["id"]}],"referencedBy":[],"readOnlyReason":null}
+        \\{"name":"c\"1","type":"table","withoutRowid":true,"sql":"CREATE TABLE \"c\"\"1\"(a, b, pid REFERENCES p(id) ON DELETE CASCADE, PRIMARY KEY(b, a)) WITHOUT ROWID","columns":[{"name":"a","type":"","notNull":true,"default":null,"primaryKey":2,"hidden":0},{"name":"b","type":"","notNull":true,"default":null,"primaryKey":1,"hidden":0},{"name":"pid","type":"","notNull":false,"default":null,"primaryKey":0,"hidden":0}],"indexes":[{"name":"ci","unique":false,"origin":"c","partial":false,"columns":["pid"]},{"name":"sqlite_autoindex_c\"1_1","unique":true,"origin":"pk","partial":false,"columns":["b","a"]}],"foreignKeys":[{"table":"p","onUpdate":"NO ACTION","onDelete":"CASCADE","from":["pid"],"to":["id"]}],"referencedBy":[],"readOnlyReason":null}
     , fixture.take());
     try testing.expectError(error.NotFound, writeStructure(arena, w, fixture.db, "missing"));
 }

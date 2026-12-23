@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const cli = b.addExecutable(.{
         .name = "sqbyte",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli.zig"),
+            .root_source_file = b.path("cli/cli.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
@@ -38,32 +38,35 @@ pub fn build(b: *std.Build) void {
             .name = "sqbyte",
             .linkage = linkage,
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/c_api.zig"),
+                .root_source_file = b.path("c/c_api.zig"),
                 .target = target,
                 .optimize = optimize,
                 .strip = strip,
                 .unwind_tables = unwind_tables,
                 .link_libc = true,
                 .pic = true,
+                .imports = &.{.{ .name = "sqbyte", .module = module }},
             }),
         });
-        library.root_module.addOptions("build_options", options);
         // C コンパイラーだけでリンクできるようにする
         if (linkage == .static) library.bundle_compiler_rt = true;
         library.installHeader(b.path("include/sqbyte.h"), "sqbyte.h");
         b.installArtifact(library);
     }
 
+    // target などは c/c_api.zig のモジュールから受け継ぐ
+    const wasm_module = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+    wasm_module.addOptions("build_options", options);
     const wasm = b.addExecutable(.{
         .name = "sqbyte",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
+            .root_source_file = b.path("c/c_api.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .small,
             .strip = true,
+            .imports = &.{.{ .name = "sqbyte", .module = wasm_module }},
         }),
     });
-    wasm.root_module.addOptions("build_options", options);
     wasm.entry = .disabled;
     wasm.rdynamic = true;
     const wasm_step = b.step("wasm", "Build the WebAssembly module and its JavaScript wrapper");

@@ -5,6 +5,10 @@ pub const Statement = database.Statement;
 pub const Value = database.Value;
 pub const Error = database.Error;
 pub const formatNumber = @import("value.zig").formatNumber;
+pub const toInt = @import("value.zig").toInt;
+pub const toReal = @import("value.zig").toReal;
+/// ファイルのない WASM（freestanding）向けのビルドか
+pub const is_wasm = @import("os.zig").is_wasm;
 pub const statementEnd = @import("tokenizer.zig").statementEnd;
 /// build.zig.zon の .version
 pub const version: [:0]const u8 = @import("build_options").version ++ "";

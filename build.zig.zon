@@ -8,6 +8,8 @@
         "LICENSE",
         "build.zig",
         "build.zig.zon",
+        "c",
+        "cli",
         "include",
         "src",
         "wasm",

@@ -104,6 +104,14 @@ body {
   overflow: hidden;
 }
 
+.app__notice {
+  position: fixed;
+  right: var(--so-space-4);
+  bottom: var(--so-space-4);
+  z-index: 20;
+  max-width: 480px;
+}
+
 .app__panel {
   display: flex;
   flex-direction: column;
@@ -209,6 +217,12 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: ui-monospace, monospace;
+}
+
+.table-view__stale {
+  display: flex;
+  gap: var(--so-space-3);
+  align-items: center;
 }
 
 .table-view__note,
@@ -557,22 +571,351 @@ body {
   overflow: auto;
 }
 
-.sql-editor__input {
-  min-height: 140px;
-  resize: vertical;
+/* The highlighted copy and the textarea draw the same text in the same box, one over the other. */
+.code-input {
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+}
+
+.code-input__highlight,
+.code-input__text {
+  box-sizing: border-box;
+  margin: 0;
   padding: var(--so-space-2);
-  border: 1px solid var(--so-border-control);
+  border: 1px solid transparent;
   border-radius: var(--so-radius);
-  background: var(--so-bg);
-  color: var(--so-text);
   font-family: ui-monospace, monospace;
   font-size: var(--so-font-size-md);
+  line-height: 1.5;
+  tab-size: 4;
+  white-space: pre;
+  letter-spacing: normal;
+}
+
+.code-input__highlight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--so-bg);
+  color: var(--so-text);
+  pointer-events: none;
+}
+
+.code-input__text {
+  position: relative;
+  flex: 1;
+  min-height: 160px;
+  height: 220px;
+  resize: vertical;
+  overflow: auto;
+  border-color: var(--so-border-control);
+  background: transparent;
+  color: transparent;
+  caret-color: var(--so-text);
+}
+
+.code-input__text::placeholder {
+  color: var(--so-text-muted);
+}
+
+.code-input__text::selection {
+  background: color-mix(in srgb, var(--so-color-primary-base) 30%, transparent);
+  color: transparent;
+}
+
+.code-input__text:focus {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+}
+
+.tok--keyword {
+  color: var(--so-color-primary-base);
+  font-weight: 600;
+}
+
+.tok--string,
+.tok--blob {
+  color: var(--so-color-success-base);
+}
+
+.tok--number {
+  color: var(--so-color-warning-base);
+}
+
+.tok--comment {
+  color: var(--so-text-muted);
+  font-style: italic;
+}
+
+.tok--function {
+  color: var(--so-color-info-base);
+}
+
+.tok--parameter {
+  color: var(--so-color-danger-base);
+}
+
+.tok--error {
+  text-decoration: wavy underline var(--so-color-danger-base);
+  text-decoration-skip-ink: none;
+}
+
+/* An error between tokens, such as at the end of incomplete input. It takes no width, so the text stays aligned. */
+.tok-error-point {
+  position: relative;
+}
+
+.tok-error-point::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -0.2em;
+  width: 0.6em;
+  border-bottom: 2px solid var(--so-color-danger-base);
+}
+
+.completion {
+  position: absolute;
+  z-index: 10;
+  min-width: 220px;
+  max-height: 240px;
+  margin: 2px 0 0;
+  padding: var(--so-space-1);
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+  background: var(--so-bg);
+  box-shadow: var(--so-shadow-md);
+  font-family: ui-monospace, monospace;
+  font-size: var(--so-font-size-sm);
+}
+
+.completion__item {
+  display: flex;
+  gap: var(--so-space-3);
+  justify-content: space-between;
+  padding: 2px var(--so-space-2);
+  border-radius: var(--so-radius);
+  cursor: pointer;
+}
+
+.completion__item--active {
+  background: var(--so-color-primary-subtle);
+}
+
+.completion__detail {
+  color: var(--so-text-muted);
 }
 
 .sql-editor__actions {
   display: flex;
+  flex-wrap: wrap;
+  gap: var(--so-space-2);
+  align-items: center;
+}
+
+.sql-editor__keys {
+  font-size: var(--so-font-size-sm);
+}
+
+.result-tabs {
+  display: flex;
+  gap: var(--so-space-1);
+  overflow-x: auto;
+  border-bottom: 1px solid var(--so-border);
+}
+
+.result-tab {
+  display: flex;
+  align-items: center;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--so-radius) var(--so-radius) 0 0;
+}
+
+.result-tab--active {
+  border-color: var(--so-border);
+  background: var(--so-bg-subtle);
+}
+
+.result-tab__label,
+.result-tab__close {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--so-font-size-sm);
+  cursor: pointer;
+}
+
+.result-tab__label {
+  max-width: 260px;
+  padding: var(--so-space-1) var(--so-space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+}
+
+.result-tab__close {
+  padding: var(--so-space-1);
+  color: var(--so-text-muted);
+}
+
+.statement-result__export {
+  display: flex;
+  margin-inline-start: auto;
+}
+
+.plan-tree {
+  margin: 0;
+  padding-inline-start: var(--so-space-5);
+  font-family: ui-monospace, monospace;
+}
+
+.plan > .plan-tree {
+  padding-inline-start: var(--so-space-3);
+}
+
+.text-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--so-space-1) var(--so-space-2);
+  border: 1px solid var(--so-border-control);
+  border-radius: var(--so-radius);
+  background: var(--so-bg);
+  color: var(--so-text);
+  font: inherit;
+}
+
+.text-input:focus {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+}
+
+.history-list {
+  margin: var(--so-space-3) 0 0;
+  padding: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.history-list__item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-1);
+  width: 100%;
+  padding: var(--so-space-2);
+  border: 0;
+  border-bottom: 1px solid var(--so-border);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--so-font-size-sm);
+  text-align: start;
+  cursor: pointer;
+}
+
+.history-list__item:hover,
+.history-list__item:focus-visible {
+  background: var(--so-bg-subtle);
+}
+
+.history-list__sql {
+  margin: 0;
+  max-height: 6em;
+  overflow: hidden;
+  font-family: ui-monospace, monospace;
+  white-space: pre-wrap;
+}
+
+.history-list__sql--failed {
+  color: var(--so-color-danger-base);
+}
+
+/* ---- Command palette ---- */
+
+.palette__input {
+  font-size: var(--so-font-size-lg);
+}
+
+.palette__list {
+  margin: var(--so-space-2) 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.palette__item {
+  display: flex;
   gap: var(--so-space-3);
   align-items: center;
+  padding: var(--so-space-1) var(--so-space-2);
+  border-radius: var(--so-radius);
+  cursor: pointer;
+}
+
+.palette__item--active {
+  background: var(--so-color-primary-subtle);
+}
+
+.palette__group {
+  min-width: 5.5em;
+  color: var(--so-text-muted);
+  font-size: var(--so-font-size-sm);
+}
+
+.palette__label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette__empty {
+  padding: var(--so-space-2);
+}
+
+/* ---- Import ---- */
+
+.import__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--so-space-3);
+  align-items: end;
+  margin-bottom: var(--so-space-3);
+}
+
+.import__options > .so-select__wrapper,
+.import__options > .so-form-field {
+  width: auto;
+  min-width: 160px;
+}
+
+.import__check,
+.import__name {
+  display: flex;
+  gap: var(--so-space-2);
+  align-items: center;
+}
+
+.import__name > span {
+  white-space: nowrap;
+  font-size: var(--so-font-size-sm);
+}
+
+.import__preview {
+  max-height: 320px;
+  margin-bottom: var(--so-space-3);
+}
+
+.import__column {
+  min-width: 100px;
+  font-weight: normal;
 }
 
 .sql-editor__results {

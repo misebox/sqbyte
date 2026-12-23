@@ -1043,3 +1043,114 @@ body {
   }
 }
 
+
+/* FormField.css */
+.so-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-1);
+}
+
+.so-form-field__label {
+  font-size: var(--so-font-size-sm);
+  font-weight: 500;
+  color: var(--so-text);
+  line-height: var(--so-line-height);
+}
+
+.so-form-field__required {
+  color: var(--so-color-danger-base);
+  margin-inline-start: var(--so-space-1);
+}
+
+.so-form-field__hint {
+  font-size: var(--so-font-size-sm);
+  color: var(--so-text-muted);
+  margin: 0;
+  line-height: var(--so-line-height);
+}
+
+.so-form-field__error {
+  font-size: var(--so-font-size-sm);
+  color: var(--so-color-danger-base);
+  margin: 0;
+  line-height: var(--so-line-height);
+}
+
+
+/* Select.css */
+.so-select__wrapper {
+  position: relative;
+  width: 100%;
+}
+
+.so-select__input {
+  width: 100%;
+  border: 1px solid var(--so-border-control);
+  border-radius: var(--so-radius);
+  background-color: var(--so-bg);
+  color: var(--so-text);
+  font-family: inherit;
+  line-height: var(--so-line-height);
+  cursor: pointer;
+  appearance: none;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+  box-sizing: border-box;
+}
+
+.so-select__arrow {
+  position: absolute;
+  inset-inline-end: var(--so-space-3);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  color: var(--so-text-muted);
+}
+
+.so-select__input:focus {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+.so-select__input:disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+.so-select__input[aria-invalid="true"] {
+  border-color: var(--so-color-danger-base);
+}
+
+.so-select__input[aria-invalid="true"]:focus {
+  outline-color: var(--so-color-danger-base);
+  border-color: transparent;
+}
+
+/* --- Sizes --- */
+
+.so-select__input--sm {
+  height: var(--so-control-height-sm);
+  padding-block: 0;
+  padding-inline: var(--so-space-2) var(--so-space-5);
+  font-size: var(--so-font-size-sm);
+}
+
+.so-select__input--md {
+  height: var(--so-control-height-md);
+  padding-block: 0;
+  padding-inline: var(--so-space-3) var(--so-space-5);
+  font-size: var(--so-font-size-md);
+}
+
+.so-select__input--lg {
+  height: var(--so-control-height-lg);
+  padding-block: 0;
+  padding-inline: var(--so-space-4) var(--so-space-6);
+  font-size: var(--so-font-size-lg);
+}
+

@@ -7,13 +7,16 @@ export type Key = Cell[];
 export interface TableSummary {
   name: string;
   type: "table" | "view";
-  columns: number;
   withoutRowid: boolean;
+  /** Column names. */
+  columns: string[];
 }
 
 export interface DatabaseInfo {
   file: string;
   readOnly: boolean;
+  /** Goes up each time the server notices that another program changed the database. */
+  version: number;
   tables: TableSummary[];
 }
 
@@ -105,9 +108,23 @@ export interface StatementResult {
 
 export interface SqlResponse {
   results: StatementResult[];
-  error: { sql: string; message: string } | null;
+  /** offset is the byte offset in the SQL sent where parsing failed, or null. */
+  error: { sql: string; message: string; offset: number | null } | null;
 }
 
+export type ExportFormat = "csv" | "json" | "sql";
+
+export interface ImportRequest {
+  table: string;
+  format: "csv" | "json";
+  create: boolean;
+  header: boolean;
+  /** [source, column] pairs: the source is a field position, or a key of JSON objects. */
+  map: [number | string, string][];
+}
+
+// The token comes only in the page's URL. Every request sends it in a header, never in a URL,
+// so it does not end up in logs or in the Referer of a download.
 const token = new URLSearchParams(location.search).get("token") ?? "";
 
 async function send(path: string, init: RequestInit): Promise<Response> {
@@ -150,4 +167,20 @@ export const api = {
   edit: (table: string, edits: Edit[], preview: boolean) =>
     request<EditResponse>("/api/edit", { method: "POST", body: JSON.stringify({ table, edits, preview }) }),
   sql: (sql: string) => request<SqlResponse>("/api/sql", { method: "POST", body: sql }),
+  /** Waits until the database changes or about 20 seconds pass, and gives the version then. */
+  changes: (since: number, signal: AbortSignal) =>
+    request<{ version: number }>(`/api/changes?${new URLSearchParams({ since: String(since) })}`, { signal }),
+  exportTable: async (table: string, format: ExportFormat) =>
+    (await send(`/api/export?${new URLSearchParams({ format, table })}`, {})).blob(),
+  /** Runs one statement that only reads, and gives its rows. */
+  exportQuery: async (sql: string, format: ExportFormat) =>
+    (await send(`/api/export?${new URLSearchParams({ format })}`, { method: "POST", body: sql })).blob(),
+  /** A copy of the database file, read in one read transaction. */
+  download: async () => (await send("/api/download", {})).blob(),
+  import: (options: ImportRequest, file: Blob) => {
+    const parameters = new URLSearchParams({ table: options.table, format: options.format, map: JSON.stringify(options.map) });
+    if (options.create) parameters.set("create", "1");
+    if (options.header) parameters.set("header", "1");
+    return request<{ inserted: number }>(`/api/import?${parameters}`, { method: "POST", body: file });
+  },
 };

@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { api, type Erd } from "./api";
 import { Alert, Button, Spinner } from "./components/ui";
+import { saveBlob } from "./download";
 import { drawErd, loadRusterd, type Detail } from "./rusterd";
 
 const details: { value: Detail; label: string }[] = [
@@ -25,15 +26,6 @@ function themed(svg: string, isDark: boolean): string {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function download(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url));
 }
 
 async function toPng(svg: string): Promise<Blob> {
@@ -148,7 +140,7 @@ export function ErView(props: ErViewProps) {
 
   function saveSvg() {
     const markup = svg();
-    if (markup !== undefined) download(new Blob([markup], { type: "image/svg+xml" }), `${baseName()}-er.svg`);
+    if (markup !== undefined) saveBlob(new Blob([markup], { type: "image/svg+xml" }), `${baseName()}-er.svg`);
   }
 
   async function savePng() {
@@ -156,7 +148,7 @@ export function ErView(props: ErViewProps) {
     if (markup === undefined) return;
     setSaveFailure("");
     try {
-      download(await toPng(markup), `${baseName()}-er.png`);
+      saveBlob(await toPng(markup), `${baseName()}-er.png`);
     } catch (error) {
       setSaveFailure(messageOf(error));
     }

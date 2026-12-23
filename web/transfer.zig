@@ -299,10 +299,10 @@ pub fn writeImport(arena: Allocator, w: *Writer, db: *Database, options: ImportO
             var fields: std.ArrayList([]const u8) = .empty;
             var is_first = true;
             while (try reader.next(arena, &fields)) {
-                defer is_first = false;
-                if (is_first and options.header) continue;
                 // 空の行は読み飛ばす
                 if (fields.items.len == 1 and fields.items[0].len == 0) continue;
+                defer is_first = false;
+                if (is_first and options.header) continue;
                 const row = try arena.alloc(Value, mappings.len);
                 for (mappings, row) |mapping, *value| value.* = switch (mapping.source) {
                     .index => |index| if (index < fields.items.len) .{ .text = fields.items[index] } else .null,

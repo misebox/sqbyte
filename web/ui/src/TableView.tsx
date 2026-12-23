@@ -1,5 +1,15 @@
-import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
-import { api, type Cell, type ColumnInfo, type EditResponse, type Key, type Opened, type Structure, type View } from "./api";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, onSettled, Show, Switch } from "solid-js";
+import {
+  api,
+  type Cell,
+  type ColumnInfo,
+  type EditResponse,
+  type ExportFormat,
+  type Key,
+  type Opened,
+  type Structure,
+  type View,
+} from "./api";
 import { BlockGrid } from "./BlockGrid";
 import { createBlockSource, type BlockSource } from "./blocks";
 import { CellValue } from "./CellValue";
@@ -31,10 +41,25 @@ export interface TableViewProps {
   pending: Pending;
   onPendingChange: (pending: Pending) => void;
   serverReadOnly: boolean;
-  /** Changes when the database may have changed. */
+  /** Changes when this page may have changed the database. */
   revision: number;
+  /** Changes when another program changed the database. */
+  externalRevision: number;
+  /** Whether another program changed the database after the pending edits began. */
+  stale: boolean;
+  onStaleClear: () => void;
   onCopySql: (sql: string) => void;
   onOpenTable: (table: string, view: View) => void;
+  onExport: (format: ExportFormat) => void;
+  /** Offered only when the server can write. */
+  onImport: (() => void) | undefined;
+  onCommands: (commands: TableCommands | undefined) => void;
+}
+
+/** What the command palette can ask the table to do. */
+export interface TableCommands {
+  save: () => void;
+  discard: () => void;
 }
 
 type Load =
@@ -175,6 +200,26 @@ export function TableView(props: TableViewProps) {
       void reload();
     },
   );
+
+  // Another program changed the database: read the rows again, unless that would happen under unsaved edits.
+  // Then the page says so (props.stale) and the user reloads when ready; the edits are kept either way.
+  let seenExternal = props.externalRevision;
+  createEffect(
+    () => props.externalRevision,
+    (revision) => {
+      if (revision === seenExternal) return;
+      seenExternal = revision;
+      if (changeCount(props.pending) === 0) void reload();
+    },
+  );
+
+  function reloadRows() {
+    props.onStaleClear();
+    void reload();
+  }
+
+  onSettled(() => props.onCommands({ save: () => void save(), discard }));
+  onCleanup(() => props.onCommands(undefined));
 
   const ready = () => {
     const current = load();
@@ -399,8 +444,10 @@ export function TableView(props: TableViewProps) {
   }
 
   function discard() {
+    const wasStale = props.stale;
     props.onPendingChange(emptyPending);
     setSaveFailure(undefined);
+    if (wasStale) reloadRows();
   }
 
   /** Whether a saved change can move rows: it adds or removes rows, or changes a key or the sort column. */
@@ -426,7 +473,10 @@ export function TableView(props: TableViewProps) {
       setPreview(undefined);
       props.onPendingChange(emptyPending);
       const blocks = source();
-      if (blocks && !movesRows(pending)) blocks.clear();
+      if (props.stale) {
+        props.onStaleClear();
+        void reload();
+      } else if (blocks && !movesRows(pending)) blocks.clear();
       else void reload();
     } catch (error) {
       setSaveFailure({ index: null, sql: "", message: messageOf(error), total: edits.length });
@@ -561,7 +611,34 @@ export function TableView(props: TableViewProps) {
         <Show when={isLoading()}>
           <Spinner size="sm" />
         </Show>
+        <span class="app__spacer" />
+        <span class="muted">Download</span>
+        <For each={["csv", "json", "sql"] as const}>
+          {(format) => (
+            <Button size="sm" variant="ghost" onClick={() => props.onExport(format)} title={`Download every row of ${props.table} as ${format.toUpperCase()}`}>
+              {format.toUpperCase()}
+            </Button>
+          )}
+        </For>
+        <Show when={props.onImport !== undefined}>
+          <Button size="sm" variant="ghost" onClick={() => props.onImport?.()}>
+            Import…
+          </Button>
+        </Show>
       </form>
+      <Show when={props.stale}>
+        <Alert variant="warning">
+          <div class="table-view__stale">
+            <span>
+              Another program changed the database after these edits began. The rows shown may be out of date, and Save may
+              overwrite its changes. The edits are kept when the rows are read again.
+            </span>
+            <Button size="sm" onClick={reloadRows}>
+              Reload rows
+            </Button>
+          </div>
+        </Alert>
+      </Show>
       <div class="table-view__sql">
         <code>{selectSql(props.table, props.view)}</code>
         <Button size="sm" variant="ghost" onClick={() => props.onCopySql(selectSql(props.table, props.view))}>

@@ -10,6 +10,7 @@
     "Spinner",
     "Table",
     "Tabs",
-    "Dialog"
+    "Dialog",
+    "Select"
   ]
 }

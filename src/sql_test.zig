@@ -54,6 +54,24 @@ test "作成・追加・検索・更新・削除" {
     try expectSql(db, "PRAGMA integrity_check", "ok");
 }
 
+test "解析の失敗は、SQL の中の位置を残す" {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    const cases = [_]struct { sql: []const u8, offset: ?usize }{
+        .{ .sql = "SELECT 1 FROM WHERE", .offset = 14 },
+        .{ .sql = "  SELECT (1", .offset = 11 },
+        .{ .sql = "SELECT 'a' || x'zz'", .offset = 14 },
+        .{ .sql = "SELECT nope", .offset = null },
+    };
+    for (cases) |case| {
+        try testing.expectError(error.Sql, db.prepare(case.sql));
+        try testing.expectEqual(case.offset, db.error_offset);
+    }
+    const statement = try db.prepare("SELECT 1");
+    statement.deinit();
+    try testing.expectEqual(null, db.error_offset);
+}
+
 /// 新しいメモリ上の DB で SQL を実行する
 fn expectFresh(sql: []const u8, expected: []const u8) !void {
     const db = try Database.open(testing.allocator, ":memory:", .{});

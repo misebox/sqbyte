@@ -3,6 +3,7 @@ const sqbyte = @import("sqbyte");
 const page = @import("page");
 const Server = @import("server.zig").Server;
 const makeToken = @import("server.zig").makeToken;
+const watch = @import("watch.zig");
 const Io = std.Io;
 
 const usage =
@@ -75,12 +76,15 @@ fn run(init: std.process.Init) !u8 {
         .gpa = init.gpa,
         .io = io,
         .db = db,
+        .path = options.path,
+        .wal_path = try std.mem.concat(init.arena.allocator(), u8, &.{ options.path, "-wal" }),
         .file_name = std.fs.path.basename(options.path),
         .token = try makeToken(io),
         .port = listener.socket.address.getPort(),
         .is_read_only = options.is_read_only,
         .page = page.html,
     };
+    server.fingerprint = watch.read(io, server.path, server.wal_path);
     var buffer: [256]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &buffer);
     try stdout.interface.print("sqbyte-web{s}: http://127.0.0.1:{d}/?token={s}\n", .{ if (options.is_read_only) " (read-only)" else "", server.port, &server.token });

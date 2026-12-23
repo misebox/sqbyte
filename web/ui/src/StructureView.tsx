@@ -44,6 +44,14 @@ const foreignKeyColumns: Column<ForeignKeyInfo>[] = [
   { key: "onDelete", header: "On delete" },
 ];
 
+const referencedByColumns: Column<ForeignKeyInfo>[] = [
+  { key: "table", header: "Table", nowrap: true },
+  { key: "from", header: "Columns", render: (_, key) => key.from.join(", ") },
+  { key: "to", header: "Referenced columns", render: (_, key) => join(key.to, "(primary key)") },
+  { key: "onUpdate", header: "On update" },
+  { key: "onDelete", header: "On delete" },
+];
+
 export function StructureView(props: { structure: Structure }) {
   return (
     <div class="structure">
@@ -68,6 +76,14 @@ export function StructureView(props: { structure: Structure }) {
           </h3>
           <Show when={props.structure.foreignKeys.length > 0} fallback={<p class="muted">No foreign keys</p>}>
             <Table columns={foreignKeyColumns} data={props.structure.foreignKeys} aria-label="Foreign keys" />
+          </Show>
+        </section>
+        <section>
+          <h3>
+            Referenced by <Badge>{props.structure.referencedBy.length}</Badge>
+          </h3>
+          <Show when={props.structure.referencedBy.length > 0} fallback={<p class="muted">No table references this table</p>}>
+            <Table columns={referencedByColumns} data={props.structure.referencedBy} aria-label="Referenced by" />
           </Show>
         </section>
       </Show>

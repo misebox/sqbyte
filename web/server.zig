@@ -2,6 +2,7 @@
 const std = @import("std");
 const sqbyte = @import("sqbyte");
 const api = @import("api.zig");
+const edit = @import("edit.zig");
 const erd = @import("erd.zig");
 const json = @import("json.zig");
 const http = std.http;
@@ -58,18 +59,22 @@ pub const Server = struct {
         if (!self.hasToken(headerValue(request, token_header) orelse "")) return respondError(request, .forbidden, "missing or wrong token");
 
         var body: Writer.Allocating = .init(arena);
-        const result = self.route(arena, request, path, query, &body.writer);
+        var rejection: edit.Rejection = .{};
+        const result = self.route(arena, request, path, query, &body.writer, &rejection);
         result catch |err| switch (err) {
             error.NotFound => return respondError(request, .not_found, "no such table"),
-            error.BadRequest => return respondError(request, .bad_request, "bad request"),
+            error.BadRequest => return respondError(request, .bad_request, rejection.message),
+            error.InvalidFilter => return respondError(request, .bad_request, "the filter must be one expression that only reads"),
+            error.ReadOnly => return respondError(request, .forbidden, "the server is read-only"),
             error.MethodNotAllowed => return respondError(request, .method_not_allowed, "method not allowed"),
             error.OutOfMemory, error.WriteFailed, error.ReadFailed, error.HttpExpectationFailed, error.Canceled => |known| return known,
             else => |known| return respondError(request, .bad_request, self.db.errorMessage(known)),
         };
-        return request.respond(body.written(), .{ .extra_headers = &(common_headers ++ json_headers) });
+        const headers = if (std.mem.eql(u8, path, "/api/bytes")) &(common_headers ++ bytes_headers) else &(common_headers ++ json_headers);
+        return request.respond(body.written(), .{ .extra_headers = headers });
     }
 
-    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, path: []const u8, query: []const u8, w: *Writer) !void {
+    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, path: []const u8, query: []const u8, w: *Writer, rejection: *edit.Rejection) !void {
         const method = request.head.method;
         if (std.mem.eql(u8, path, "/api/sql")) {
             if (method != .POST) return error.MethodNotAllowed;
@@ -77,6 +82,13 @@ pub const Server = struct {
             try self.lockDatabase();
             defer self.db_mutex.unlock(self.io);
             return api.writeSql(arena, self.io, w, self.db, sql, self.is_read_only);
+        }
+        if (std.mem.eql(u8, path, "/api/edit")) {
+            if (method != .POST) return error.MethodNotAllowed;
+            const body = try readBody(arena, request);
+            try self.lockDatabase();
+            defer self.db_mutex.unlock(self.io);
+            return edit.writeEdit(arena, w, self.db, body, self.is_read_only, rejection);
         }
         if (method != .GET) return error.MethodNotAllowed;
         try self.lockDatabase();
@@ -91,10 +103,17 @@ pub const Server = struct {
         if (std.mem.eql(u8, path, "/api/erd")) return erd.writeErd(arena, w, self.db);
         const table = try queryParameter(arena, query, "table") orelse return error.BadRequest;
         if (std.mem.eql(u8, path, "/api/structure")) return api.writeStructure(arena, w, self.db, table);
-        if (std.mem.eql(u8, path, "/api/open")) return api.writeOpen(arena, w, self.db, table);
-        if (std.mem.eql(u8, path, "/api/block")) {
-            const key = try queryParameter(arena, query, "key") orelse return error.BadRequest;
-            return api.writeBlock(arena, w, self.db, table, key);
+        const view: api.View = .{
+            .sort = try queryParameter(arena, query, "sort"),
+            .is_descending = try queryParameter(arena, query, "desc") != null,
+            .filter = try queryParameter(arena, query, "where"),
+        };
+        if (std.mem.eql(u8, path, "/api/open")) return api.writeOpen(arena, w, self.db, table, view);
+        const key = try queryParameter(arena, query, "key") orelse return error.BadRequest;
+        if (std.mem.eql(u8, path, "/api/block")) return api.writeBlock(arena, w, self.db, table, key, view);
+        if (std.mem.eql(u8, path, "/api/bytes")) {
+            const column = try queryParameter(arena, query, "column") orelse return error.BadRequest;
+            return api.writeValueBytes(arena, w, self.db, table, key, column);
         }
         return error.NotFound;
     }
@@ -121,6 +140,9 @@ const page_headers = [_]http.Header{
 };
 const json_headers = [_]http.Header{
     .{ .name = "content-type", .value = "application/json" },
+};
+const bytes_headers = [_]http.Header{
+    .{ .name = "content-type", .value = "application/octet-stream" },
 };
 
 fn respondText(request: *http.Server.Request, status: http.Status, text: []const u8) !void {
@@ -235,6 +257,7 @@ test "query の値を戻す" {
 
 test {
     _ = api;
+    _ = edit;
     _ = erd;
     _ = json;
 }

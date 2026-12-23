@@ -87,10 +87,13 @@ pub fn parseKey(arena: Allocator, text: []const u8) ![]Value {
     return values;
 }
 
-fn parseValue(arena: Allocator, item: std.json.Value) !Value {
+/// writeKey の形の値を読む。数は JSON の数でもよい
+pub fn parseValue(arena: Allocator, item: std.json.Value) !Value {
     switch (item) {
         .null => return .null,
         .integer => |int| return .{ .int = int },
+        .float => |real| return .fromReal(real),
+        .number_string => |text| return .fromReal(try std.fmt.parseFloat(f64, text)),
         .string => |text| return .{ .text = text },
         .object => |object| {
             if (object.count() == 1) if (object.get("int")) |field| if (field == .string)
@@ -107,7 +110,44 @@ fn parseValue(arena: Allocator, item: std.json.Value) !Value {
     }
 }
 
+/// 値を SQL のリテラルにする。実数は読み直すと同じ値になる書き方にする
+pub fn writeLiteral(w: *Writer, value: Value) Writer.Error!void {
+    switch (value) {
+        .null => try w.writeAll("NULL"),
+        .int => |int| try w.print("{d}", .{int}),
+        .real => |real| {
+            if (std.math.isInf(real)) return w.writeAll(if (real > 0) "1e999" else "-1e999");
+            const magnitude = @abs(real);
+            if (magnitude != 0 and (magnitude >= 1e16 or magnitude < 1e-4)) return w.print("{e}", .{real});
+            var buffer: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "{d}", .{real}) catch unreachable;
+            try w.writeAll(text);
+            if (std.mem.findScalar(u8, text, '.') == null) try w.writeAll(".0");
+        },
+        .text => |text| {
+            try w.writeByte('\'');
+            for (text) |byte| {
+                if (byte == '\'') try w.writeByte('\'');
+                try w.writeByte(byte);
+            }
+            try w.writeByte('\'');
+        },
+        .blob => |bytes| try w.print("X'{X}'", .{bytes}),
+    }
+}
+
 const testing = std.testing;
+
+test "値を SQL のリテラルにする" {
+    var output: Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    const values = [_]Value{ .null, .{ .int = -7 }, .{ .real = 4.5 }, .{ .real = 3 }, .{ .real = 0.1 }, .{ .real = 1e300 }, .{ .real = -std.math.inf(f64) }, .{ .text = "it's" }, .{ .blob = "\x00\xab" } };
+    for (values) |value| {
+        try writeLiteral(&output.writer, value);
+        try output.writer.writeByte(' ');
+    }
+    try testing.expectEqualStrings("NULL -7 4.5 3.0 0.1 1e300 -1e999 'it''s' X'00AB' ", output.written());
+}
 
 fn expectCell(value: Value, expected: []const u8) !void {
     var output: Writer.Allocating = .init(testing.allocator);

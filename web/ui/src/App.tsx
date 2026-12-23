@@ -1,12 +1,12 @@
 import { createSignal, For, Match, onSettled, Show, Switch } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { api, type DatabaseInfo, type Opened, type Structure } from "./api";
-import { BlockGrid } from "./BlockGrid";
+import { api, type DatabaseInfo, type Structure, type View } from "./api";
 import { Alert, Badge, Button, Spinner, Tab, TabList, TabPanel, Tabs } from "./components/ui";
 import { ErView } from "./ErView";
-import { ResultTable } from "./ResultTable";
+import { changeCount, emptyPending, type Pending } from "./pending";
 import { SqlEditor } from "./SqlEditor";
 import { StructureView } from "./StructureView";
+import { TableView } from "./TableView";
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "failed"; message: string };
 type Selection = { kind: "sql" } | { kind: "er" } | { kind: "table"; name: string };
@@ -34,33 +34,7 @@ function LoadView<T>(props: { load: Load<T>; children: (value: T) => JSX.Element
   );
 }
 
-function RowsView(props: { table: string; opened: Opened }) {
-  return (
-    <Switch>
-      <Match when={props.opened.mode === "all" && props.opened}>
-        {(all) => (
-          <>
-            <Show when={all().truncated}>
-              <p class="muted">Only the first {all().rows.length} rows are shown.</p>
-            </Show>
-            <ResultTable columns={all().columns} rows={all().rows} />
-          </>
-        )}
-      </Match>
-      <Match when={props.opened.mode === "blocks" && props.opened}>
-        {(blocks) => (
-          <BlockGrid
-            table={props.table}
-            columns={blocks().columns}
-            rowCount={blocks().rowCount}
-            blockSize={blocks().blockSize}
-            keys={blocks().keys}
-          />
-        )}
-      </Match>
-    </Switch>
-  );
-}
+const defaultView: View = { filter: "", sort: "", descending: false };
 
 function prefersDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -70,11 +44,14 @@ export function App() {
   const [info, setInfo] = createSignal<Load<DatabaseInfo>>({ status: "loading" });
   const [selection, setSelection] = createSignal<Selection>({ kind: "sql" });
   const [tab, setTab] = createSignal("rows");
-  const [opened, setOpened] = createSignal<Load<Opened>>({ status: "loading" });
   const [structure, setStructure] = createSignal<Load<Structure>>({ status: "loading" });
   const [isDark, setIsDark] = createSignal(prefersDark());
   const [hasOpenedEr, setHasOpenedEr] = createSignal(false);
   const [schemaRevision, setSchemaRevision] = createSignal(0);
+  const [sql, setSql] = createSignal("");
+  // Kept per table, so that switching tables loses neither the filter nor unsaved edits.
+  const [views, setViews] = createSignal<ReadonlyMap<string, View>>(new Map());
+  const [pendings, setPendings] = createSignal<ReadonlyMap<string, Pending>>(new Map());
   let openCount = 0;
 
   async function loadInfo() {
@@ -92,15 +69,21 @@ export function App() {
     void loadInfo();
   }
 
-  async function openTable(name: string) {
+  async function openTable(name: string, view?: View) {
+    if (view) setViews((known) => new Map(known).set(name, view));
+    setTab("rows");
+    if (selectedTable() === name) return;
     const current = ++openCount;
     setSelection({ kind: "table", name });
-    setOpened({ status: "loading" });
     setStructure({ status: "loading" });
-    const [rows, columns] = await Promise.allSettled([api.open(name), api.structure(name)]);
+    const [columns] = await Promise.allSettled([api.structure(name)]);
     if (current !== openCount) return;
-    setOpened(settle(rows));
     setStructure(settle(columns));
+  }
+
+  function copySql(text: string) {
+    setSql(text);
+    setSelection({ kind: "sql" });
   }
 
   function applyTheme(dark: boolean) {
@@ -167,6 +150,11 @@ export function App() {
                   <Show when={table.type === "view"}>
                     <span class="side-item__kind">view</span>
                   </Show>
+                  <Show when={changeCount(pendings().get(table.name) ?? emptyPending) > 0}>
+                    <span class="side-item__unsaved" title="Unsaved changes">
+                      ●
+                    </span>
+                  </Show>
                 </button>
               )}
             </For>
@@ -175,7 +163,7 @@ export function App() {
       </nav>
       <main class="app__main">
         <div class="app__panel" hidden={selection().kind !== "sql"}>
-          <SqlEditor readOnly={isReadOnly()} onWrite={handleWrite} />
+          <SqlEditor sql={sql()} onSqlChange={setSql} readOnly={isReadOnly()} onWrite={handleWrite} />
         </div>
         <Show when={hasOpenedEr()}>
           <div class="app__panel" hidden={selection().kind !== "er"}>
@@ -195,7 +183,22 @@ export function App() {
                 <Tab value="structure">Structure</Tab>
               </TabList>
               <TabPanel value="rows" class="app__tab-panel">
-                <LoadView load={opened()}>{(value) => <RowsView table={name} opened={value} />}</LoadView>
+                <LoadView load={structure()}>
+                  {(value) => (
+                    <TableView
+                      table={name}
+                      structure={value}
+                      view={views().get(name) ?? defaultView}
+                      onViewChange={(view) => setViews((known) => new Map(known).set(name, view))}
+                      pending={pendings().get(name) ?? emptyPending}
+                      onPendingChange={(pending) => setPendings((known) => new Map(known).set(name, pending))}
+                      serverReadOnly={isReadOnly()}
+                      revision={schemaRevision()}
+                      onCopySql={copySql}
+                      onOpenTable={(table, view) => void openTable(table, view)}
+                    />
+                  )}
+                </LoadView>
               </TabPanel>
               <TabPanel value="structure" class="app__tab-panel">
                 <LoadView load={structure()}>{(value) => <StructureView structure={value} />}</LoadView>

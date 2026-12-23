@@ -59,6 +59,8 @@ pub const Database = struct {
     /// トリガーが自分自身を起動してよいか。REPLACE で消える行の DELETE トリガーも、これが真のときだけ実行する
     recursive_triggers: bool = false,
     message: std.ArrayList(u8) = .empty,
+    /// 直前の prepare が SQL の解析で失敗したときの、渡した SQL の中のバイト位置。ほかの失敗では null
+    error_offset: ?usize = null,
     in_transaction: bool = false,
     /// BEGIN ではなく SAVEPOINT で始めたトランザクションか
     starts_with_savepoint: bool = false,
@@ -153,6 +155,7 @@ pub const Database = struct {
     /// 最初の 1 文だけを準備する。残りは Statement.tail に入る
     pub fn prepare(self: *Database, sql: []const u8) Error!*Statement {
         self.message.clearRetainingCapacity();
+        self.error_offset = null;
         const statement = try self.gpa.create(Statement);
         errdefer self.gpa.destroy(statement);
         // 長いスクリプトの残り全部を、1 文ごとに複製しない
@@ -475,7 +478,10 @@ pub const Statement = struct {
 
         var parser = parser_module.Parser.init(arena, self.sql, &self.parameters);
         const statement = try arena.create(ast.Statement);
-        statement.* = parser.statement() catch |err| return self.ctx.parseFailure(&parser, err);
+        statement.* = parser.statement() catch |err| {
+            if (err == error.Sql) db.error_offset = parser.position();
+            return self.ctx.parseFailure(&parser, err);
+        };
         self.consumed = parser.position();
         self.ctx.qualified = parser.qualified.items;
         if (needsSchema(statement)) {

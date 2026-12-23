@@ -5,6 +5,8 @@ const api = @import("api.zig");
 const edit = @import("edit.zig");
 const erd = @import("erd.zig");
 const json = @import("json.zig");
+const transfer = @import("transfer.zig");
+const watch = @import("watch.zig");
 const http = std.http;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -13,18 +15,28 @@ const Writer = Io.Writer;
 pub const token_length = 32;
 pub const token_header = "x-sqbyte-token";
 const max_sql_size = 1 << 20;
+const max_import_size = 64 << 20;
+/// /api/changes は、DB が変わるか、この時間がたつまで待つ
+const change_wait_ms = 20_000;
+const change_check_interval_ms = 250;
 
 pub const Server = struct {
     gpa: Allocator,
     io: Io,
     db: *sqbyte.Database,
-    /// sqbyte の Database は 1 つのスレッドからしか使えない
+    /// sqbyte の Database は 1 つのスレッドからしか使えない。fingerprint と version もこれで守る
     db_mutex: Io.Mutex = .init,
+    path: []const u8,
+    wal_path: []const u8,
     file_name: []const u8,
     token: [token_length]u8,
     port: u16,
     is_read_only: bool,
     page: []const u8,
+    /// 最後に見た DB ファイルの状態
+    fingerprint: watch.Fingerprint = .{},
+    /// ほかのプロセスが DB を変えたのを見つけるたびに増える
+    version: u64 = 0,
 
     pub fn serveConnection(self: *Server, stream: Io.net.Stream) void {
         defer stream.close(self.io);
@@ -61,7 +73,7 @@ pub const Server = struct {
         var body: Writer.Allocating = .init(arena);
         var rejection: edit.Rejection = .{};
         const result = self.route(arena, request, path, query, &body.writer, &rejection);
-        result catch |err| switch (err) {
+        const content_type = result catch |err| switch (err) {
             error.NotFound => return respondError(request, .not_found, "no such table"),
             error.BadRequest => return respondError(request, .bad_request, rejection.message),
             error.InvalidFilter => return respondError(request, .bad_request, "the filter must be one expression that only reads"),
@@ -70,56 +82,153 @@ pub const Server = struct {
             error.OutOfMemory, error.WriteFailed, error.ReadFailed, error.HttpExpectationFailed, error.Canceled => |known| return known,
             else => |known| return respondError(request, .bad_request, self.db.errorMessage(known)),
         };
-        const headers = if (std.mem.eql(u8, path, "/api/bytes")) &(common_headers ++ bytes_headers) else &(common_headers ++ json_headers);
-        return request.respond(body.written(), .{ .extra_headers = headers });
+        var headers = common_headers ++ [_]http.Header{.{ .name = "content-type", .value = "" }};
+        headers[headers.len - 1].value = content_type;
+        return request.respond(body.written(), .{ .extra_headers = &headers });
     }
 
-    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, path: []const u8, query: []const u8, w: *Writer, rejection: *edit.Rejection) !void {
+    /// 応答の本文を w に書き、その content-type を返す
+    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, path: []const u8, query: []const u8, w: *Writer, rejection: *edit.Rejection) ![]const u8 {
         const method = request.head.method;
         if (std.mem.eql(u8, path, "/api/sql")) {
             if (method != .POST) return error.MethodNotAllowed;
-            const sql = try readBody(arena, request);
+            const sql = try readBody(arena, request, max_sql_size);
             try self.lockDatabase();
             defer self.db_mutex.unlock(self.io);
-            return api.writeSql(arena, self.io, w, self.db, sql, self.is_read_only);
+            self.checkChanges();
+            // 読むだけの文でも、終わってからのファイルの状態を自分の変更として受け入れる。ほかのプロセスの変更は、直前の checkChanges で数えてある
+            defer self.acceptOwnChanges();
+            try api.writeSql(arena, self.io, w, self.db, sql, self.is_read_only);
+            return json_type;
         }
         if (std.mem.eql(u8, path, "/api/edit")) {
             if (method != .POST) return error.MethodNotAllowed;
-            const body = try readBody(arena, request);
+            const body = try readBody(arena, request, max_sql_size);
             try self.lockDatabase();
             defer self.db_mutex.unlock(self.io);
-            return edit.writeEdit(arena, w, self.db, body, self.is_read_only, rejection);
+            self.checkChanges();
+            defer self.acceptOwnChanges();
+            try edit.writeEdit(arena, w, self.db, body, self.is_read_only, rejection);
+            return json_type;
+        }
+        if (std.mem.eql(u8, path, "/api/import")) {
+            if (method != .POST) return error.MethodNotAllowed;
+            if (self.is_read_only) return error.ReadOnly;
+            const format = std.meta.stringToEnum(@FieldType(transfer.ImportOptions, "format"), try queryParameter(arena, query, "format") orelse "") orelse return error.BadRequest;
+            const options: transfer.ImportOptions = .{
+                .table = try queryParameter(arena, query, "table") orelse return error.BadRequest,
+                .format = format,
+                .create = try queryParameter(arena, query, "create") != null,
+                .header = try queryParameter(arena, query, "header") != null,
+                .map = try queryParameter(arena, query, "map") orelse return error.BadRequest,
+            };
+            const body = try readBody(arena, request, max_import_size);
+            try self.lockDatabase();
+            defer self.db_mutex.unlock(self.io);
+            self.checkChanges();
+            defer self.acceptOwnChanges();
+            try transfer.writeImport(arena, w, self.db, options, body, rejection);
+            return json_type;
+        }
+        if (std.mem.eql(u8, path, "/api/export")) {
+            const format = std.meta.stringToEnum(transfer.Format, try queryParameter(arena, query, "format") orelse "") orelse return error.BadRequest;
+            const source: transfer.Source = switch (method) {
+                .POST => .{ .query = try readBody(arena, request, max_sql_size) },
+                .GET => .{ .table = try queryParameter(arena, query, "table") orelse return error.BadRequest },
+                else => return error.MethodNotAllowed,
+            };
+            try self.lockDatabase();
+            defer self.db_mutex.unlock(self.io);
+            try transfer.writeExport(arena, w, self.db, format, source, rejection);
+            return switch (format) {
+                .csv => "text/csv; charset=utf-8",
+                .json => json_type,
+                .sql => "application/sql; charset=utf-8",
+            };
         }
         if (method != .GET) return error.MethodNotAllowed;
+        if (std.mem.eql(u8, path, "/api/changes")) {
+            const since = std.fmt.parseInt(u64, try queryParameter(arena, query, "since") orelse "", 10) catch return error.BadRequest;
+            try w.print("{{\"version\":{d}}}", .{try self.waitForChange(since)});
+            return json_type;
+        }
         try self.lockDatabase();
         defer self.db_mutex.unlock(self.io);
         if (std.mem.eql(u8, path, "/api/tables")) {
+            self.checkChanges();
             try w.writeAll("{\"file\":");
             try json.writeString(w, self.file_name);
-            try w.print(",\"readOnly\":{},\"tables\":", .{self.is_read_only});
-            try api.writeTableList(w, self.db);
-            return w.writeByte('}');
+            try w.print(",\"readOnly\":{},\"version\":{d},\"tables\":", .{ self.is_read_only, self.version });
+            try api.writeTableList(arena, w, self.db);
+            try w.writeByte('}');
+            return json_type;
         }
-        if (std.mem.eql(u8, path, "/api/erd")) return erd.writeErd(arena, w, self.db);
+        if (std.mem.eql(u8, path, "/api/download")) {
+            // 読み取りのトランザクションの中で全てのページを読むので、ほかのプロセスが書いている途中の状態は入らない
+            const bytes = try self.db.serialize(arena);
+            try w.writeAll(bytes);
+            return bytes_type;
+        }
+        if (std.mem.eql(u8, path, "/api/erd")) {
+            try erd.writeErd(arena, w, self.db);
+            return json_type;
+        }
         const table = try queryParameter(arena, query, "table") orelse return error.BadRequest;
-        if (std.mem.eql(u8, path, "/api/structure")) return api.writeStructure(arena, w, self.db, table);
+        if (std.mem.eql(u8, path, "/api/structure")) {
+            try api.writeStructure(arena, w, self.db, table);
+            return json_type;
+        }
         const view: api.View = .{
             .sort = try queryParameter(arena, query, "sort"),
             .is_descending = try queryParameter(arena, query, "desc") != null,
             .filter = try queryParameter(arena, query, "where"),
         };
-        if (std.mem.eql(u8, path, "/api/open")) return api.writeOpen(arena, w, self.db, table, view);
+        if (std.mem.eql(u8, path, "/api/open")) {
+            try api.writeOpen(arena, w, self.db, table, view);
+            return json_type;
+        }
         const key = try queryParameter(arena, query, "key") orelse return error.BadRequest;
-        if (std.mem.eql(u8, path, "/api/block")) return api.writeBlock(arena, w, self.db, table, key, view);
+        if (std.mem.eql(u8, path, "/api/block")) {
+            try api.writeBlock(arena, w, self.db, table, key, view);
+            return json_type;
+        }
         if (std.mem.eql(u8, path, "/api/bytes")) {
             const column = try queryParameter(arena, query, "column") orelse return error.BadRequest;
-            return api.writeValueBytes(arena, w, self.db, table, key, column);
+            try api.writeValueBytes(arena, w, self.db, table, key, column);
+            return bytes_type;
         }
         return error.NotFound;
     }
 
     fn lockDatabase(self: *Server) !void {
         self.db_mutex.lock(self.io) catch return error.Canceled;
+    }
+
+    /// DB ファイルの状態が最後に見たときと違えば、ほかのプロセスが変えたとして version を進める。db_mutex を持って呼ぶ
+    fn checkChanges(self: *Server) void {
+        const current = watch.read(self.io, self.path, self.wal_path);
+        if (current.eql(self.fingerprint)) return;
+        self.fingerprint = current;
+        self.version += 1;
+    }
+
+    /// 自分が書いた後のファイルの状態を、version を進めずに覚える。db_mutex を持って呼ぶ
+    fn acceptOwnChanges(self: *Server) void {
+        self.fingerprint = watch.read(self.io, self.path, self.wal_path);
+    }
+
+    /// version が since と違うか、change_wait_ms がたつまで待って、version を返す
+    fn waitForChange(self: *Server, since: u64) !u64 {
+        var waited: u32 = 0;
+        while (true) : (waited += change_check_interval_ms) {
+            {
+                try self.lockDatabase();
+                defer self.db_mutex.unlock(self.io);
+                self.checkChanges();
+                if (self.version != since or waited >= change_wait_ms) return self.version;
+            }
+            self.io.sleep(.fromMilliseconds(change_check_interval_ms), .awake) catch return error.Canceled;
+        }
     }
 
     fn hasToken(self: *const Server, given: []const u8) bool {
@@ -138,11 +247,10 @@ const page_headers = [_]http.Header{
     // 'wasm-unsafe-eval' は、ページに埋め込んだ rusterd の WASM をコンパイルするため。JS の eval は許さない
     .{ .name = "content-security-policy", .value = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" },
 };
+const json_type = "application/json";
+const bytes_type = "application/octet-stream";
 const json_headers = [_]http.Header{
-    .{ .name = "content-type", .value = "application/json" },
-};
-const bytes_headers = [_]http.Header{
-    .{ .name = "content-type", .value = "application/octet-stream" },
+    .{ .name = "content-type", .value = json_type },
 };
 
 fn respondText(request: *http.Server.Request, status: http.Status, text: []const u8) !void {
@@ -158,11 +266,11 @@ fn respondError(request: *http.Server.Request, status: http.Status, message: []c
     return request.respond(w.buffered(), .{ .status = status, .extra_headers = &(common_headers ++ json_headers) });
 }
 
-fn readBody(arena: Allocator, request: *http.Server.Request) ![]const u8 {
-    if ((request.head.content_length orelse 0) > max_sql_size) return error.BadRequest;
+fn readBody(arena: Allocator, request: *http.Server.Request, limit: usize) ![]const u8 {
+    if ((request.head.content_length orelse 0) > limit) return error.BadRequest;
     var buffer: [4096]u8 = undefined;
     const reader = try request.readerExpectContinue(&buffer);
-    return reader.allocRemaining(arena, .limited(max_sql_size)) catch |err| switch (err) {
+    return reader.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
         error.StreamTooLong => error.BadRequest,
         else => |known| known,
     };
@@ -260,4 +368,6 @@ test {
     _ = edit;
     _ = erd;
     _ = json;
+    _ = transfer;
+    _ = watch;
 }

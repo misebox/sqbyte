@@ -91,22 +91,36 @@ pub fn textOf(value: Value) []const u8 {
     };
 }
 
-/// main スキーマの表とビュー。sqlite_ で始まる内部の表は除く
-pub fn writeTableList(w: *Writer, db: *Database) !void {
-    const statement = try db.prepare("PRAGMA table_list");
-    defer statement.deinit();
+/// main スキーマの表とビューと、その列の名前（SQL エディターの補完に使う）。sqlite_ で始まる内部の表は除く
+pub fn writeTableList(arena: Allocator, w: *Writer, db: *Database) !void {
+    const Entry = struct { name: []const u8, type: []const u8, is_without_rowid: bool };
+    var entries: std.ArrayList(Entry) = .empty;
+    {
+        const statement = try db.prepare("PRAGMA table_list");
+        defer statement.deinit();
+        while (try statement.step()) {
+            const name = textOf(statement.column(1));
+            if (!std.mem.eql(u8, textOf(statement.column(0)), "main") or std.ascii.startsWithIgnoreCase(name, "sqlite_")) continue;
+            try entries.append(arena, .{
+                .name = try arena.dupe(u8, name),
+                .type = try arena.dupe(u8, textOf(statement.column(2))),
+                .is_without_rowid = sqbyte.toInt(statement.column(4)) != 0,
+            });
+        }
+    }
     try w.writeByte('[');
-    var count: usize = 0;
-    while (try statement.step()) {
-        const name = textOf(statement.column(1));
-        if (!std.mem.eql(u8, textOf(statement.column(0)), "main") or std.ascii.startsWithIgnoreCase(name, "sqlite_")) continue;
-        if (count > 0) try w.writeByte(',');
-        count += 1;
+    for (entries.items, 0..) |entry, i| {
+        if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try json.writeString(w, name);
+        try json.writeString(w, entry.name);
         try w.writeAll(",\"type\":");
-        try json.writeString(w, textOf(statement.column(2)));
-        try w.print(",\"columns\":{d},\"withoutRowid\":{}}}", .{ sqbyte.toInt(statement.column(3)), sqbyte.toInt(statement.column(4)) != 0 });
+        try json.writeString(w, entry.type);
+        try w.print(",\"withoutRowid\":{},\"columns\":[", .{entry.is_without_rowid});
+        for (try readColumns(arena, db, entry.name), 0..) |column, j| {
+            if (j > 0) try w.writeByte(',');
+            try json.writeString(w, column.name);
+        }
+        try w.writeAll("]}");
     }
     try w.writeByte(']');
 }
@@ -515,15 +529,20 @@ pub fn writeValueBytes(arena: Allocator, w: *Writer, db: *Database, name: []cons
     }
 }
 
-/// SQL の文を順に実行する。失敗した文で止め、その文とメッセージを書く
+/// SQL の文を順に実行する。失敗した文で止め、その文とメッセージを書く。
+/// 解析で失敗したときは、送られた SQL の中の、失敗したバイト位置（offset）も書く
 pub fn writeSql(arena: Allocator, io: std.Io, w: *Writer, db: *Database, sql: []const u8, is_read_only: bool) !void {
     try w.writeAll("{\"results\":[");
     var rest = sql;
     var count: usize = 0;
-    const failure: ?struct { sql: []const u8, message: []const u8 } = while (std.mem.trim(u8, rest, " \t\r\n").len > 0) : (count += 1) {
+    const failure: ?struct { sql: []const u8, message: []const u8, offset: ?usize = null } = while (std.mem.trim(u8, rest, " \t\r\n").len > 0) : (count += 1) {
         const text = std.mem.trim(u8, rest[0 .. sqbyte.statementEnd(rest) orelse rest.len], " \t\r\n;");
         const started = std.Io.Clock.awake.now(io);
-        const statement = db.prepare(rest) catch |err| break .{ .sql = text, .message = try arena.dupe(u8, db.errorMessage(err)) };
+        const statement = db.prepare(rest) catch |err| break .{
+            .sql = text,
+            .message = try arena.dupe(u8, db.errorMessage(err)),
+            .offset = if (db.error_offset) |offset| sql.len - rest.len + offset else null,
+        };
         defer statement.deinit();
         rest = statement.tail;
         if (is_read_only and !statement.isReadOnly()) break .{ .sql = text, .message = "the server is read-only" };
@@ -553,7 +572,7 @@ pub fn writeSql(arena: Allocator, io: std.Io, w: *Writer, db: *Database, sql: []
         try json.writeString(w, known.sql);
         try w.writeAll(",\"message\":");
         try json.writeString(w, known.message);
-        try w.writeByte('}');
+        if (known.offset) |offset| try w.print(",\"offset\":{d}}}", .{offset}) else try w.writeAll(",\"offset\":null}");
     } else try w.writeAll("null");
     try w.writeByte('}');
 }
@@ -601,9 +620,9 @@ test "表の一覧と構造" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const w = &fixture.output.writer;
-    try writeTableList(w, fixture.db);
+    try writeTableList(arena, w, fixture.db);
     try testing.expectEqualStrings(
-        \\[{"name":"p","type":"table","columns":2,"withoutRowid":false},{"name":"c\"1","type":"table","columns":3,"withoutRowid":true},{"name":"v","type":"view","columns":2,"withoutRowid":false}]
+        \\[{"name":"p","type":"table","withoutRowid":false,"columns":["id","name"]},{"name":"c\"1","type":"table","withoutRowid":true,"columns":["a","b","pid"]},{"name":"v","type":"view","withoutRowid":false,"columns":["id","name"]}]
     , fixture.take());
     try writeStructure(arena, w, fixture.db, "c\"1");
     try testing.expectEqualStrings(
@@ -732,8 +751,13 @@ test "SQL を実行し、結果、変わった行数、エラーを書く" {
     const failure = parsed.value.object.get("error").?.object;
     try testing.expectEqualStrings("SELECT nope", failure.get("sql").?.string);
     try testing.expectEqualStrings("no such column: nope", failure.get("message").?.string);
+    try testing.expect(failure.get("offset").? == .null);
 
     try writeSql(arena, testing.io, w, fixture.db, "SELECT 1; DELETE FROM t", true);
     const read_only = fixture.take();
-    try testing.expect(std.mem.endsWith(u8, read_only, "\"error\":{\"sql\":\"DELETE FROM t\",\"message\":\"the server is read-only\"}}"));
+    try testing.expect(std.mem.endsWith(u8, read_only, "\"error\":{\"sql\":\"DELETE FROM t\",\"message\":\"the server is read-only\",\"offset\":null}}"));
+
+    // 位置は、送った SQL の先頭から数える
+    try writeSql(arena, testing.io, w, fixture.db, "SELECT 1;\n  SELECT * FORM t", false);
+    try testing.expect(std.mem.endsWith(u8, fixture.take(), "\"message\":\"near \\\"FORM\\\": syntax error\",\"offset\":21}}"));
 }

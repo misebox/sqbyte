@@ -264,15 +264,7 @@ pub fn applyAffinity(value: Value, affinity: Affinity, arena: Allocator) Allocat
             .int, .real => .{ .text = try toText(value, arena) },
             else => value,
         },
-        .numeric, .integer => switch (value) {
-            .text => |text| {
-                const parsed = parseNumberPrefix(text);
-                if (!parsed.is_complete) return value;
-                return preferInt(parsed.value);
-            },
-            .real => return preferInt(value),
-            else => return value,
-        },
+        .numeric, .integer => return numericAffinity(value),
         .real => switch (value) {
             .int => |int| return .{ .real = @floatFromInt(int) },
             .text => |text| {
@@ -289,6 +281,25 @@ pub fn applyNumericToText(value: Value) Value {
     if (value != .text) return value;
     const parsed = parseNumberPrefix(value.text);
     return if (parsed.is_complete) parsed.value else value;
+}
+
+/// NUMERIC / INTEGER の親和性。SQLite と同じく -0.0 は整数にせず実数のまま残す
+fn numericAffinity(value: Value) Value {
+    const number = switch (value) {
+        .text => |text| number: {
+            const parsed = parseNumberPrefix(text);
+            if (!parsed.is_complete) return value;
+            break :number parsed.value;
+        },
+        else => value,
+    };
+    if (number == .real and number.real == 0 and std.math.signbit(number.real)) return number;
+    return preferInt(number);
+}
+
+/// rowid や LIMIT のように整数が要る所の値。実数は -0.0 も整数にし、文字列は親和性と同じく数値にする
+pub fn mustBeInt(value: Value) Value {
+    return if (value == .real) preferInt(value) else numericAffinity(value);
 }
 
 fn preferInt(value: Value) Value {

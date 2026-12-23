@@ -760,7 +760,7 @@ pub const TableWriter = struct {
         var row: Row = .{ .rowid = -1, .values = values };
         self.fresh_rowid = null;
         defer self.fresh_rowid = null;
-        const numeric = try value_module.applyAffinity(requested, .integer, self.ctx.arena());
+        const numeric = value_module.mustBeInt(requested);
         if (numeric != .null and numeric != .int) return self.ctx.db.fail(error.Constraint, "datatype mismatch", .{});
         if (numeric == .int) row.rowid = numeric.int;
         try self.applyColumnTypes(values);
@@ -801,7 +801,7 @@ pub const TableWriter = struct {
         var row: Row = .{ .rowid = old.rowid, .values = values };
         const requested: ?Value = explicit_rowid orelse if (self.table.rowid_alias) |alias| values[alias] else null;
         if (requested) |value| {
-            const numeric = try value_module.applyAffinity(value, .integer, self.ctx.arena());
+            const numeric = value_module.mustBeInt(value);
             if (numeric != .int) return self.ctx.db.fail(error.Constraint, "datatype mismatch", .{});
             row.rowid = numeric.int;
             if (self.table.rowid_alias) |alias| values[alias] = numeric;

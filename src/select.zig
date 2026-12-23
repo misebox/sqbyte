@@ -919,7 +919,7 @@ pub const Query = struct {
     }
 
     fn evalLimit(self: *Query, expr: *const Expr) Error!i64 {
-        const value = try value_module.applyAffinity(try eval.eval(self.ctx, expr), .integer, self.ctx.arena());
+        const value = value_module.mustBeInt(try eval.eval(self.ctx, expr));
         return if (value == .int) value.int else self.ctx.db.fail(error.Sql, "datatype mismatch", .{});
     }
 

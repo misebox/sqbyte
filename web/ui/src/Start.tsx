@@ -1,27 +1,34 @@
 import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import { api, MissingDatabase } from "./api";
+import { api, handleSignedOut, MissingDatabase, session, usesPassword } from "./api";
 import { App } from "./App";
 import { Alert, Button, Spinner } from "./components/ui";
+import { SignIn } from "./SignIn";
 
 type State =
   | { kind: "checking" }
+  | { kind: "signedOut" }
   | { kind: "missing"; path: string; problem: string | null }
   | { kind: "cancelled" }
   | { kind: "open"; notice: string };
 
-/** Opens the app, or first asks whether to create the database file when it does not exist. */
+/**
+ * Opens the app. First asks for the password when sqbyte-web was started with --host,
+ * and whether to create the database file when it does not exist.
+ */
 export function Start() {
   const [state, setState] = createSignal<State>({ kind: "checking" });
   const [isCreating, setIsCreating] = createSignal(false);
   const [error, setError] = createSignal("");
 
   async function check() {
+    setState({ kind: "checking" });
     setError("");
     try {
       await api.info();
       setState({ kind: "open", notice: "" });
     } catch (reason) {
-      // Any other failure is shown by the app itself.
+      // Any other failure is shown by the app itself. When the session has ended, the page already asks for the password.
+      if (state().kind === "signedOut") return;
       if (reason instanceof MissingDatabase) setState({ kind: "missing", path: reason.path, problem: reason.problem });
       else setState({ kind: "open", notice: "" });
     }
@@ -40,8 +47,24 @@ export function Start() {
     }
   }
 
+  async function resume() {
+    try {
+      if (await session.resume()) void check();
+      else setState({ kind: "signedOut" });
+    } catch {
+      // The app shows the failure of its own requests.
+      setState({ kind: "open", notice: "" });
+    }
+  }
+
+  async function signOut() {
+    await session.signOut().catch(() => undefined);
+    setState({ kind: "signedOut" });
+  }
+
   onSettled(() => {
-    void check();
+    handleSignedOut(() => setState({ kind: "signedOut" }));
+    void (usesPassword ? resume() : check());
   });
 
   const missingState = () => {
@@ -110,7 +133,10 @@ export function Start() {
           </div>
         </main>
       </Match>
-      <Match when={openState()}>{(open) => <App notice={open().notice} />}</Match>
+      <Match when={state().kind === "signedOut"}>
+        <SignIn onSignedIn={() => void check()} />
+      </Match>
+      <Match when={openState()}>{(open) => <App notice={open().notice} onSignOut={usesPassword ? () => void signOut() : undefined} />}</Match>
     </Switch>
   );
 }

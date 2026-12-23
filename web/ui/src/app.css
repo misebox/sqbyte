@@ -55,6 +55,18 @@ body {
   gap: var(--so-space-2);
 }
 
+.sign-in {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-3);
+}
+
+.sign-in__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-1);
+}
+
 /* ---- Layout ---- */
 
 .app {

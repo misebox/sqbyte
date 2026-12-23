@@ -51,7 +51,9 @@ function prefersDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
-export function App() {
+/** notice is shown once when the app opens, or not at all when empty. */
+export function App(props: { notice: string }) {
+  const [openNotice, setOpenNotice] = createSignal(props.notice);
   const [info, setInfo] = createSignal<Load<DatabaseInfo>>({ status: "loading" });
   const [selection, setSelection] = createSignal<Selection>({ kind: "sql" });
   const [tab, setTab] = createSignal("rows");
@@ -318,6 +320,11 @@ export function App() {
         </LoadView>
       </nav>
       <main class="app__main">
+        <Show when={openNotice()}>
+          <Alert variant="info" class="app__notice" onDismiss={() => setOpenNotice("")}>
+            {openNotice()}
+          </Alert>
+        </Show>
         <Show when={notice()}>
           <Alert variant="danger" class="app__notice" onDismiss={() => setNotice("")}>
             {notice()}

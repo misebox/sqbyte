@@ -5,6 +5,7 @@ const api = @import("api.zig");
 const edit = @import("edit.zig");
 const erd = @import("erd.zig");
 const json = @import("json.zig");
+const start = @import("start.zig");
 const transfer = @import("transfer.zig");
 const watch = @import("watch.zig");
 const http = std.http;
@@ -23,9 +24,11 @@ const change_check_interval_ms = 250;
 pub const Server = struct {
     gpa: Allocator,
     io: Io,
-    db: *sqbyte.Database,
-    /// sqbyte の Database は 1 つのスレッドからしか使えない。fingerprint と version もこれで守る
+    /// ファイルがなく、作るかを画面で確かめている間は null。一度開いたら変わらない
+    db: ?*sqbyte.Database,
+    /// sqbyte の Database は 1 つのスレッドからしか使えない。db、fingerprint、version もこれで守る
     db_mutex: Io.Mutex = .init,
+    /// 絶対パス
     path: []const u8,
     wal_path: []const u8,
     file_name: []const u8,
@@ -69,10 +72,12 @@ pub const Server = struct {
         if (!std.mem.startsWith(u8, path, "/api/")) return respondText(request, .not_found, "Not found\n");
         // トークンは独自のヘッダーで受ける。別のサイトの fetch はヘッダーを付けると事前の確認が要り、このサーバーはそれに応じない
         if (!self.hasToken(headerValue(request, token_header) orelse "")) return respondError(request, .forbidden, "missing or wrong token");
+        if (std.mem.eql(u8, path, "/api/create")) return self.handleCreate(request);
+        const db = try self.openedDatabase() orelse return self.respondMissing(request, arena);
 
         var body: Writer.Allocating = .init(arena);
         var rejection: edit.Rejection = .{};
-        const result = self.route(arena, request, path, query, &body.writer, &rejection);
+        const result = self.route(arena, request, db, path, query, &body.writer, &rejection);
         const content_type = result catch |err| switch (err) {
             error.NotFound => return respondError(request, .not_found, "no such table"),
             error.BadRequest => return respondError(request, .bad_request, rejection.message),
@@ -80,15 +85,62 @@ pub const Server = struct {
             error.ReadOnly => return respondError(request, .forbidden, "the server is read-only"),
             error.MethodNotAllowed => return respondError(request, .method_not_allowed, "method not allowed"),
             error.OutOfMemory, error.WriteFailed, error.ReadFailed, error.HttpExpectationFailed, error.Canceled => |known| return known,
-            else => |known| return respondError(request, .bad_request, self.db.errorMessage(known)),
+            else => |known| return respondError(request, .bad_request, db.errorMessage(known)),
         };
         var headers = common_headers ++ [_]http.Header{.{ .name = "content-type", .value = "" }};
         headers[headers.len - 1].value = content_type;
         return request.respond(body.written(), .{ .extra_headers = &headers });
     }
 
+    /// POST /api/create。DB がまだないときだけ、ファイルを作って開く
+    fn handleCreate(self: *Server, request: *http.Server.Request) !void {
+        if (request.head.method != .POST) return respondError(request, .method_not_allowed, "method not allowed");
+        const created = self.createDatabase() catch |err| switch (err) {
+            error.AlreadyOpen => return respondError(request, .conflict, "the database is already open"),
+            error.ReadOnly => return respondError(request, .forbidden, "the server is read-only"),
+            error.OutOfMemory, error.Canceled => |known| return known,
+            else => return respondError(request, .bad_request, start.createErrorMessage(err)),
+        };
+        const body = switch (created) {
+            .created => "{\"opened\":\"created\"}",
+            .existed => "{\"opened\":\"existed\"}",
+        };
+        return request.respond(body, .{ .extra_headers = &(common_headers ++ json_headers) });
+    }
+
+    /// DB がまだないことを、ファイルの絶対パスと、作れないならその理由を付けて返す
+    fn respondMissing(self: *Server, request: *http.Server.Request, arena: Allocator) !void {
+        var body: Writer.Allocating = .init(arena);
+        const w = &body.writer;
+        try w.writeAll("{\"error\":\"no database yet\",\"missing\":{\"path\":");
+        try json.writeString(w, self.path);
+        try w.writeAll(",\"problem\":");
+        if (start.directoryProblem(self.io, self.path)) |problem| try json.writeString(w, problem) else try w.writeAll("null");
+        try w.writeAll("}}");
+        return request.respond(body.written(), .{ .status = .conflict, .extra_headers = &(common_headers ++ json_headers) });
+    }
+
+    /// 開いている DB。まだなければ null
+    fn openedDatabase(self: *Server) !?*sqbyte.Database {
+        try self.lockDatabase();
+        defer self.db_mutex.unlock(self.io);
+        return self.db;
+    }
+
+    /// DB がまだなければ、path にファイルを作って開く。開いた DB は閉じずに使い続ける
+    pub fn createDatabase(self: *Server) !start.Created {
+        try self.lockDatabase();
+        defer self.db_mutex.unlock(self.io);
+        if (self.db != null) return error.AlreadyOpen;
+        if (self.is_read_only) return error.ReadOnly;
+        const db, const created = try start.create(self.gpa, self.io, self.path);
+        self.db = db;
+        self.fingerprint = watch.read(self.io, self.path, self.wal_path);
+        return created;
+    }
+
     /// 応答の本文を w に書き、その content-type を返す
-    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, path: []const u8, query: []const u8, w: *Writer, rejection: *edit.Rejection) ![]const u8 {
+    fn route(self: *Server, arena: Allocator, request: *http.Server.Request, db: *sqbyte.Database, path: []const u8, query: []const u8, w: *Writer, rejection: *edit.Rejection) ![]const u8 {
         const method = request.head.method;
         if (std.mem.eql(u8, path, "/api/sql")) {
             if (method != .POST) return error.MethodNotAllowed;
@@ -98,7 +150,7 @@ pub const Server = struct {
             self.checkChanges();
             // 読むだけの文でも、終わってからのファイルの状態を自分の変更として受け入れる。ほかのプロセスの変更は、直前の checkChanges で数えてある
             defer self.acceptOwnChanges();
-            try api.writeSql(arena, self.io, w, self.db, sql, self.is_read_only);
+            try api.writeSql(arena, self.io, w, db, sql, self.is_read_only);
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/edit")) {
@@ -108,7 +160,7 @@ pub const Server = struct {
             defer self.db_mutex.unlock(self.io);
             self.checkChanges();
             defer self.acceptOwnChanges();
-            try edit.writeEdit(arena, w, self.db, body, self.is_read_only, rejection);
+            try edit.writeEdit(arena, w, db, body, self.is_read_only, rejection);
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/import")) {
@@ -127,7 +179,7 @@ pub const Server = struct {
             defer self.db_mutex.unlock(self.io);
             self.checkChanges();
             defer self.acceptOwnChanges();
-            try transfer.writeImport(arena, w, self.db, options, body, rejection);
+            try transfer.writeImport(arena, w, db, options, body, rejection);
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/export")) {
@@ -139,7 +191,7 @@ pub const Server = struct {
             };
             try self.lockDatabase();
             defer self.db_mutex.unlock(self.io);
-            try transfer.writeExport(arena, w, self.db, format, source, rejection);
+            try transfer.writeExport(arena, w, db, format, source, rejection);
             return switch (format) {
                 .csv => "text/csv; charset=utf-8",
                 .json => json_type,
@@ -159,23 +211,23 @@ pub const Server = struct {
             try w.writeAll("{\"file\":");
             try json.writeString(w, self.file_name);
             try w.print(",\"readOnly\":{},\"version\":{d},\"tables\":", .{ self.is_read_only, self.version });
-            try api.writeTableList(arena, w, self.db);
+            try api.writeTableList(arena, w, db);
             try w.writeByte('}');
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/download")) {
             // 読み取りのトランザクションの中で全てのページを読むので、ほかのプロセスが書いている途中の状態は入らない
-            const bytes = try self.db.serialize(arena);
+            const bytes = try db.serialize(arena);
             try w.writeAll(bytes);
             return bytes_type;
         }
         if (std.mem.eql(u8, path, "/api/erd")) {
-            try erd.writeErd(arena, w, self.db);
+            try erd.writeErd(arena, w, db);
             return json_type;
         }
         const table = try queryParameter(arena, query, "table") orelse return error.BadRequest;
         if (std.mem.eql(u8, path, "/api/structure")) {
-            try api.writeStructure(arena, w, self.db, table);
+            try api.writeStructure(arena, w, db, table);
             return json_type;
         }
         const view: api.View = .{
@@ -184,17 +236,17 @@ pub const Server = struct {
             .filter = try queryParameter(arena, query, "where"),
         };
         if (std.mem.eql(u8, path, "/api/open")) {
-            try api.writeOpen(arena, w, self.db, table, view);
+            try api.writeOpen(arena, w, db, table, view);
             return json_type;
         }
         const key = try queryParameter(arena, query, "key") orelse return error.BadRequest;
         if (std.mem.eql(u8, path, "/api/block")) {
-            try api.writeBlock(arena, w, self.db, table, key, view);
+            try api.writeBlock(arena, w, db, table, key, view);
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/bytes")) {
             const column = try queryParameter(arena, query, "column") orelse return error.BadRequest;
-            try api.writeValueBytes(arena, w, self.db, table, key, column);
+            try api.writeValueBytes(arena, w, db, table, key, column);
             return bytes_type;
         }
         return error.NotFound;
@@ -363,11 +415,49 @@ test "query の値を戻す" {
     try testing.expectEqual(null, try queryParameter(arena, "tables=1", "table"));
 }
 
+test "DB がない間は作れる。作ったら開き、2 度目は作り直さない" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    const io = testing.io;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try directory.dir.realPath(io, &buffer)];
+    const path = try std.fs.path.join(testing.allocator, &.{ base, "new.db" });
+    defer testing.allocator.free(path);
+    const wal_path = try std.mem.concat(testing.allocator, u8, &.{ path, "-wal" });
+    defer testing.allocator.free(wal_path);
+    var server: Server = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .db = try start.open(testing.allocator, io, path, false),
+        .path = path,
+        .wal_path = wal_path,
+        .file_name = "new.db",
+        .token = try makeToken(io),
+        .port = 8080,
+        .is_read_only = false,
+        .page = "",
+    };
+    try testing.expectEqual(null, try server.openedDatabase());
+    try testing.expectError(error.FileNotFound, directory.dir.access(io, "new.db", .{}));
+
+    try testing.expectEqual(.created, try server.createDatabase());
+    const db = (try server.openedDatabase()).?;
+    defer db.close();
+    try db.exec("CREATE TABLE t(x)");
+    try testing.expectError(error.AlreadyOpen, server.createDatabase());
+    try testing.expect(db == (try server.openedDatabase()).?);
+    const statement = try db.prepare("SELECT count(*) FROM sqlite_schema");
+    defer statement.deinit();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(sqbyte.Value{ .int = 1 }, statement.column(0));
+}
+
 test {
     _ = api;
     _ = edit;
     _ = erd;
     _ = json;
+    _ = start;
     _ = transfer;
     _ = watch;
 }

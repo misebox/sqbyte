@@ -3,12 +3,14 @@ const sqbyte = @import("sqbyte");
 const page = @import("page");
 const Server = @import("server.zig").Server;
 const makeToken = @import("server.zig").makeToken;
+const start = @import("start.zig");
 const watch = @import("watch.zig");
 const Io = std.Io;
 
 const usage =
     \\usage: sqbyte-web FILE [--port N] [--read-only]
     \\Serves FILE to a browser on 127.0.0.1. The default port is 8080; 0 picks a free port.
+    \\If FILE does not exist, the page asks whether to create it.
     \\
 ;
 
@@ -63,11 +65,18 @@ fn run(init: std.process.Init) !u8 {
         print(io, usage, .{});
         return 2;
     };
-    const db = sqbyte.Database.open(init.gpa, options.path, .{ .create = false }) catch |err| {
-        print(io, "sqbyte-web: cannot open {s}: {s}\n", .{ options.path, @errorName(err) });
-        return 1;
+    const arena = init.arena.allocator();
+    const path = try std.fs.path.resolveAlloc(arena, &.{ try std.process.currentPathAlloc(io, arena), options.path });
+    const db = start.open(init.gpa, io, path, options.is_read_only) catch |err| switch (err) {
+        error.MissingFile => {
+            print(io, "sqbyte-web: {s} does not exist. It cannot be created with --read-only.\n", .{path});
+            return 1;
+        },
+        else => {
+            print(io, "sqbyte-web: cannot open {s}: {s}\n", .{ path, @errorName(err) });
+            return 1;
+        },
     };
-    defer db.close();
 
     const address = try Io.net.IpAddress.parseIp4("127.0.0.1", options.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
@@ -76,15 +85,17 @@ fn run(init: std.process.Init) !u8 {
         .gpa = init.gpa,
         .io = io,
         .db = db,
-        .path = options.path,
-        .wal_path = try std.mem.concat(init.arena.allocator(), u8, &.{ options.path, "-wal" }),
-        .file_name = std.fs.path.basename(options.path),
+        .path = path,
+        .wal_path = try std.mem.concat(arena, u8, &.{ path, "-wal" }),
+        .file_name = std.fs.path.basename(path),
         .token = try makeToken(io),
         .port = listener.socket.address.getPort(),
         .is_read_only = options.is_read_only,
         .page = page.html,
     };
+    defer if (server.db) |opened| opened.close();
     server.fingerprint = watch.read(io, server.path, server.wal_path);
+    if (db == null) print(io, "sqbyte-web: {s} does not exist. Open the URL to create it.\n", .{path});
     var buffer: [256]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &buffer);
     try stdout.interface.print("sqbyte-web{s}: http://127.0.0.1:{d}/?token={s}\n", .{ if (options.is_read_only) " (read-only)" else "", server.port, &server.token });

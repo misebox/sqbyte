@@ -94,14 +94,15 @@ function CellEditor(props: {
     <div class="cell-editor">
       <input
         class="cell-editor__input"
-        ref={(input) =>
+        ref={(input) => {
+          // value is set once here: bound as a prop, it is set again whenever the placeholder changes, which drops what was typed
+          input.value = props.initial;
           queueMicrotask(() => {
             input.focus();
             if (props.selectAll) input.select();
             else input.setSelectionRange(input.value.length, input.value.length);
-          })
-        }
-        value={props.initial}
+          });
+        }}
         placeholder={touched() ? "empty string" : props.placeholder}
         spellcheck={false}
         onInput={() => setTouched(true)}

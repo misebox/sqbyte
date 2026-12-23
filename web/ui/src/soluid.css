@@ -1,0 +1,893 @@
+/* core/soluid.css */
+/* ============================================
+   soluid design tokens
+
+   Color system:
+   - Each semantic color (primary/neutral/danger/success/warning/info)
+     is defined by a single --*-base value.
+   - hover/active/subtle/subtle-fg/border/fg are derived via color-mix()
+     against --so-text and --so-bg, so dark mode "just works" by
+     swapping --so-bg and --so-text.
+   - The ones that move toward --so-text, and the borders, mix in oklab:
+     oklch interpolates the hue as well, and takes the short way round the
+     wheel, which turns the orange of warning into a red, or, against the
+     blue dark background, into a pink.
+   - To customize: override any --*-base in your own CSS, or set them
+     via soluid.config.json `colors` field.
+   ============================================ */
+
+/* --- Density: normal (default) --- */
+
+:root,
+[data-density="normal"] {
+  --so-space-1: 4px;
+  --so-space-2: 8px;
+  --so-space-3: 12px;
+  --so-space-4: 16px;
+  --so-space-5: 24px;
+  --so-space-6: 32px;
+
+  --so-control-height-sm: 28px;
+  --so-control-height-md: 36px;
+  --so-control-height-lg: 44px;
+
+  --so-font-size-xs: 10px;
+  --so-font-size-sm: 12px;
+  --so-font-size-md: 14px;
+  --so-font-size-lg: 16px;
+  --so-font-size-xl: 20px;
+  --so-font-size-2xl: 26px;
+  --so-font-size-3xl: 34px;
+
+  --so-line-height: 1.5;
+  --so-line-height-tight: 1.25;
+  --so-radius: 6px;
+  --so-disabled-opacity: 0.5;
+
+  --so-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.1), 0 4px 16px rgba(0, 0, 0, 0.06);
+  --so-shadow-md: 0 4px 16px rgba(0, 0, 0, 0.12);
+  --so-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.2);
+}
+
+/* --- Density: dense --- */
+
+[data-density="dense"] {
+  --so-space-1: 2px;
+  --so-space-2: 4px;
+  --so-space-3: 8px;
+  --so-space-4: 12px;
+  --so-space-5: 16px;
+  --so-space-6: 24px;
+
+  --so-control-height-sm: 24px;
+  --so-control-height-md: 28px;
+  --so-control-height-lg: 36px;
+
+  --so-font-size-xs: 10px;
+  --so-font-size-sm: 11px;
+  --so-font-size-md: 12px;
+  --so-font-size-lg: 14px;
+  --so-font-size-xl: 17px;
+  --so-font-size-2xl: 22px;
+  --so-font-size-3xl: 28px;
+
+  --so-radius: 4px;
+}
+
+/* --- Global tokens (light) --- */
+
+:root {
+  --so-bg: #ffffff;
+  --so-bg-subtle: #f8f9fa;
+  --so-text: #111827;
+  --so-text-muted: #6b7280;
+  --so-border: #e5e7eb;
+  /* The edge of a control, not of a surface: WCAG 1.4.11 wants 3:1 against
+     the background for the boundary that tells a control apart. */
+  --so-border-control: #8a919b;
+
+  /* One step per layer, so a host can move the whole library at once. */
+  --so-z-overlay: 1000;
+  --so-z-toast: 1100;
+
+  /* Semantic color bases. Override these to recolor the entire system.
+     Chosen so each one clears 4.5:1 both as text on its own subtle tint and
+     under white text on the solid fill. */
+  --so-color-primary-base: #1961d2;
+  --so-color-neutral-base: #616875;
+  --so-color-danger-base: #cc1926;
+  --so-color-success-base: #00790a;
+  --so-color-warning-base: #a25100;
+  --so-color-info-base: #00708d;
+
+  --so-ring: var(--so-color-primary-base);
+}
+
+/* --- Global tokens (dark) ---
+   Swaps bg/text/border; the color bases are overridden further down.
+   Derived shades auto-adapt because they mix against --so-bg and --so-text. */
+
+[data-theme="dark"] {
+  --so-bg: #0f172a;
+  --so-bg-subtle: #1e293b;
+  --so-text: #f1f5f9;
+  --so-text-muted: #94a3b8;
+  --so-border: #334155;
+  --so-border-control: #64748b;
+
+  /* Black shadows are invisible on a dark ground; these are deeper. */
+  --so-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.4);
+  --so-shadow-md: 0 4px 16px rgba(0, 0, 0, 0.6);
+  --so-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.7);
+}
+
+/* --- Derived semantic colors ---
+   Defined once at :root scope; they reference --so-bg / --so-text which
+   change per theme, so the derived values follow automatically. */
+
+:root {
+  /* primary */
+  --so-color-primary-fg: #ffffff;
+  --so-color-primary-hover: color-mix(in oklab, var(--so-color-primary-base), var(--so-text) 14%);
+  --so-color-primary-active: color-mix(in oklab, var(--so-color-primary-base), var(--so-text) 26%);
+  --so-color-primary-subtle: color-mix(in oklch, var(--so-color-primary-base) 14%, var(--so-bg));
+  --so-color-primary-subtle-fg: color-mix(in oklab, var(--so-color-primary-base), var(--so-text) 35%);
+  --so-color-primary-border: color-mix(in oklab, var(--so-color-primary-base) 50%, var(--so-bg));
+
+  /* neutral */
+  --so-color-neutral-fg: #ffffff;
+  --so-color-neutral-hover: color-mix(in oklab, var(--so-color-neutral-base), var(--so-text) 14%);
+  --so-color-neutral-active: color-mix(in oklab, var(--so-color-neutral-base), var(--so-text) 26%);
+  --so-color-neutral-subtle: color-mix(in oklch, var(--so-color-neutral-base) 10%, var(--so-bg));
+  --so-color-neutral-subtle-fg: color-mix(in oklab, var(--so-color-neutral-base), var(--so-text) 40%);
+  --so-color-neutral-border: color-mix(in oklab, var(--so-color-neutral-base) 35%, var(--so-bg));
+
+  /* danger */
+  --so-color-danger-fg: #ffffff;
+  --so-color-danger-hover: color-mix(in oklab, var(--so-color-danger-base), var(--so-text) 14%);
+  --so-color-danger-active: color-mix(in oklab, var(--so-color-danger-base), var(--so-text) 26%);
+  --so-color-danger-subtle: color-mix(in oklch, var(--so-color-danger-base) 14%, var(--so-bg));
+  --so-color-danger-subtle-fg: color-mix(in oklab, var(--so-color-danger-base), var(--so-text) 35%);
+  --so-color-danger-border: color-mix(in oklab, var(--so-color-danger-base) 50%, var(--so-bg));
+
+  /* success */
+  --so-color-success-fg: #ffffff;
+  --so-color-success-hover: color-mix(in oklab, var(--so-color-success-base), var(--so-text) 14%);
+  --so-color-success-active: color-mix(in oklab, var(--so-color-success-base), var(--so-text) 26%);
+  --so-color-success-subtle: color-mix(in oklch, var(--so-color-success-base) 14%, var(--so-bg));
+  --so-color-success-subtle-fg: color-mix(in oklab, var(--so-color-success-base), var(--so-text) 35%);
+  --so-color-success-border: color-mix(in oklab, var(--so-color-success-base) 50%, var(--so-bg));
+
+  /* warning */
+  --so-color-warning-fg: #ffffff;
+  --so-color-warning-hover: color-mix(in oklab, var(--so-color-warning-base), var(--so-text) 14%);
+  --so-color-warning-active: color-mix(in oklab, var(--so-color-warning-base), var(--so-text) 26%);
+  --so-color-warning-subtle: color-mix(in oklch, var(--so-color-warning-base) 14%, var(--so-bg));
+  --so-color-warning-subtle-fg: color-mix(in oklab, var(--so-color-warning-base), var(--so-text) 35%);
+  --so-color-warning-border: color-mix(in oklab, var(--so-color-warning-base) 50%, var(--so-bg));
+
+  /* info */
+  --so-color-info-fg: #ffffff;
+  --so-color-info-hover: color-mix(in oklab, var(--so-color-info-base), var(--so-text) 14%);
+  --so-color-info-active: color-mix(in oklab, var(--so-color-info-base), var(--so-text) 26%);
+  --so-color-info-subtle: color-mix(in oklch, var(--so-color-info-base) 14%, var(--so-bg));
+  --so-color-info-subtle-fg: color-mix(in oklab, var(--so-color-info-base), var(--so-text) 35%);
+  --so-color-info-border: color-mix(in oklab, var(--so-color-info-base) 50%, var(--so-bg));
+}
+
+/* --- Color bases (dark) ---
+   A single base cannot clear 4.5:1 in both themes: reading as text on white
+   needs it darker than reading as text on #0f172a allows. Dark therefore gets
+   its own, lighter set, and the solid fills carry dark text instead of white.
+   Declared after the block above so these win at equal specificity. */
+
+[data-theme="dark"] {
+  --so-color-primary-base: #468eff;
+  --so-color-neutral-base: #888f9e;
+  --so-color-danger-base: #ff5451;
+  --so-color-success-base: #00a741;
+  --so-color-warning-base: #d07c00;
+  --so-color-info-base: #009ebc;
+
+  --so-color-primary-fg: var(--so-bg);
+  --so-color-neutral-fg: var(--so-bg);
+  --so-color-danger-fg: var(--so-bg);
+  --so-color-success-fg: var(--so-bg);
+  --so-color-warning-fg: var(--so-bg);
+  --so-color-info-fg: var(--so-bg);
+}
+
+/* --- Box-sizing reset --- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* --- Root container --- */
+
+body {
+  background-color: var(--so-bg);
+  color: var(--so-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: var(--so-line-height);
+}
+
+/* --- Focus ring --- */
+
+:focus-visible {
+  outline: 2px solid var(--so-ring);
+  outline-offset: 2px;
+}
+
+/* --- Reduced motion --- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Windows High Contrast drops backgrounds and shadows; the states drawn with
+   them alone get a system colour or a border instead. */
+@media (forced-colors: active) {
+  .so-radio-button__input:checked + .so-radio-button__indicator .so-radio-button__dot,
+  .so-switch__track[aria-checked="true"],
+  .so-progress__bar,
+  .so-carousel__dot--active::before,
+  .so-segmented__item--active,
+  .so-calendar__day--selected {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .so-switch__track,
+  .so-switch__thumb,
+  .so-carousel__dot::before,
+  .so-progress,
+  .so-tooltip,
+  .so-slider__input::-webkit-slider-runnable-track,
+  .so-slider__input::-moz-range-track {
+    border: 1px solid CanvasText;
+  }
+
+  .so-divider,
+  .so-menu-separator {
+    height: 0;
+    border-top: 1px solid CanvasText;
+  }
+}
+
+/* iOS Safari zooms into a field whose text is under 16px; on touch screens
+   the text inputs use at least that. */
+@media (pointer: coarse) {
+  .so-text-field__input,
+  .so-textarea__input,
+  .so-select__input,
+  .so-combobox__input,
+  .so-number-input__input,
+  .so-pin-input__box,
+  .so-color-picker__hex-input {
+    font-size: max(16px, 1em);
+  }
+}
+
+
+/* Alert.css */
+.so-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--so-space-3);
+  padding: var(--so-space-3) var(--so-space-4);
+  border: 1px solid transparent;
+  border-radius: var(--so-radius);
+  font-size: var(--so-font-size-md);
+  line-height: var(--so-line-height);
+}
+
+.so-alert__content {
+  flex: 1;
+}
+
+.so-alert__dismiss {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: var(--so-radius);
+  opacity: 0.7;
+  color: inherit;
+}
+
+.so-alert__dismiss:hover {
+  opacity: 1;
+}
+
+.so-alert__dismiss:focus-visible {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+}
+
+/* --- Variants --- */
+
+.so-alert--info {
+  background-color: var(--so-color-info-subtle);
+  color: var(--so-color-info-subtle-fg);
+  border-color: var(--so-color-info-border);
+}
+
+.so-alert--success {
+  background-color: var(--so-color-success-subtle);
+  color: var(--so-color-success-subtle-fg);
+  border-color: var(--so-color-success-border);
+}
+
+.so-alert--warning {
+  background-color: var(--so-color-warning-subtle);
+  color: var(--so-color-warning-subtle-fg);
+  border-color: var(--so-color-warning-border);
+}
+
+.so-alert--danger {
+  background-color: var(--so-color-danger-subtle);
+  color: var(--so-color-danger-subtle-fg);
+  border-color: var(--so-color-danger-border);
+}
+
+
+/* Badge.css */
+.so-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--so-radius);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* --- Sizes --- */
+
+.so-badge--sm {
+  padding: var(--so-space-1) var(--so-space-2);
+  font-size: var(--so-font-size-sm);
+}
+
+.so-badge--md {
+  padding: var(--so-space-1) var(--so-space-3);
+  font-size: var(--so-font-size-md);
+}
+
+/* --- Variants (subtle backgrounds) --- */
+
+.so-badge--primary {
+  background-color: var(--so-color-primary-subtle);
+  color: var(--so-color-primary-subtle-fg);
+}
+
+.so-badge--neutral {
+  background-color: var(--so-color-neutral-subtle);
+  color: var(--so-color-neutral-subtle-fg);
+}
+
+.so-badge--danger {
+  background-color: var(--so-color-danger-subtle);
+  color: var(--so-color-danger-subtle-fg);
+}
+
+.so-badge--success {
+  background-color: var(--so-color-success-subtle);
+  color: var(--so-color-success-subtle-fg);
+}
+
+.so-badge--warning {
+  background-color: var(--so-color-warning-subtle);
+  color: var(--so-color-warning-subtle-fg);
+}
+
+.so-badge--info {
+  background-color: var(--so-color-info-subtle);
+  color: var(--so-color-info-subtle-fg);
+}
+
+/* --- Solid fill --- */
+
+.so-badge--solid.so-badge--primary {
+  background-color: var(--so-color-primary-base);
+  color: var(--so-color-primary-fg);
+}
+
+.so-badge--solid.so-badge--neutral {
+  background-color: var(--so-color-neutral-base);
+  color: var(--so-color-neutral-fg);
+}
+
+.so-badge--solid.so-badge--danger {
+  background-color: var(--so-color-danger-base);
+  color: var(--so-color-danger-fg);
+}
+
+.so-badge--solid.so-badge--success {
+  background-color: var(--so-color-success-base);
+  color: var(--so-color-success-fg);
+}
+
+.so-badge--solid.so-badge--warning {
+  background-color: var(--so-color-warning-base);
+  color: var(--so-color-warning-fg);
+}
+
+.so-badge--solid.so-badge--info {
+  background-color: var(--so-color-info-base);
+  color: var(--so-color-info-fg);
+}
+
+
+/* Button.css */
+.so-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--so-space-2);
+  border: 1px solid transparent;
+  border-radius: var(--so-radius);
+  font-family: inherit;
+  font-weight: 500;
+  line-height: var(--so-line-height);
+  cursor: pointer;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.so-button:disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+/* --- Sizes --- */
+
+.so-button--sm {
+  height: var(--so-control-height-sm);
+  padding: 0 var(--so-space-3);
+  font-size: var(--so-font-size-sm);
+}
+
+.so-button--md {
+  height: var(--so-control-height-md);
+  padding: 0 var(--so-space-4);
+  font-size: var(--so-font-size-md);
+}
+
+.so-button--lg {
+  height: var(--so-control-height-lg);
+  padding: 0 var(--so-space-5);
+  font-size: var(--so-font-size-lg);
+}
+
+/* --- Variants --- */
+
+.so-button--primary {
+  background-color: var(--so-color-primary-base);
+  color: var(--so-color-primary-fg);
+}
+.so-button--primary:hover:not(:disabled) {
+  background-color: var(--so-color-primary-hover);
+}
+.so-button--primary:active:not(:disabled) {
+  background-color: var(--so-color-primary-active);
+}
+
+.so-button--neutral {
+  background-color: transparent;
+  color: var(--so-text);
+  border-color: var(--so-color-neutral-border);
+}
+.so-button--neutral:hover:not(:disabled) {
+  background-color: var(--so-color-neutral-subtle);
+}
+.so-button--neutral:active:not(:disabled) {
+  background-color: var(--so-color-neutral-border);
+}
+
+.so-button--danger {
+  background-color: var(--so-color-danger-base);
+  color: var(--so-color-danger-fg);
+}
+.so-button--danger:hover:not(:disabled) {
+  background-color: var(--so-color-danger-hover);
+}
+.so-button--danger:active:not(:disabled) {
+  background-color: var(--so-color-danger-active);
+}
+
+.so-button--ghost {
+  background-color: transparent;
+  color: var(--so-text);
+}
+.so-button--ghost:hover:not(:disabled) {
+  background-color: var(--so-color-neutral-subtle);
+}
+.so-button--ghost:active:not(:disabled) {
+  background-color: var(--so-color-neutral-border);
+}
+
+/* --- Loading --- */
+
+.so-button--loading {
+  position: relative;
+  color: transparent;
+  pointer-events: none;
+}
+
+.so-button__spinner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.so-button__spinner::after {
+  content: "";
+  width: 1em;
+  height: 1em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: so-button-spin 0.6s linear infinite;
+}
+
+@keyframes so-button-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .so-button__spinner::after {
+    animation: none;
+  }
+}
+
+.so-button--loading.so-button--primary .so-button__spinner,
+.so-button--loading.so-button--danger .so-button__spinner {
+  color: var(--so-color-primary-fg);
+}
+
+.so-button--loading.so-button--neutral .so-button__spinner,
+.so-button--loading.so-button--ghost .so-button__spinner {
+  color: var(--so-text);
+}
+
+/* --- Icon slots --- */
+
+.so-button__icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+
+/* Kbd.css */
+.so-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.6em;
+  border: 1px solid var(--so-border);
+  border-bottom-width: 2px;
+  border-radius: var(--so-radius);
+  background-color: var(--so-bg-subtle);
+  color: var(--so-text);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* --- Sizes --- */
+
+.so-kbd--sm {
+  padding: 2px var(--so-space-1);
+  font-size: var(--so-font-size-xs);
+}
+
+.so-kbd--md {
+  padding: var(--so-space-1) var(--so-space-2);
+  font-size: var(--so-font-size-sm);
+}
+
+
+/* Spinner.css */
+.so-spinner {
+  display: inline-block;
+  border-style: solid;
+  border-radius: 50%;
+  border-right-color: transparent;
+  animation: so-spinner-spin 0.6s linear infinite;
+}
+
+/* --- Sizes --- */
+
+.so-spinner--sm {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+
+.so-spinner--md {
+  width: 24px;
+  height: 24px;
+  border-width: 2px;
+}
+
+.so-spinner--lg {
+  width: 36px;
+  height: 36px;
+  border-width: 3px;
+}
+
+/* --- Variants --- */
+
+.so-spinner--primary {
+  border-color: var(--so-color-primary-base);
+  border-right-color: transparent;
+}
+
+.so-spinner--neutral {
+  border-color: var(--so-color-neutral-base);
+  border-right-color: transparent;
+}
+
+.so-spinner--danger {
+  border-color: var(--so-color-danger-base);
+  border-right-color: transparent;
+}
+
+.so-spinner--success {
+  border-color: var(--so-color-success-base);
+  border-right-color: transparent;
+}
+
+.so-spinner--warning {
+  border-color: var(--so-color-warning-base);
+  border-right-color: transparent;
+}
+
+.so-spinner--info {
+  border-color: var(--so-color-info-base);
+  border-right-color: transparent;
+}
+
+@keyframes so-spinner-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .so-spinner {
+    animation: none;
+  }
+}
+
+
+/* Table.css */
+.so-table-wrapper {
+  overflow-x: auto;
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+}
+
+.so-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--so-font-size-md);
+  color: var(--so-text);
+}
+
+.so-table__row--header {
+  background-color: var(--so-bg-subtle);
+}
+
+.so-table__header {
+  font-weight: 600;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.so-table__cell {
+  padding: var(--so-space-3) var(--so-space-4);
+  border-bottom: 1px solid var(--so-border);
+}
+
+.so-table__cell--start {
+  text-align: start;
+}
+
+.so-table__cell--center {
+  text-align: center;
+}
+
+.so-table__cell--end {
+  text-align: end;
+}
+
+.so-table__cell--nowrap {
+  white-space: nowrap;
+}
+
+.so-table__cell--checkbox {
+  width: 40px;
+  text-align: center;
+}
+
+.so-table__cell--checkbox input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--so-color-primary-base);
+  cursor: pointer;
+}
+
+.so-table__row:last-child .so-table__cell {
+  border-bottom: none;
+}
+
+.so-table__row--selected {
+  background-color: var(--so-color-primary-subtle);
+}
+
+.so-table__row:hover:not(.so-table__row--header) {
+  background-color: var(--so-bg-subtle);
+}
+
+.so-table__row--selected:hover {
+  background-color: var(--so-color-primary-subtle);
+}
+
+/* --- Sticky column --- */
+
+/* Pinned to the end edge of the scrolling wrapper. It needs a fill of its own to
+   cover what scrolls under it, and the fills below follow the row states above. */
+.so-table__cell--sticky-end {
+  position: sticky;
+  inset-inline-end: 0;
+  background-color: var(--so-bg);
+  box-shadow: inset 1px 0 0 var(--so-border);
+}
+
+.so-table__row--header .so-table__cell--sticky-end {
+  background-color: var(--so-bg-subtle);
+}
+
+.so-table__row--selected .so-table__cell--sticky-end {
+  background-color: var(--so-color-primary-subtle);
+}
+
+.so-table__row:hover:not(.so-table__row--header) .so-table__cell--sticky-end {
+  background-color: var(--so-bg-subtle);
+}
+
+/* --- Sort --- */
+
+.so-table__sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--so-space-1);
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  cursor: pointer;
+}
+
+.so-table__sort-button:focus-visible {
+  outline: 2px solid var(--so-ring);
+  outline-offset: 2px;
+}
+
+.so-table__sort-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: var(--so-space-1);
+}
+
+.so-table__sort-icon::after {
+  content: "\2195"; /* up-down arrow */
+  font-size: 1em;
+  opacity: 0.35;
+}
+
+.so-table__sort-icon--asc::after {
+  content: "\25B2"; /* triangle up */
+  font-size: 0.7em;
+  opacity: 1;
+}
+
+.so-table__sort-icon--desc::after {
+  content: "\25BC"; /* triangle down */
+  font-size: 0.7em;
+  opacity: 1;
+}
+
+
+/* Tabs.css */
+.so-tabs {
+  display: flex;
+  flex-direction: column;
+}
+
+.so-tab-list {
+  display: flex;
+  /* A shadow rather than a border: the tabs paint over it without reaching
+     outside the box, which would give the scroll area a 1px vertical scrollbar. */
+  box-shadow: inset 0 -1px 0 var(--so-border);
+  gap: 0;
+  /* More tabs than fit scroll rather than vanish off the edge. */
+  overflow-x: auto;
+}
+
+.so-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--so-space-2) var(--so-space-4);
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  font: inherit;
+  font-size: var(--so-font-size-md);
+  font-weight: 500;
+  color: var(--so-text-muted);
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s;
+  white-space: nowrap;
+}
+
+.so-tab:hover:not(:disabled) {
+  color: var(--so-text);
+}
+
+.so-tab:focus-visible {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+}
+
+.so-tab--active,
+.so-tab--active:hover:not(:disabled) {
+  color: var(--so-color-primary-base);
+  border-bottom-color: var(--so-color-primary-base);
+}
+
+.so-tab:disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+.so-tab-panel {
+  padding: var(--so-space-4) 0;
+  color: var(--so-text);
+}
+

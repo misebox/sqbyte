@@ -1,0 +1,14 @@
+{
+  "componentsVersion": "0.4.0",
+  "componentDir": "src/components/ui",
+  "cssPath": "src/soluid.css",
+  "components": [
+    "Alert",
+    "Badge",
+    "Button",
+    "Kbd",
+    "Spinner",
+    "Table",
+    "Tabs"
+  ]
+}

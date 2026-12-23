@@ -774,3 +774,22 @@ test "バイト列への保存と読み込み" {
     try expectSql(copy, "INSERT INTO t VALUES(3); SELECT * FROM t", "1\né\n3");
     try testing.expectError(error.NotADatabase, copy.deserialize(bytes[0..100]));
 }
+
+test "書かない文だけが読み取り専用になる" {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    try db.exec("CREATE TABLE t(a)");
+    const cases = [_]struct { sql: []const u8, is_read_only: bool }{
+        .{ .sql = "SELECT * FROM t", .is_read_only = true },
+        .{ .sql = "PRAGMA table_info(t)", .is_read_only = true },
+        .{ .sql = "INSERT INTO t VALUES(1)", .is_read_only = false },
+        .{ .sql = "CREATE TABLE u(b)", .is_read_only = false },
+        .{ .sql = "PRAGMA user_version = 1", .is_read_only = false },
+        .{ .sql = "BEGIN", .is_read_only = false },
+    };
+    for (cases) |case| {
+        const statement = try db.prepare(case.sql);
+        defer statement.deinit();
+        try testing.expectEqual(case.is_read_only, statement.isReadOnly());
+    }
+}

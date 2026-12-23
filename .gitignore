@@ -3,6 +3,10 @@
 zig-out/
 zig-pkg/
 
+# sqbyte-web の画面
+web/ui/node_modules/
+web/ui/dist/
+
 # 秘匿情報
 .env
 .env.*

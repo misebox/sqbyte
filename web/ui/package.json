@@ -1,0 +1,20 @@
+{
+  "name": "sqbyte-web-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.6",
+    "solid-js": "2.0.6"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "soluid": "0.4.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.5"
+  }
+}

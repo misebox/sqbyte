@@ -69,6 +69,28 @@ db.query("SELECT * FROM t WHERE a > ?", [1]);
 const bytes = db.serialize();
 ```
 
+## sqbyte-web
+
+ブラウザーで DB の表と構造を見て、SQL を実行する画面。HTML、JS、CSS を埋め込んだ 1 つのバイナリで動く。
+
+```sh
+zig build web -Doptimize=fast    # zig-out/bin/sqbyte-web
+sqbyte-web app.db                # 表示された URL をブラウザーで開く
+sqbyte-web app.db --port 0 --read-only
+```
+
+ビルドには bun が要る。`zig build web` だけが bun を使い、ほかのステップは Zig だけでビルドできる。画面のソースは `web/ui/`、サーバーは `web/` にある。
+
+- 既定のポートは 8080。`--port 0` は空いているポートを使う。ファイルがなければ起動しない。
+- 表の中身は、セルの数 (行数 × 列数) が 50,000 以下なら全行を読む。それより大きい表は、見えている範囲の 200 行ずつを、スクロールが止まってから読む。100 万行の表は 43 ms で開いた (Apple Silicon)。
+- `--read-only` を付けると、DB を変える文 (`BEGIN` を含む) は実行しない。
+
+安全のため、次のようにする。
+
+- `127.0.0.1` だけで待ち受ける。
+- 起動ごとにランダムなトークンを作り、トークンを含む URL を表示する。トークンのない要求は断る。API はトークンを `x-sqbyte-token` ヘッダーで受ける。
+- `Host` ヘッダーが `localhost` か `127.0.0.1` と待ち受けているポートでない要求は断る (DNS リバインディングを防ぐ)。
+
 ## 対応範囲
 
 - 表、生成列、インデックス (部分・式を含む)、ビュー、トリガー、外部キー、`ALTER TABLE`、`STRICT`、`WITHOUT ROWID`、`AUTOINCREMENT`

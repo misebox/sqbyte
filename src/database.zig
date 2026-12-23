@@ -584,6 +584,11 @@ pub const Statement = struct {
         return true;
     }
 
+    /// 実行しても DB を変えない文か。BEGIN と COMMIT も書く文として扱う
+    pub fn isReadOnly(self: *const Statement) bool {
+        return !self.writes();
+    }
+
     fn writes(self: *const Statement) bool {
         return switch (self.action) {
             .empty, .query => false,

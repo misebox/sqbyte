@@ -47,7 +47,7 @@ fn prepare(db: *Database, sql: []const u8, parameters: []const Value) !*Statemen
     return statement;
 }
 
-fn textOf(value: Value) []const u8 {
+pub fn textOf(value: Value) []const u8 {
     return switch (value) {
         .text => |text| text,
         else => "",

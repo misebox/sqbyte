@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import solid from "@solidjs/vite-plugin";
 import { defineConfig, type Plugin } from "vite";
 
@@ -28,6 +29,35 @@ function inlineIntoHtml(): Plugin {
   };
 }
 
+// `import text from "file?base64"` gives the file's bytes in base64, so that a WASM can be written into the page.
+function base64Import(): Plugin {
+  const suffix = "?base64";
+  return {
+    name: "base64-import",
+    enforce: "pre",
+    async load(id) {
+      if (!id.endsWith(suffix)) return;
+      const bytes = await readFile(id.slice(0, -suffix.length));
+      return `export default ${JSON.stringify(bytes.toString("base64"))};`;
+    },
+  };
+}
+
+// rusterd's init falls back to fetching rusterd_bg.wasm beside the script, and Vite would emit that file.
+// The page passes the bytes to init, so the fallback is removed.
+function dropRusterdWasmUrl(): Plugin {
+  const fallback = "new URL('rusterd_bg.wasm', import.meta.url)";
+  return {
+    name: "drop-rusterd-wasm-url",
+    enforce: "pre",
+    transform(code, id) {
+      if (!id.endsWith("/rusterd/rusterd.js")) return;
+      if (!code.includes(fallback)) throw new Error(`rusterd.js no longer contains ${fallback}`);
+      return code.replace(fallback, "undefined");
+    },
+  };
+}
+
 function replaceTag(html: string, tag: "script" | "link", fileName: string, replacement: string): string {
   const start = html.search(new RegExp(`<${tag}[^>]*"/${fileName.replaceAll(".", "\\.")}"`));
   if (start < 0) throw new Error(`no <${tag}> for ${fileName}`);
@@ -37,7 +67,7 @@ function replaceTag(html: string, tag: "script" | "link", fileName: string, repl
 }
 
 export default defineConfig({
-  plugins: [solid(), inlineIntoHtml()],
+  plugins: [base64Import(), dropRusterdWasmUrl(), solid(), inlineIntoHtml()],
   build: { modulePreload: false },
   server: {
     host: "127.0.0.1",

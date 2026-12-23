@@ -3,12 +3,13 @@ import type { JSX } from "@solidjs/web";
 import { api, type DatabaseInfo, type Opened, type Structure } from "./api";
 import { BlockGrid } from "./BlockGrid";
 import { Alert, Badge, Button, Spinner, Tab, TabList, TabPanel, Tabs } from "./components/ui";
+import { ErView } from "./ErView";
 import { ResultTable } from "./ResultTable";
 import { SqlEditor } from "./SqlEditor";
 import { StructureView } from "./StructureView";
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "failed"; message: string };
-type Selection = { kind: "sql" } | { kind: "table"; name: string };
+type Selection = { kind: "sql" } | { kind: "er" } | { kind: "table"; name: string };
 
 function settle<T>(result: PromiseSettledResult<T>): Load<T> {
   if (result.status === "fulfilled") return { status: "ready", value: result.value };
@@ -72,11 +73,23 @@ export function App() {
   const [opened, setOpened] = createSignal<Load<Opened>>({ status: "loading" });
   const [structure, setStructure] = createSignal<Load<Structure>>({ status: "loading" });
   const [isDark, setIsDark] = createSignal(prefersDark());
+  const [hasOpenedEr, setHasOpenedEr] = createSignal(false);
+  const [schemaRevision, setSchemaRevision] = createSignal(0);
   let openCount = 0;
 
   async function loadInfo() {
     const [result] = await Promise.allSettled([api.info()]);
     setInfo(settle(result));
+  }
+
+  function openEr() {
+    setHasOpenedEr(true);
+    setSelection({ kind: "er" });
+  }
+
+  function handleWrite() {
+    setSchemaRevision((revision) => revision + 1);
+    void loadInfo();
   }
 
   async function openTable(name: string) {
@@ -137,6 +150,9 @@ export function App() {
         >
           SQL
         </button>
+        <button type="button" class={["side-item", { "side-item--active": selection().kind === "er" }]} onClick={openEr}>
+          ER diagram
+        </button>
         <LoadView load={info()}>
           {(value) => (
             <For each={value.tables} fallback={<p class="muted side-note">No tables</p>}>
@@ -159,8 +175,18 @@ export function App() {
       </nav>
       <main class="app__main">
         <div class="app__panel" hidden={selection().kind !== "sql"}>
-          <SqlEditor readOnly={isReadOnly()} />
+          <SqlEditor readOnly={isReadOnly()} onWrite={handleWrite} />
         </div>
+        <Show when={hasOpenedEr()}>
+          <div class="app__panel" hidden={selection().kind !== "er"}>
+            <ErView
+              revision={schemaRevision()}
+              isDark={isDark()}
+              fileName={readyInfo()?.file ?? ""}
+              onOpenTable={(name) => void openTable(name)}
+            />
+          </div>
+        </Show>
         <Show when={selectedTable()} keyed>
           {(name) => (
             <Tabs value={tab()} onChange={setTab} class="app__panel">

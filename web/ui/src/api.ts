@@ -30,6 +30,13 @@ export type Opened =
   | { mode: "all"; columns: string[]; rows: Row[]; truncated: boolean }
   | { mode: "blocks"; columns: string[]; rowCount: number; blockSize: number; keys: Key[] };
 
+/** The ER diagram in rusterd's language. Each entity also names a focus that draws it with its neighbours. */
+export interface Erd {
+  erd: string;
+  /** name is the entity's name in erd, table the table's name in the database. */
+  entities: { name: string; table: string }[];
+}
+
 export interface StatementResult {
   sql: string;
   columns: string[];
@@ -60,6 +67,7 @@ function tablePath(endpoint: string, table: string, extra: Record<string, string
 
 export const api = {
   info: () => request<DatabaseInfo>("/api/tables"),
+  erd: () => request<Erd>("/api/erd"),
   structure: (table: string) => request<Structure>(tablePath("structure", table)),
   open: (table: string) => request<Opened>(tablePath("open", table)),
   block: (table: string, key: Key, signal: AbortSignal) =>

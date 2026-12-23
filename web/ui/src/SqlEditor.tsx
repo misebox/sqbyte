@@ -13,7 +13,13 @@ function summary(result: StatementResult): string {
   return parts.join(" · ");
 }
 
-export function SqlEditor(props: { readOnly: boolean }) {
+export interface SqlEditorProps {
+  readOnly: boolean;
+  /** Called after statements that may have changed the database ran. */
+  onWrite: () => void;
+}
+
+export function SqlEditor(props: SqlEditorProps) {
   const [sql, setSql] = createSignal("");
   const [isRunning, setIsRunning] = createSignal(false);
   const [response, setResponse] = createSignal<SqlResponse>();
@@ -24,7 +30,9 @@ export function SqlEditor(props: { readOnly: boolean }) {
     setIsRunning(true);
     setFailure("");
     try {
-      setResponse(await api.sql(sql()));
+      const result = await api.sql(sql());
+      setResponse(result);
+      if (result.results.some((statement) => statement.changes !== null)) props.onWrite();
     } catch (error) {
       setResponse(undefined);
       setFailure(error instanceof Error ? error.message : String(error));

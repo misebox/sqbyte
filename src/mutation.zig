@@ -28,9 +28,15 @@ const Assignment = struct {
     expr: *Expr,
 };
 
+/// SET の代入の並びと、代入する列
+const Assignments = struct {
+    items: []Assignment = &.{},
+    columns: TableWriter.AssignedColumns = .{},
+};
+
 const Upsert = struct {
     definition: *const ast.Upsert,
-    assignments: []Assignment,
+    assignments: Assignments,
     where: ?*Expr,
 };
 
@@ -54,7 +60,7 @@ pub const Mutation = struct {
     conflict: ?ast.ConflictAction = null,
     definitions: []const ast.Upsert = &.{},
     upserts: []Upsert = &.{},
-    assignments: []Assignment = &.{},
+    assignments: Assignments = .{},
     /// UPDATE FROM のように、新しい値も source が返すか
     takes_values_from_source: bool = false,
     /// WHERE のない UPDATE で、表を 1 回走査しながら書き換えられるか
@@ -252,16 +258,18 @@ pub const Mutation = struct {
             if (!has_target) return self.ctx.fail("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint", .{});
             upsert.* = .{
                 .definition = item,
-                .assignments = if (item.assignments) |assignments| try self.compileAssignments(binder, assignments) else &.{},
+                .assignments = if (item.assignments) |assignments| try self.compileAssignments(binder, assignments) else .{},
                 .where = item.where,
             };
             if (item.where) |where| try binder.bind(where);
         }
     }
 
-    fn compileAssignments(self: *Mutation, binder: *Binder, definitions: []ast.Assignment) Error![]Assignment {
+    fn compileAssignments(self: *Mutation, binder: *Binder, definitions: []ast.Assignment) Error!Assignments {
         const table = self.writer.table;
         var assignments: std.ArrayList(Assignment) = .empty;
+        const is_assigned = try binder.arena.alloc(bool, table.columns.len);
+        @memset(is_assigned, false);
         for (definitions) |definition| {
             try binder.bind(definition.expr);
             if (definition.columns.len > 1 and definition.expr.* != .row)
@@ -274,9 +282,10 @@ pub const Mutation = struct {
                 if (position == null and (!table.hasRowidNamed(name) or self.is_view) and !self.ctx.checks_names_only) return self.ctx.fail("no such column: {s}", .{name});
                 if (position) |i| if (table.columns[i].generated != null) return self.ctx.fail("cannot UPDATE generated column \"{s}\"", .{table.columns[i].name});
                 try assignments.append(binder.arena, .{ .position = position, .expr = expr });
+                if (position) |i| is_assigned[i] = true;
             }
         }
-        return assignments.items;
+        return .{ .items = assignments.items, .columns = try self.writer.assignedColumns(is_assigned) };
     }
 
     fn compileReturning(self: *Mutation, binder: *Binder, columns: []ast.ResultColumn) Error!void {
@@ -354,7 +363,7 @@ pub const Mutation = struct {
             binder.scope = target.scope;
             self.updates_in_scan = definition.where == null and binder.read_tables.items.len == reads_before and self.canUpdateInScan();
         }
-        try self.finishTargetQuery(binder, &target, definition.where, if (self.takes_values_from_source) self.assignments else &.{});
+        try self.finishTargetQuery(binder, &target, definition.where, if (self.takes_values_from_source) self.assignments.items else &.{});
         binder.scope = saved;
         try self.compileReturning(binder, definition.returning);
         return self;
@@ -367,7 +376,7 @@ pub const Mutation = struct {
         const table = self.writer.table;
         if (self.is_view or table.clustered != null or self.canReplace()) return false;
         if (self.writer.triggers.items.len > 0 or self.writer.foreign_keys.is_active) return false;
-        for (self.assignments) |assignment| {
+        for (self.assignments.items) |assignment| {
             const position = assignment.position orelse return false;
             if (position == table.rowid_alias) return false;
         }
@@ -675,18 +684,10 @@ pub const Mutation = struct {
         try self.assign(old, self.assignments, if (self.takes_values_from_source) supplied else null, self.conflict);
     }
 
-    fn assign(self: *Mutation, old: Row, assignments: []const Assignment, supplied: ?[]const Value, conflict: ?ast.ConflictAction) Error!void {
+    fn assign(self: *Mutation, old: Row, assignments: Assignments, supplied: ?[]const Value, conflict: ?ast.ConflictAction) Error!void {
         const values = try self.ctx.arena().dupe(Value, old.values);
         var explicit_rowid: ?Value = null;
-        var is_assigned: ?[]bool = null;
-        if (self.writer.triggers.has(.before, .update)) {
-            is_assigned = try self.ctx.arena().alloc(bool, values.len);
-            @memset(is_assigned.?, false);
-            for (assignments) |assignment| if (assignment.position) |position| {
-                is_assigned.?[position] = true;
-            };
-        }
-        for (assignments, 0..) |assignment, i| {
+        for (assignments.items, 0..) |assignment, i| {
             // 式が読むのは old の値なので、結果は代入先へ直接書ける
             const position = assignment.position orelse {
                 explicit_rowid = if (supplied) |row| row[i] else try eval.eval(self.ctx, assignment.expr);
@@ -694,7 +695,7 @@ pub const Mutation = struct {
             };
             if (supplied) |row| values[position] = row[i] else try eval.evalInto(self.ctx, assignment.expr, &values[position]);
         }
-        const outcome, const row = try self.writer.updateRow(old, values, is_assigned, explicit_rowid, conflict);
+        const outcome, const row = try self.writer.updateRow(old, values, assignments.columns, explicit_rowid, conflict);
         if (outcome == .written) try self.addResult(row);
     }
 
@@ -704,7 +705,7 @@ pub const Mutation = struct {
         var new: ?Row = null;
         if (self.event == .update) {
             new = .{ .rowid = -1, .values = try self.ctx.arena().dupe(Value, old.values) };
-            for (self.assignments, found[width..]) |assignment, value| new.?.values[assignment.position.?] = value;
+            for (self.assignments.items, found[width..]) |assignment, value| new.?.values[assignment.position.?] = value;
         }
         _ = try self.writer.triggers.fire(.instead_of, old, new);
         self.ctx.db.countChange();

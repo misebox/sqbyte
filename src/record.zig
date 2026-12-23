@@ -223,6 +223,76 @@ pub fn encode(gpa: Allocator, buffer: *std.ArrayList(u8), values: []const Value)
     }
 }
 
+/// buffer の内容を、old のレコードの列のうち is_changed の列だけを values の値に替えたレコードで置き換える。
+/// 変わらない列は、続く範囲ごとにまとめてバイト列を写す。変わる列がないか、old の列が最後に変わる列まで届かなければ false (buffer の内容は不定)
+pub fn encodeReplacing(gpa: Allocator, buffer: *std.ArrayList(u8), old: []const u8, values: []const Value, is_changed: []const bool) Error!bool {
+    const old_header = readVarint(old) orelse return error.Corrupt;
+    if (old_header.value > old.len) return error.Corrupt;
+    const old_end: usize = @intCast(old_header.value);
+    const count = (std.mem.lastIndexOfScalar(bool, is_changed, true) orelse return false) + 1;
+    // 変わる列の分だけ、古いレコードの大きさを直す。最後に変わる列より後ろは読まない
+    var types_size: usize = old_end - old_header.len;
+    var body_size: usize = old.len - old_end;
+    var old_position = old_header.len;
+    for (values[0..count], is_changed[0..count]) |*value, changed| {
+        if (old_position >= old_end) return false;
+        const stored = readVarint(old[old_position..old_end]) orelse return error.Corrupt;
+        old_position += stored.len;
+        if (!changed) continue;
+        const serial_type = serialType(value.*);
+        const old_size = serialSize(stored.value);
+        if (old_size > body_size) return error.Corrupt;
+        types_size = types_size - stored.len + varintSize(serial_type);
+        body_size = body_size - old_size + serialSize(serial_type);
+    }
+    var header_size = types_size + 1;
+    while (types_size + varintSize(header_size) > header_size) header_size += 1;
+    try buffer.resize(gpa, header_size + body_size + 8);
+    buffer.items.len -= 8;
+    const bytes = buffer.items.ptr;
+    var header_position = writeVarint(bytes[0..9], header_size);
+    var position = header_size;
+    old_position = old_header.len;
+    var old_body = old_end;
+    // 変わらない列の続く範囲の、古いレコードでの始まり
+    var run_type = old_position;
+    var run_body = old_body;
+    for (values[0..count], is_changed[0..count]) |*value, changed| {
+        const stored = readVarint(old[old_position..old_end]) orelse return error.Corrupt;
+        const old_size = serialSize(stored.value);
+        if (old_size > old.len - old_body) return error.Corrupt;
+        if (changed) {
+            header_position += copy(bytes[header_position..], old[run_type..old_position]);
+            position += copy(bytes[position..], old[run_body..old_body]);
+            const serial_type = serialType(value.*);
+            header_position += writeVarint(bytes[header_position..][0..9], serial_type);
+            const size = serialSize(serial_type);
+            switch (value.*) {
+                .null => {},
+                .int => |number| writeInt(bytes[position..][0..8], number, size),
+                .real => |number| writeInt(bytes[position..][0..8], @bitCast(number), size),
+                .text, .blob => |content| @memcpy(bytes[position..][0..size], content),
+            }
+            position += size;
+        }
+        old_position += stored.len;
+        old_body += old_size;
+        if (changed) {
+            run_type = old_position;
+            run_body = old_body;
+        }
+    }
+    header_position += copy(bytes[header_position..], old[run_type..old_end]);
+    position += copy(bytes[position..], old[run_body..]);
+    return header_position == header_size and position == buffer.items.len;
+}
+
+/// source を target の先頭へ写し、写したバイト数を返す。続く変わる列の間は空になるので、memcpy を呼ばない
+inline fn copy(target: [*]u8, source: []const u8) usize {
+    if (source.len > 0) @memcpy(target[0..source.len], source);
+    return source.len;
+}
+
 /// number の下位 size バイトをビッグエンディアンで書く。target の残りは書き換わる
 inline fn writeInt(target: *[8]u8, number: i64, size: usize) void {
     if (size == 0) return;
@@ -268,4 +338,26 @@ test "レコードは全ての型で往復する" {
     try decodeAll(gpa, buffer.items, &decoded);
     try std.testing.expectEqualDeep(@as([]const Value, &values), decoded.items);
     try std.testing.expectEqual(.eq, try compare(buffer.items, &values, &.{}));
+}
+
+test "encodeReplacing は変わる列だけを替えたレコードを作る" {
+    const gpa = std.testing.allocator;
+    const old_values = [_]Value{ .null, .{ .int = 1 }, .{ .text = "abc" }, .{ .int = 300 }, .{ .blob = "\x00" } };
+    // 変わる列の型とバイト数が変わり、ヘッダーの serial type も 1 バイトから 2 バイトになる
+    const long: [70]u8 = @splat('x');
+    const new_values = [_]Value{ .null, .{ .text = &long }, .{ .text = "abc" }, .{ .real = 2.5 }, .{ .blob = "\x00" } };
+    const is_changed = [_]bool{ false, true, false, true, false };
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(gpa);
+    try encode(gpa, &old, &old_values);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    try encode(gpa, &expected, &new_values);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+    try std.testing.expect(try encodeReplacing(gpa, &buffer, old.items, &new_values, &is_changed));
+    try std.testing.expectEqualSlices(u8, expected.items, buffer.items);
+    // 古いレコードに変わる列がなければ写さない
+    try encode(gpa, &old, old_values[0..3]);
+    try std.testing.expect(!try encodeReplacing(gpa, &buffer, old.items, &new_values, &is_changed));
 }

@@ -35,13 +35,19 @@ WIDE_SETUP = "BEGIN;\n" + "".join(
     f"CREATE TABLE w{i}(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL); CREATE INDEX w{i}a ON w{i}(a); CREATE INDEX w{i}b ON w{i}(b);\n"
     for i in range(300)
 ) + "INSERT INTO w7 VALUES(1, 2, 'three', 4.0);\nCOMMIT;\n"
+# 20 列の表。整数の列と短い文字列の列を交互に置く
+COLUMNS_SETUP = f"""
+PRAGMA synchronous=OFF;
+CREATE TABLE u(id INTEGER PRIMARY KEY, {", ".join(f"c{i} {'INT' if i % 2 else 'TEXT'}" for i in range(1, 20))});
+{SEQUENCE.format(ROWS)} INSERT INTO u SELECT n, {", ".join(f"n*{i}%100000" if i % 2 else f"'v' || (n*{i}%9973)" for i in range(1, 20))} FROM c;
+"""
 
 
 def repeated(template, count, step=7919):
     return "".join(template.format(i * step % ROWS + 1) + "\n" for i in range(count))
 
 
-# (種類, 名前, DB, SQL)。DB は big / small / wide / memory
+# (種類, 名前, DB, SQL)。DB は big / small / wide / columns / memory
 CASES = [
     ("起動", "メモリー上の DB で 1 文", "memory", "SELECT 1;"),
     ("起動", "小さい DB を開いて 1 行読む", "small", "SELECT v FROM s WHERE id = 2;"),
@@ -63,6 +69,7 @@ CASES = [
     ("速度", "再帰 CTE 100 万行", "big", SEQUENCE.format(1000000) + " SELECT sum(n) FROM c;"),
     ("速度", "UPDATE 30 万行", "big", "UPDATE t SET c = c + 1;"),
     ("速度", "インデックスの列の UPDATE 10 万行", "big", "UPDATE t SET a = a + 1 WHERE id <= 100000;"),
+    ("速度", "20 列の表の 1 列の UPDATE 30 万行", "columns", "UPDATE u SET c9 = c9 + 1;"),
     ("速度", "DELETE 15 万行", "big", "DELETE FROM t WHERE id % 2 = 0;"),
 
     ("メモリー", "ORDER BY 30 万行", "big", "SELECT count(*) FROM (SELECT b FROM t ORDER BY c*-1 LIMIT 300000);"),
@@ -127,7 +134,7 @@ def main():
     work = os.path.abspath(os.path.join(".zig-cache", "perf"))
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
-    sources = {"big": BIG_SETUP, "small": SMALL_SETUP, "wide": WIDE_SETUP}
+    sources = {"big": BIG_SETUP, "small": SMALL_SETUP, "wide": WIDE_SETUP, "columns": COLUMNS_SETUP}
     for name, setup in sources.items():
         subprocess.run([options.sqlite, os.path.join(work, name + ".db")], input=setup, text=True, check=True, capture_output=True)
 

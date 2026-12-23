@@ -137,6 +137,9 @@ pub const TableWriter = struct {
     not_null: [2][]const usize = .{ &.{}, &.{} },
     /// 全ての列を、並びも値も変えずに保存できるか
     stores_values_as_given: bool = false,
+    /// currentRow が最後に読んだ行の値とレコード。値と同じ間だけ有効
+    read_values: ?[*]const Value = null,
+    read_bytes: []const u8 = &.{},
     sequence: ?Sequence = null,
     /// 末尾の次として割り当てた rowid。同じ rowid の行はないとわかっている
     fresh_rowid: ?i64 = null,
@@ -150,6 +153,16 @@ pub const TableWriter = struct {
     reloads_replaced: bool = false,
     /// 重複を調べているのが UPDATE の行か
     is_updating: bool = false,
+
+    /// UPDATE が代入する列。代入の並びだけで決まるので、文ごとに 1 回作る
+    pub const AssignedColumns = struct {
+        /// 列ごとに、代入するか
+        is_assigned: []const bool = &.{},
+        /// 代入する列の位置。重複はない
+        positions: []const usize = &.{},
+        /// 変わらない列を、古いレコードのバイト列から写すか
+        copies_unchanged: bool = false,
+    };
 
     const Check = struct { name: []const u8, expr: *Expr };
     const Generated = struct { position: usize, expr: *Expr };
@@ -307,7 +320,42 @@ pub const TableWriter = struct {
         }
         const row: Row = .{ .rowid = rowid, .values = values };
         try self.computeGenerated(row, .unstored);
+        self.read_values = values.ptr;
+        self.read_bytes = bytes;
         return row;
+    }
+
+    /// 最適化: UPDATE で、変わらない列は値から符号化し直さず、古いレコードのバイト列を続く範囲ごとに写す。
+    /// 最後に代入する列より後ろの列はヘッダーも読まずに写せるが、それより前の列はヘッダーを 2 回読む。
+    /// 20 万行の全件 UPDATE の命令数を写さない場合と比べると、後ろの列が 4 列で -3〜-4%、3 列以下で +1〜+4% (変わらない列が 6 列以下のとき)。
+    /// 後ろの列がなくても、変わらない列が 7 列で -1.6%、19 列で約 -13%、6 列で +1%。そこでこの 2 つのどちらかを満たすときだけ写す。
+    /// 生成列のある表と、rowid の別名に代入するときは除く (生成列の保存の並びと、別名を NULL で保存することを扱わない)
+    pub fn assignedColumns(self: *const TableWriter, is_assigned: []const bool) Error!AssignedColumns {
+        const tail_minimum = 4;
+        const unchanged_minimum = 7;
+        var positions: std.ArrayList(usize) = .empty;
+        for (is_assigned, 0..) |is_set, i| if (is_set) try positions.append(self.arena, i);
+        const last = std.mem.lastIndexOfScalar(bool, is_assigned, true) orelse return .{ .is_assigned = is_assigned };
+        const tail = is_assigned.len - 1 - last;
+        const unchanged = is_assigned.len - positions.items.len;
+        const is_alias_assigned = if (self.table.rowid_alias) |alias| is_assigned[alias] else false;
+        return .{
+            .is_assigned = is_assigned,
+            .positions = positions.items,
+            .copies_unchanged = (tail >= tail_minimum or unchanged >= unchanged_minimum) and self.generated.items.len == 0 and !is_alias_assigned,
+        };
+    }
+
+    /// row のうち代入した列だけを符号化し、残りの列は old のレコードのバイト列を写す。
+    /// old が最後に読んだ行でないとき、レコードの列が足りないときは false
+    fn encodeChanged(self: *TableWriter, old: Row, row: Row, is_assigned: []const bool) Error!bool {
+        if (old.values.ptr != self.read_values) return false;
+        if (self.stores_values_as_given) return record.encodeReplacing(self.ctx.gpa, self.buffer, self.read_bytes, row.values, is_assigned);
+        const stored = try self.ctx.arena().dupe(Value, row.values);
+        for (self.table.columns, stored, is_assigned) |*column, *value, is_set| {
+            if (is_set) value.* = storedForm(value.*, column.affinity);
+        }
+        return record.encodeReplacing(self.ctx.gpa, self.buffer, self.read_bytes, stored, is_assigned);
     }
 
     fn computeGenerated(self: *TableWriter, row: Row, wanted: enum { all, unstored }) Error!void {
@@ -393,10 +441,18 @@ pub const TableWriter = struct {
 
     fn applyColumnTypes(self: *TableWriter, values: []Value) Error!void {
         for (self.table.columns, values) |*column, *value| {
-            if (column.generated != null) continue;
-            if (!value_module.hasAffinity(value, column.affinity)) value.* = try value_module.applyAffinity(value.*, column.affinity, self.ctx.arena());
-            if (self.table.is_strict) try self.checkStrictType(column.*, value.*);
+            if (column.generated == null) try self.applyColumnType(column, value);
         }
+    }
+
+    /// UPDATE では代入した列だけを調べる。残りの列は保存されていた値で、既に列の型に合っている。代入する列は生成列でない
+    fn applyAssignedColumnTypes(self: *TableWriter, values: []Value, positions: []const usize) Error!void {
+        for (positions) |i| try self.applyColumnType(&self.table.columns[i], &values[i]);
+    }
+
+    inline fn applyColumnType(self: *TableWriter, column: *const schema.Column, value: *Value) Error!void {
+        if (!value_module.hasAffinity(value, column.affinity)) value.* = try value_module.applyAffinity(value.*, column.affinity, self.ctx.arena());
+        if (self.table.is_strict) try self.checkStrictType(column.*, value.*);
     }
 
     fn checkStrictType(self: *TableWriter, column: schema.Column, value: Value) Error!void {
@@ -737,9 +793,10 @@ pub const TableWriter = struct {
         return .{ .written, row };
     }
 
-    /// is_assigned は列ごとに、UPDATE が値を代入したか。BEFORE UPDATE トリガーがある表でだけ渡す
-    pub fn updateRow(self: *TableWriter, read: Row, values: []Value, is_assigned: ?[]const bool, explicit_rowid: ?Value, conflict: ?ast.ConflictAction) Error!struct { Outcome, Row } {
+    /// assigned は assignedColumns で作る
+    pub fn updateRow(self: *TableWriter, read: Row, values: []Value, assigned: AssignedColumns, explicit_rowid: ?Value, conflict: ?ast.ConflictAction) Error!struct { Outcome, Row } {
         try self.failIfPinned();
+        const is_assigned = assigned.is_assigned;
         var old = read;
         var row: Row = .{ .rowid = old.rowid, .values = values };
         const requested: ?Value = explicit_rowid orelse if (self.table.rowid_alias) |alias| values[alias] else null;
@@ -750,7 +807,7 @@ pub const TableWriter = struct {
             if (self.table.rowid_alias) |alias| values[alias] = numeric;
         }
         const replaced = try self.identityOf(old);
-        try self.applyColumnTypes(values);
+        try self.applyAssignedColumnTypes(values, assigned.positions);
         try self.computeGenerated(row, .all);
         if (self.triggers.has(.before, .update)) {
             if (!try self.triggers.fire(.before, old, row)) return .{ .ignored, row };
@@ -758,13 +815,10 @@ pub const TableWriter = struct {
             if (!try self.seek(replaced)) return .{ .ignored, row };
             // トリガーが対象の行を変えていたら、代入しない列とインデックスの古いキーは、今の行の値を使う
             old = try self.currentRow();
-            if (is_assigned) |mask| {
-                for (values, old.values, mask) |*value, stored, is_set| {
-                    if (!is_set) value.* = stored;
-                }
-                try self.applyColumnTypes(values);
-                try self.computeGenerated(row, .all);
+            for (values, old.values, is_assigned) |*value, stored, is_set| {
+                if (!is_set) value.* = stored;
             }
+            try self.computeGenerated(row, .all);
         }
         if (!try self.checkRow(row, conflict)) return .{ .ignored, row };
         const old_keys = try self.ctx.arena().alloc(?[]Value, self.indexes.len);
@@ -793,7 +847,8 @@ pub const TableWriter = struct {
         }
         if (!try self.seek(replaced)) return error.Corrupt;
         if (replaced == .rowid and row.rowid == old.rowid) {
-            try self.encodeRow(row);
+            const is_copied = assigned.copies_unchanged and try self.encodeChanged(old, row, is_assigned);
+            if (!is_copied) try self.encodeRow(row);
             try self.cursor.replaceRow(row.rowid, self.buffer.items);
         } else {
             try self.cursor.deleteCurrent();

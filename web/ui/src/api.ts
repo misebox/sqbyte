@@ -17,7 +17,67 @@ export interface DatabaseInfo {
   readOnly: boolean;
   /** Goes up each time the server notices that another program changed the database. */
   version: number;
+  /** Tables and views, without the internal tables. */
   tables: TableSummary[];
+  /** table is the indexed table, or the table or view the trigger is on. */
+  indexes: { name: string; table: string }[];
+  triggers: { name: string; table: string }[];
+  /** Internal tables, such as sqlite_schema and sqlite_sequence. */
+  system: { name: string; columns: string[] }[];
+}
+
+/** A column of an index or of a table constraint. name is null for an expression. */
+export interface KeyColumn {
+  name: string | null;
+  expression: string | null;
+  /** Null when a table constraint names none. */
+  collation: string | null;
+  descending: boolean;
+}
+
+export interface IndexDetails {
+  name: string;
+  table: string;
+  unique: boolean;
+  /** c: CREATE INDEX, u: UNIQUE constraint, pk: PRIMARY KEY constraint. */
+  origin: "c" | "u" | "pk";
+  /** The WHERE of a partial index. */
+  where: string | null;
+  columns: KeyColumn[];
+  /** The CREATE statement as stored; null for an index that a constraint created. */
+  sql: string | null;
+}
+
+export type TriggerTiming = "BEFORE" | "AFTER" | "INSTEAD OF";
+export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE";
+
+export interface TriggerDetails {
+  name: string;
+  table: string;
+  onView: boolean;
+  timing: TriggerTiming;
+  event: TriggerEvent;
+  /** The columns of UPDATE OF. */
+  columns: string[];
+  when: string | null;
+  /** The statements between BEGIN and END. */
+  body: string;
+  sql: string | null;
+}
+
+export interface DatabaseProperties {
+  /** Null when the file does not exist. */
+  fileSize: number | null;
+  walSize: number | null;
+  pageSize: number;
+  pageCount: number;
+  freelistCount: number;
+  encoding: string;
+  journalMode: string;
+  autoVacuum: "none" | "full" | "incremental";
+  userVersion: number;
+  applicationId: number;
+  schemaVersion: number;
 }
 
 export interface ForeignKey {
@@ -25,6 +85,8 @@ export interface ForeignKey {
   table: string;
   onUpdate: string;
   onDelete: string;
+  /** DEFERRABLE INITIALLY DEFERRED. */
+  deferred: boolean;
   /** Columns of the referencing table. */
   from: string[];
   /** Columns of the referenced table. */
@@ -37,17 +99,38 @@ export interface ColumnInfo {
   notNull: boolean;
   default: Cell;
   primaryKey: number;
-  /** 2 and 3 are generated columns. */
+  /** 2 is a VIRTUAL generated column, 3 a STORED one. */
   hidden: number;
+  /** Null for BINARY. */
+  collation: string | null;
+  /** The expression of a generated column. */
+  generated: string | null;
+  unique: boolean;
+  /** name is null for an unnamed CHECK. */
+  checks: { name: string | null; expression: string }[];
+}
+
+/** A constraint of the table that is not written on one column. */
+export interface TableConstraint {
+  kind: "PRIMARY KEY" | "UNIQUE" | "CHECK";
+  name: string | null;
+  columns: KeyColumn[];
+  expression: string | null;
 }
 
 export interface Structure {
   name: string;
   type: "table" | "view";
+  /** An internal table, such as sqlite_sequence. */
+  internal: boolean;
   withoutRowid: boolean;
+  strict: boolean;
+  autoincrement: boolean;
   sql: string | null;
   columns: ColumnInfo[];
-  indexes: { name: string; unique: boolean; origin: string; partial: boolean; columns: (string | null)[] }[];
+  constraints: TableConstraint[];
+  indexes: IndexDetails[];
+  triggers: { name: string; timing: TriggerTiming; event: TriggerEvent; columns: string[] }[];
   foreignKeys: ForeignKey[];
   referencedBy: ForeignKey[];
   /** Why rows cannot be edited, or null. */
@@ -222,6 +305,9 @@ export const api = {
   create: () => request<{ opened: "created" | "existed" }>("/api/create", { method: "POST" }),
   erd: () => request<Erd>("/api/erd"),
   structure: (table: string) => request<Structure>(tablePath("structure", table)),
+  index: (name: string) => request<IndexDetails>(`/api/index?${new URLSearchParams({ name })}`),
+  trigger: (name: string) => request<TriggerDetails>(`/api/trigger?${new URLSearchParams({ name })}`),
+  database: () => request<DatabaseProperties>("/api/database"),
   open: (table: string, view: View) => request<Opened>(tablePath("open", table, viewParameters(view))),
   block: (table: string, key: Key, view: View, signal: AbortSignal) =>
     request<Block>(tablePath("block", table, { key: JSON.stringify(key), ...viewParameters(view) }), { signal }),

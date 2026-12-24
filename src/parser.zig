@@ -1423,7 +1423,11 @@ pub const Parser = struct {
                     self.advance();
                     column.collation = try self.collationName();
                 },
-                .CHECK => try builder.checks.append(self.arena, try self.checkConstraint(constraint_name)),
+                .CHECK => {
+                    var check = try self.checkConstraint(constraint_name);
+                    check.column = column_name;
+                    try builder.checks.append(self.arena, check);
+                },
                 .REFERENCES => {
                     const columns = try self.arena.dupe([]const u8, &.{column_name});
                     const key = try self.references(columns);
@@ -1483,7 +1487,7 @@ pub const Parser = struct {
         self.advance();
         const body = try self.parenthesizedText();
         _ = try self.onConflict();
-        return .{ .name = constraint_name orelse body, .text = body };
+        return .{ .name = constraint_name orelse body, .text = body, .is_named = constraint_name != null };
     }
 
     fn references(self: *Parser, columns: []const []const u8) Error!ast.ForeignKey {
@@ -1671,8 +1675,15 @@ pub const Parser = struct {
             try self.expect(.EACH);
             try self.expect(.ROW);
         }
-        const when = if (self.accept(.WHEN)) try self.expression() else null;
+        var when: ?*ast.Expr = null;
+        var when_text: ?[]const u8 = null;
+        if (self.accept(.WHEN)) {
+            const when_start = self.token.start;
+            when = try self.expression();
+            when_text = self.textSince(when_start);
+        }
         try self.expect(.BEGIN);
+        const body_start = self.token.start;
         var body: std.ArrayList(ast.Statement) = .empty;
         self.is_in_trigger = true;
         defer self.is_in_trigger = false;
@@ -1682,8 +1693,9 @@ pub const Parser = struct {
             try body.append(self.arena, statement_in_body);
             try self.expect(.semicolon);
         }
-        self.advance();
         if (body.items.len == 0) return self.syntaxError();
+        const body_text = self.textSince(body_start);
+        self.advance();
         try self.expectOnlyMain("trigger", trigger_name);
         if (self.parameters.count != 0) return self.fail("trigger cannot use variables", .{});
         return .{
@@ -1694,7 +1706,9 @@ pub const Parser = struct {
             .update_columns = update_columns,
             .table = table,
             .when = when,
+            .when_text = when_text,
             .body = body.items,
+            .body_text = body_text,
             .text = try self.definitionText("CREATE TRIGGER ", name_start),
         };
     }

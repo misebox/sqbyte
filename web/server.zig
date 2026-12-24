@@ -3,6 +3,7 @@ const std = @import("std");
 const sqbyte = @import("sqbyte");
 const api = @import("api.zig");
 const auth = @import("auth.zig");
+const catalog = @import("catalog.zig");
 const edit = @import("edit.zig");
 const erd = @import("erd.zig");
 const json = @import("json.zig");
@@ -301,7 +302,21 @@ pub const Server = struct {
             try json.writeString(w, self.file_name);
             try w.print(",\"readOnly\":{},\"version\":{d},\"tables\":", .{ self.is_read_only, self.version });
             try api.writeTableList(arena, w, db);
+            try w.writeByte(',');
+            try catalog.writeObjects(w, db);
             try w.writeByte('}');
+            return json_type;
+        }
+        if (std.mem.eql(u8, path, "/api/database")) {
+            try catalog.writeDatabase(arena, w, db, fileSize(self.io, self.path), fileSize(self.io, self.wal_path));
+            return json_type;
+        }
+        if (std.mem.eql(u8, path, "/api/index")) {
+            try catalog.writeIndexDetails(w, db, try queryParameter(arena, query, "name") orelse return error.BadRequest);
+            return json_type;
+        }
+        if (std.mem.eql(u8, path, "/api/trigger")) {
+            try catalog.writeTriggerDetails(w, db, try queryParameter(arena, query, "name") orelse return error.BadRequest);
             return json_type;
         }
         if (std.mem.eql(u8, path, "/api/download")) {
@@ -447,6 +462,12 @@ fn headerValue(request: *const http.Server.Request, name: []const u8) ?[]const u
 fn splitTarget(target: []const u8) struct { []const u8, []const u8 } {
     const mark = std.mem.findScalar(u8, target, '?') orelse return .{ target, "" };
     return .{ target[0..mark], target[mark + 1 ..] };
+}
+
+/// ファイルの大きさ。ファイルがなければ null
+fn fileSize(io: Io, path: []const u8) ?u64 {
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return stat.size;
 }
 
 /// URL の query の値を、% と + を戻して返す
@@ -598,6 +619,7 @@ test "DB がない間は作れる。作ったら開き、2 度目は作り直さ
 test {
     _ = api;
     _ = auth;
+    _ = catalog;
     _ = edit;
     _ = erd;
     _ = json;

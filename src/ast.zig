@@ -345,7 +345,13 @@ pub const UniqueConstraint = struct {
     conflict: ?ConflictAction = null,
 };
 
-pub const CheckConstraint = struct { name: []const u8, text: []const u8 };
+pub const CheckConstraint = struct {
+    name: []const u8,
+    text: []const u8,
+    is_named: bool = false,
+    /// 列制約として書いた列。表制約なら null
+    column: ?[]const u8 = null,
+};
 
 pub const CreateTable = struct {
     name: []const u8,
@@ -401,7 +407,10 @@ pub const CreateTrigger = struct {
     update_columns: []const []const u8,
     table: []const u8,
     when: ?*Expr,
+    when_text: ?[]const u8 = null,
     body: []Statement,
+    /// BEGIN と END の間
+    body_text: []const u8 = "",
     text: []const u8,
 };
 

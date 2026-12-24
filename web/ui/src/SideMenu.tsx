@@ -13,13 +13,15 @@ export interface SideSection {
   id: string;
   label: string;
   items: SideItem[];
+  /** Starts folded. */
+  folded?: boolean;
 }
 
 export interface SideMenuProps {
   sections: SideSection[];
-  /** The name shown as picked. */
-  current: string | undefined;
-  onPick: (name: string) => void;
+  /** The item shown as picked. */
+  current: { section: string; name: string } | undefined;
+  onPick: (section: string, name: string) => void;
   /** Hands over the filter field, so that "/" can move to it. */
   onFilterRef: (input: HTMLInputElement) => void;
 }
@@ -29,7 +31,10 @@ const optionId = (section: string, name: string) => `side-${section}-${encodeURI
 /** What the database holds, by kind. The filter field narrows every section; the arrow keys and Enter pick from it. */
 export function SideMenu(props: SideMenuProps) {
   const [filter, setFilter] = createSignal("");
-  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(
+    new Set(props.sections.filter((section) => section.folded).map((section) => section.id)),
+  );
+  const isCurrent = (section: string, name: string) => props.current?.section === section && props.current.name === name;
   /** The item the arrow keys are on, as an index into reachable(); -1 when none. */
   const [cursor, setCursor] = createSignal(-1);
 
@@ -73,7 +78,7 @@ export function SideMenu(props: SideMenuProps) {
     const entry = cursorEntry();
     if (event.key === "ArrowDown" && count > 0) setCursor((at) => Math.min(count - 1, at + 1));
     else if (event.key === "ArrowUp" && count > 0) setCursor((at) => Math.max(0, at - 1));
-    else if (event.key === "Enter" && entry !== undefined) props.onPick(entry.item.name);
+    else if (event.key === "Enter" && entry !== undefined) props.onPick(entry.section, entry.item.name);
     else if (event.key === "Escape" && filter() !== "") handleInput("");
     else return;
     event.preventDefault();
@@ -124,16 +129,16 @@ export function SideMenu(props: SideMenuProps) {
                       <li
                         id={optionId(section.id, item.name)}
                         role="option"
-                        aria-selected={item.name === props.current ? "true" : "false"}
+                        aria-selected={isCurrent(section.id, item.name) ? "true" : "false"}
                         class={[
                           "side__item",
                           {
-                            "side__item--current": item.name === props.current,
+                            "side__item--current": isCurrent(section.id, item.name),
                             "side__item--cursor": optionId(section.id, item.name) === cursorId(),
                           },
                         ]}
                         title={`${item.name} (${item.detail})`}
-                        onClick={() => props.onPick(item.name)}
+                        onClick={() => props.onPick(section.id, item.name)}
                       >
                         <span class="side__name">{item.name}</span>
                         <Show when={item.unsaved}>

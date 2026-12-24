@@ -8,6 +8,7 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
+    "@floating-ui/dom": "^1.8.1",
     "@solidjs/web": "2.0.6",
     "rusterd": "0.3.0",
     "solid-js": "2.0.6"

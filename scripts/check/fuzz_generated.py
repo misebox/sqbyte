@@ -1,7 +1,7 @@
 """生成列 (と WITHOUT ROWID) の乱数比較: fuzz_generated.py SEED 件数 表示数 [--without-rowid]"""
-import os, random, subprocess, sys
+import os, random, shutil, subprocess, sys
 
-from paths import SQBYTE as OWN, SQLITE as REF, WORK as S, cli
+from paths import SQBYTE as OWN, SQLITE as REF, cli, run_directory
 
 WITHOUT = '--without-rowid' in sys.argv
 
@@ -91,10 +91,11 @@ def normalize(text):
 
 def main():
     seed, count, shown = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    directory = run_directory()
     different = 0
     for n in range(count):
         sql = case(seed * 1000000 + n)
-        paths = [f'{S}/gf_{seed}_{name}.db' for name in ('ref', 'own')]
+        paths = [f'{directory}/{name}.db' for name in ('ref', 'own')]
         for path in paths:
             for suffix in ('', '-journal', '-wal', '-shm'):
                 if os.path.exists(path + suffix): os.unlink(path + suffix)
@@ -116,6 +117,7 @@ def main():
                 print(sql)
                 print('-- ref'); print(results[0][0] + results[0][2])
                 print('-- own'); print(results[1][0] + results[1][2])
+    shutil.rmtree(directory)
     print(f'seed {seed}: {different}/{count} different')
 
 main()

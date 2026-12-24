@@ -1,6 +1,6 @@
 # SQLite と比べる確認用のスクリプト
 
-sqbyte の結果とファイルを SQLite 3.55.0 と比べる。SQLite のソースとテストはリポジトリに入れず、`tmp/check/` に取得する。作業用のファイルも全て `tmp/check/` に置く。
+sqbyte の結果とファイルを SQLite 3.55.0 と比べる。SQLite のソースとテストはリポジトリに入れず、`tmp/check/` に取得する。作業用のファイルも全て `tmp/check/` に置く。作業用の DB は実行ごとに `tmp/check/run-*/` に作り、終わると消すので、並行して動かしてもぶつからない。`corrupt.py` は異常終了や無限ループになった DB を、`crash_journal.py` と `crash_wal.py` は失敗したときの DB を、そこに残す。
 
 ## 準備
 
@@ -33,7 +33,7 @@ zig build -Doptimize=fast     # 比べる sqbyte の CLI (zig-out/bin/sqbyte)
 
 1. `extract.tcl` が `.test` を Tcl で動かし、実行した SQL を順に書き出す
 2. `record`（`record.c`）が、その SQL を SQLite で実行した結果を書き出す
-3. `replay`（`replay/`）が、同じ SQL を sqbyte で実行した結果を書き出す
+3. `replay`（`replay/`）が、同じ SQL を sqbyte で実行した結果を書き出す。テストが作る DB ファイルは、テストごとのディレクトリーに置く
 4. 結果をブロックごとに比べ、違いを `tmp/check/report.txt` に書く
 
 `EXPLAIN QUERY PLAN` の行は、木の形と `detail` だけを比べる。`id` と `notused` は SQLite の内部の値なので比べない。プランナーの選ぶ計画が SQLite と違うブロックは、`known-differences.txt` に入れてある。

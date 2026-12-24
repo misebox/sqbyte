@@ -1,7 +1,7 @@
 """ランダムな JSON とパスで、関数の結果を SQLite と比べる: fuzz_json.py SEED 件数 表示数"""
-import json,random,subprocess,sys
-from paths import SQBYTE, SQLITE, WORK, cli
-S=WORK+"/"
+import json,random,shutil,subprocess,sys
+from paths import SQBYTE, SQLITE, cli, run_directory
+S=run_directory()+"/"
 seed,n=int(sys.argv[1]),int(sys.argv[2]); r=random.Random(seed)
 K=["a","b","c","a b","x.y","é","k\"q","a\\b","","\n","A1","_u"]
 def val(d):
@@ -67,3 +67,4 @@ def run(p):
 bad=[i for i in range(n) if a.get(i)!=b.get(i)]
 print(seed,"bad",len(bad),"exit",c,"nonempty",sum(1 for x in a.values() if x))
 for i in bad[:int(sys.argv[3])]: print(out[i][:500]); print(" want",repr(a.get(i))[:300]); print(" got ",repr(b.get(i))[:300])
+shutil.rmtree(S)

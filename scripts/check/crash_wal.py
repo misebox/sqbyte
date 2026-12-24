@@ -1,8 +1,8 @@
 """WAL モードで、キャッシュを小さくして大きなトランザクションを書いている最中に SIGKILL し、復旧できるかを確かめる。
 使い方: crash_wal.py <回数> [synchronous]"""
-import os, random, shutil, subprocess, sys, tempfile, time
+import os, random, shutil, subprocess, sys, time
 
-from paths import SQBYTE, SQLITE, WORK as S, cli
+from paths import SQBYTE, SQLITE, cli, run_directory
 
 ROUNDS = int(sys.argv[1])
 SYNCHRONOUS = sys.argv[2] if len(sys.argv) > 2 else "FULL"
@@ -26,7 +26,7 @@ def run(engine, path, sql):
 
 
 random.seed(11)
-directory = tempfile.mkdtemp(dir=S)
+directory = run_directory()
 path = directory + "/crash.db"
 setup = """PRAGMA journal_mode=wal;
 CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT);
@@ -67,4 +67,5 @@ for i in range(ROUNDS):
         print("FAILED round", i, "\nsqbyte:", a.stdout, a.stderr, "\nsqlite:", b.stdout, b.stderr, "\ndir:", directory)
         sys.exit(1)
 rows = run(SQBYTE, path, "SELECT count(*), max(v) FROM t;").stdout.strip()
+shutil.rmtree(directory)
 print("ok rounds", ROUNDS, "with log", with_log, "rows|v", rows)

@@ -1,12 +1,13 @@
 """ランダムなウィンドウ関数の問い合わせを SQLite と比べる: fuzz_window.py SEED 件数 表示数 [-e]"""
 import random
 import re
+import shutil
 import subprocess
 import sys
 
-from paths import SQBYTE, SQLITE, WORK, cli
+from paths import SQBYTE, SQLITE, cli, run_directory
 
-S = WORK + "/"
+S = run_directory() + "/"
 seed, n, show = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 r = random.Random(seed)
 V = ["1", "2", "3", "4", "5", "10", "-3", "null", "null", "2.5", "7.25", "'a'", "'B'", "'b'", "'x'", "'12'", "x'61'", "0"]
@@ -143,3 +144,4 @@ for i in bad[:show]:
 if "-e" in sys.argv:
     print(xb.stderr.decode()[:1500])
     print(xa.stderr.decode()[:600])
+shutil.rmtree(S)

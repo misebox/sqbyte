@@ -801,6 +801,7 @@ test "書かない文だけが読み取り専用になる" {
         .{ .sql = "SELECT * FROM t", .is_read_only = true },
         .{ .sql = "PRAGMA table_info(t)", .is_read_only = true },
         .{ .sql = "INSERT INTO t VALUES(1)", .is_read_only = false },
+        .{ .sql = "EXPLAIN QUERY PLAN DELETE FROM t", .is_read_only = true },
         .{ .sql = "CREATE TABLE u(b)", .is_read_only = false },
         .{ .sql = "PRAGMA user_version = 1", .is_read_only = false },
         .{ .sql = "BEGIN", .is_read_only = false },
@@ -810,4 +811,30 @@ test "書かない文だけが読み取り専用になる" {
         defer statement.deinit();
         try testing.expectEqual(case.is_read_only, statement.isReadOnly());
     }
+}
+
+test "EXPLAIN QUERY PLAN は、選んだ計画を SQLite と同じ形の行で返し、文を実行しない" {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    try db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE INDEX tb ON t(b); CREATE TABLE u(x, y); INSERT INTO t VALUES(1, 2, 3)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t", "1|0|0|SCAN t");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t WHERE b = 1", "1|0|0|SEARCH t USING INDEX tb (b=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT b FROM t WHERE b > 1", "1|0|0|SEARCH t USING COVERING INDEX tb (b>?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1", "1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM u, t WHERE t.a = u.x", "1|0|0|SCAN u\n2|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t ORDER BY c", "1|0|0|SCAN t\n2|0|0|USE TEMP B-TREE FOR ORDER BY");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT (SELECT y FROM u WHERE x = a) FROM t",
+        \\1|0|0|SCAN t
+        \\2|0|0|CORRELATED SCALAR SUBQUERY 1
+        \\3|2|0|SCAN u
+    );
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT a FROM t UNION ALL SELECT x FROM u",
+        \\1|0|0|COMPOUND QUERY
+        \\2|1|0|LEFT-MOST SUBQUERY
+        \\3|2|0|SCAN t
+        \\4|1|0|UNION ALL
+        \\5|4|0|SCAN u
+    );
+    try expectSql(db, "EXPLAIN QUERY PLAN DELETE FROM t WHERE a = 1; SELECT count(*) FROM t", "1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)\n1");
+    try expectSql(db, "EXPLAIN SELECT 1", "error: EXPLAIN without QUERY PLAN is not supported");
 }

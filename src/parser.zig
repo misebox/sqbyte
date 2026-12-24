@@ -1862,7 +1862,15 @@ pub const Parser = struct {
                 return if (is_reindex) .{ .reindex = target } else .{ .analyze = target };
             },
             .ATTACH => return self.fail("ATTACH is not supported", .{}),
-            .EXPLAIN => return self.fail("EXPLAIN is not supported", .{}),
+            .EXPLAIN => {
+                self.advance();
+                if (!self.accept(.QUERY)) return self.fail("EXPLAIN without QUERY PLAN is not supported", .{});
+                try self.expect(.PLAN);
+                if (self.at(.EXPLAIN)) return self.syntaxError();
+                const target = try self.arena.create(ast.Statement);
+                target.* = try self.dataStatement() orelse try self.otherStatement();
+                return .{ .explain = target };
+            },
             else => return self.syntaxError(),
         }
     }

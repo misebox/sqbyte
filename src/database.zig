@@ -3,6 +3,7 @@ const ast = @import("ast.zig");
 const auto_vacuum = @import("auto_vacuum.zig");
 const btree = @import("btree.zig");
 const ddl = @import("ddl.zig");
+const explain = @import("explain.zig");
 const foreign_key = @import("foreign_key.zig");
 const os = @import("os.zig");
 const parser_module = @import("parser.zig");
@@ -412,6 +413,8 @@ const Action = union(enum) {
     query: *@import("select.zig").Query,
     mutation: *@import("mutation.zig").Mutation,
     command: *ast.Statement,
+    /// EXPLAIN QUERY PLAN の行。コンパイルのときに作る
+    explain: []const []const Value,
 };
 
 pub const Statement = struct {
@@ -502,6 +505,17 @@ pub const Statement = struct {
             .pragma => |definition| {
                 self.column_names = pragma.columnNames(definition.name, definition.argument != null);
                 self.action = .{ .command = statement };
+                return;
+            },
+            .explain => |target| {
+                self.column_names = explain.column_names;
+                var binder: Binder = .{ .ctx = &self.ctx, .arena = arena, .schema = self.db.schema, .parameters = &self.parameters };
+                // 表を読み書きしない文には、計画の行がない
+                const is_data = switch (target.*) {
+                    .select, .insert, .update, .delete => true,
+                    else => false,
+                };
+                self.action = .{ .explain = if (is_data) try explain.rows(arena, try program.Action.compile(&binder, target)) else &.{} };
                 return;
             },
             else => {
@@ -597,7 +611,7 @@ pub const Statement = struct {
 
     fn writes(self: *const Statement) bool {
         return switch (self.action) {
-            .empty, .query => false,
+            .empty, .query, .explain => false,
             .mutation => true,
             .command => |command| switch (command.*) {
                 .pragma => |definition| pragma.isWrite(definition.name, definition.argument != null),
@@ -625,6 +639,7 @@ pub const Statement = struct {
         self.ctx.parameters = self.bound;
         switch (self.action) {
             .empty => {},
+            .explain => |rows| self.rows = rows,
             .query => |query| {
                 try db.active.append(db.gpa, self);
                 try query.open();

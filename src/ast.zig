@@ -445,4 +445,6 @@ pub const Statement = union(enum) {
     /// 対象の名前。null なら全体
     reindex: ?[]const u8,
     analyze: ?[]const u8,
+    /// EXPLAIN QUERY PLAN の対象の文
+    explain: *Statement,
 };

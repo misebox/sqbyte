@@ -95,8 +95,11 @@ sqbyte は SQLite の主要機能を Zig で実装した組み込み SQL デー�
 - `RIGHT` / `FULL JOIN`
 - JSON 関数、ウィンドウ関数
 - 生成列、`WITHOUT ROWID`
+- `EXPLAIN QUERY PLAN`
 
 完了条件: 対象機能の結果が SQLite と一致する。
+
+`EXPLAIN QUERY PLAN` は、sqbyte のプランナーが選んだ計画を返す。計画の作り方が SQLite と違うので、行が SQLite と一致するのは同じ計画を選んだときだけ。違いは README の「対応範囲」にまとめている。
 
 JSON 関数は、ビルドオプション `-Djson=false` でバイナリから外せる。
 
@@ -110,7 +113,7 @@ JSON5 の入力は、読むときに標準の JSON に直す。そのため、�
 - WAL モードの DB を、`-shm` ファイルに書き込めない環境で開くこと
 - 副問い合わせから外側の問い合わせの集約を参照する式
 - JSONB、`json_error_position()`、`json_each` / `json_tree` の隠し列 (`json`、`root`)
-- スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN`、`ANALYZE` の統計
+- スキーマを読む PRAGMA (`table_info`、`table_xinfo`、`table_list`、`index_list`、`index_info`、`foreign_key_list`、`database_list`) 以外の `pragma_*()` テーブル値関数、`EXPLAIN` (`EXPLAIN QUERY PLAN` は対応する)、`ANALYZE` の統計
 - `INTERSECT`、`EXCEPT`、`ORDER BY` の照合順序が列と違う `UNION`、ウィンドウ関数の 1 つの区切りで、行を一時ファイルに出すこと (全ての行をメモリーに置く)
 - インデックスのない結合で、ハッシュ表を一時ファイルに出すこと (行ごとに 16 バイトをメモリーに置く)
 - 結合、集約、`DISTINCT` を含む `SELECT` や、`INTERSECT`、`EXCEPT` を、インデックスの順に読んで併合すること (全ての行を並べ替える。併合するのは、1 つの表を読むだけの `SELECT` を `UNION` だけでつないだもの)

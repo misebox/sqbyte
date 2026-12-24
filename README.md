@@ -185,8 +185,6 @@ sqbyte-web app.db --host 0.0.0.0 --allow-host db.example   # ほかのマシン�
 
 `PRAGMA journal_mode = WAL` を実行すると、書き込み中も他の接続が読み取れる。この設定は DB ファイルに残る。`PRAGMA synchronous = NORMAL` と組み合わせるとコミットが速くなるが、電源が落ちたときに直前のコミットを失うことがある。WAL モードの DB は、同じマシンのプロセスだけで共有できる。
 
-未対応の機能は [`docs/milestones.md`](docs/milestones.md) にまとめている。
-
 ## サイズと速度
 
 macOS (Apple Silicon)、SQLite 3.55.0 と比較。

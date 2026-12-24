@@ -3,6 +3,9 @@
 zig-out/
 zig-pkg/
 
+# リリースのファイル (scripts/release.sh build)
+/dist/
+
 # sqbyte-web の画面
 web/ui/node_modules/
 web/ui/dist/

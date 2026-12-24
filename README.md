@@ -4,6 +4,24 @@ SQLite の主要機能を Zig で実装した、組み込み SQL データベー
 
 sqbyte は SQLite プロジェクトとは関係のない独立した実装で、SQLite のコードを含まない。
 
+## リリースから入れる
+
+[GitHub のリリース](https://github.com/misebox/sqbyte/releases) に、速度優先でビルドした次のファイルがある。
+
+| ファイル | 中身 |
+| --- | --- |
+| `sqbyte-版-x86_64-linux.tar.gz`、`sqbyte-版-aarch64-macos.tar.gz` | `bin/` に CLI と sqbyte-web、`lib/` に C の静的・動的ライブラリ、`include/` にヘッダー |
+| `sqbyte-版-wasm.tar.gz` | `sqbyte.wasm` と `sqbyte.js` |
+| `sqbyte-版-SHA256SUMS` | 上のファイルの SHA-256 |
+
+```sh
+shasum -a 256 -c sqbyte-0.3.1-SHA256SUMS --ignore-missing
+tar -xzf sqbyte-0.3.1-aarch64-macos.tar.gz
+install -m 755 sqbyte-0.3.1-aarch64-macos/bin/* ~/.local/bin/
+```
+
+Windows では、まだビルドできない。
+
 ## ビルド
 
 Zig 0.17.1 が必要。
@@ -28,6 +46,15 @@ PREFIX=/usr/local scripts/install.sh   # /usr/local/bin に入れる
 ```
 
 sqbyte-web のビルドには bun が要る（[sqbyte-web](#sqbyte-web)）。
+
+リリースのファイルは `scripts/release.sh` で作る。
+
+```sh
+scripts/release.sh build    # dist/ にリリースのファイルを作る
+scripts/release.sh patch    # build が通ったら、build.zig.zon の版を上げて commit する (major、minor も)
+```
+
+`main` に push すると、`.github/workflows/release.yml` が、版のタグがまだなければ、テストと `scripts/release.sh build` を実行し、タグとリリースを作ってファイルを付ける。手動で実行すると、ビルドしたファイルを workflow の artifact にするだけで、タグとリリースは作らない。
 
 ## CLI
 

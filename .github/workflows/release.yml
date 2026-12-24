@@ -1,11 +1,18 @@
 name: release
 
+# push: 版のタグがまだなければ、ビルドしてタグとリリースを作る
+# workflow_dispatch: ビルドして dist/ を workflow の artifact にするだけ
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -17,6 +24,8 @@ jobs:
 
       - name: Read versions from build.zig.zon
         id: zon
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           read_field() { sed -n "s/^ *\.$1 = \"\(.*\)\",\$/\1/p" build.zig.zon; }
           version=$(read_field version)
@@ -24,27 +33,43 @@ jobs:
           test -n "$version" && test -n "$zig"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "zig=$zig" >> "$GITHUB_OUTPUT"
-          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
-            echo "released=true" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = workflow_dispatch ] || ! git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "released=false" >> "$GITHUB_OUTPUT"
+            echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: mlugg/setup-zig@v2
-        if: steps.zon.outputs.released == 'false'
+        if: steps.zon.outputs.build == 'true'
         with:
           version: ${{ steps.zon.outputs.zig }}
 
+      - uses: oven-sh/setup-bun@v2.2.0
+        if: steps.zon.outputs.build == 'true'
+
       - name: Test
-        if: steps.zon.outputs.released == 'false'
+        if: steps.zon.outputs.build == 'true'
         run: zig build test
 
+      - name: Build the release files
+        if: steps.zon.outputs.build == 'true'
+        run: scripts/release.sh build
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      # 下書きにファイルを全部付けてから公開する。公開したときにタグができる
       - name: Create the tag and the release
-        if: steps.zon.outputs.released == 'false'
+        if: github.event_name == 'push' && steps.zon.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.zon.outputs.tag }}
         run: |
           previous=$(git describe --tags --abbrev=0 2> /dev/null || true)
           git log --no-merges --pretty='- %s (%h)' ${previous:+"$previous..HEAD"} > notes.md
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md dist/*
+          gh release edit "$TAG" --draft=false

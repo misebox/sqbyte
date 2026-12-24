@@ -132,6 +132,10 @@ test "式と型変換" {
     try expectFresh("SELECT substr('héllo', -4, 2), instr('abc', 'c'), round(2.567, 2), typeof(x'00'), printf('%05.1f|%s', 3.14159, 'z')", "él|3|2.57|blob|003.1|z");
     try expectFresh("SELECT date('2024-01-31', '+1 month'), strftime('%Y-%j', '2024-12-31'), unixepoch('1970-01-02')", "2024-03-02|2024-366|86400");
     try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
+    // STRICT 表の ANY 列は値を変えない。STRICT でない表の ANY は NUMERIC
+    const strict_any = "CREATE TABLE s(a ANY, b ANY DEFAULT '7') STRICT; INSERT INTO s(a) VALUES('1'), (' 2 '); INSERT INTO s(a) SELECT '-0.0';";
+    try expectFresh(strict_any ++ "UPDATE s SET a = '1.0' WHERE a = '1'; SELECT typeof(a), a, typeof(b), a = 1 FROM s", "text|1.0|text|0\ntext| 2 |text|0\ntext|-0.0|text|0");
+    try expectFresh("CREATE TABLE n(a ANY); INSERT INTO n VALUES('1.0'), (' 2 '); SELECT typeof(a), a FROM n", "integer|1\ninteger|2");
 }
 
 test "ウィンドウ関数" {
@@ -197,6 +201,15 @@ test "制約と UPSERT" {
     try expectFresh(setup ++ "INSERT OR REPLACE INTO t(k, n) VALUES('A', 1); INSERT OR IGNORE INTO t(k) VALUES('a'); SELECT * FROM t", "2|A|1");
     try expectFresh(setup ++ "INSERT INTO t(k, n) VALUES('A', 5) ON CONFLICT(k) DO UPDATE SET n = n + excluded.n RETURNING id, n", "1|12");
     try expectFresh(setup ++ "CREATE UNIQUE INDEX p ON t(n) WHERE id > 1; INSERT INTO t(n) VALUES(7); INSERT INTO t(n) VALUES(7)", "error: UNIQUE constraint failed: t.n");
+}
+
+test "rowid の別名がある表の INSERT は、rowid の名前の列にも値を入れる" {
+    const setup = "CREATE TABLE k(id INTEGER PRIMARY KEY, v);";
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES(5, 1); INSERT INTO k(oid, v) SELECT '6', 2; SELECT id, rowid, v FROM k", "5|5|1\n6|6|2");
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES('x', 1)", "error: datatype mismatch");
+    // 両方を書いたら、後に書いたほうを使う
+    try expectFresh(setup ++ "INSERT INTO k(id, _rowid_, v) VALUES(1, 2, 0), (NULL, 3, 0); INSERT INTO k(rowid, id, v) VALUES(8, 9, 0); SELECT id FROM k", "2\n3\n9");
+    try expectFresh(setup ++ "INSERT INTO k VALUES(5, 1); INSERT INTO k(rowid, v) VALUES(5, 2) ON CONFLICT DO UPDATE SET v = excluded.rowid * 10 + excluded.v; SELECT * FROM k", "5|52");
 }
 
 test "ビュー・トリガー・外部キー" {

@@ -1,22 +1,45 @@
-import { createMemo, createSignal, For, Match, onCleanup, onSettled, Show, Switch } from "solid-js";
+import { createMemo, createSignal, Match, onCleanup, onSettled, Show, Switch } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api, type DatabaseInfo, type ExportFormat, type Structure, type View } from "./api";
 import { CommandPalette, type Command } from "./CommandPalette";
-import { Alert, Badge, Button, Kbd, Spinner, Tab, TabList, TabPanel, Tabs } from "./components/ui";
+import {
+  Alert,
+  Badge,
+  Button,
+  IconButton,
+  Kbd,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  Spinner,
+  Tab,
+  TabList,
+  TabPanel,
+  Tabs,
+} from "./components/ui";
 import { fileNameOf, safeFileName, saveBlob } from "./download";
-import { ErView } from "./ErView";
+import { ErView, type ErCommands } from "./ErView";
+import { MoreIcon, SidebarIcon } from "./icons";
 import { ImportDialog } from "./ImportDialog";
 import { changeCount, emptyPending, type Pending } from "./pending";
+import { SideMenu, type SideSection } from "./SideMenu";
 import { SqlEditor, type SqlEditorCommands } from "./SqlEditor";
 import { StructureView } from "./StructureView";
 import { TableView, type TableCommands } from "./TableView";
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "failed"; message: string };
-type Selection = { kind: "sql" } | { kind: "er" } | { kind: "table"; name: string };
+type Screen = "data" | "sql" | "diagram";
 
 const MOD = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl";
 /** How long to wait before asking again when /api/changes fails, for example while the server restarts. */
 const RETRY_MS = 3000;
+const MIN_SIDE_WIDTH = 160;
+const MAX_SIDE_WIDTH = 480;
+const DEFAULT_SIDE_WIDTH = 232;
+/** How far an arrow key on the divider moves it, in pixels. */
+const SIDE_WIDTH_STEP = 16;
+/** Narrower windows start with the side menu closed, to leave room for the table. */
+const SIDE_OPEN_QUERY = "(min-width: 720px)";
 
 function settle<T>(result: PromiseSettledResult<T>): Load<T> {
   if (result.status === "fulfilled") return { status: "ready", value: result.value };
@@ -51,15 +74,42 @@ function prefersDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
+/** Whether a typed character belongs to the focused element rather than to a page shortcut. */
+function takesTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target.isContentEditable ||
+    target.closest("[data-takes-typing]") !== null
+  );
+}
+
+/** Keys typed in a dialog or a menu belong to it, not to the page behind. */
+function isInOverlay(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('[role="dialog"], [role="menu"]') !== null;
+}
+
+function countLabel(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 /** notice is shown once when the app opens, or not at all when empty. onSignOut is given when the server asks for a password. */
 export function App(props: { notice: string; onSignOut: (() => void) | undefined }) {
   const [openNotice, setOpenNotice] = createSignal(props.notice);
   const [info, setInfo] = createSignal<Load<DatabaseInfo>>({ status: "loading" });
-  const [selection, setSelection] = createSignal<Selection>({ kind: "sql" });
+  const [screen, setScreen] = createSignal<Screen>("sql");
+  const [selectedTable, setSelectedTable] = createSignal<string>();
   const [tab, setTab] = createSignal("rows");
   const [structure, setStructure] = createSignal<Load<Structure>>({ status: "loading" });
   const [isDark, setIsDark] = createSignal(prefersDark());
   const [hasOpenedEr, setHasOpenedEr] = createSignal(false);
+  const [erCommands, setErCommands] = createSignal<ErCommands>();
+  const [diagramSelection, setDiagramSelection] = createSignal<string>();
+  const [isSideOpen, setIsSideOpen] = createSignal(window.matchMedia(SIDE_OPEN_QUERY).matches);
+  const [sideWidth, setSideWidth] = createSignal(DEFAULT_SIDE_WIDTH);
+  const [isMenuOpen, setIsMenuOpen] = createSignal(false);
   const [schemaRevision, setSchemaRevision] = createSignal(0);
   const [externalRevision, setExternalRevision] = createSignal(0);
   const [sql, setSql] = createSignal("");
@@ -76,6 +126,7 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
   const watcher = new AbortController();
   let isWatching = false;
   let openCount = 0;
+  let sideFilter: HTMLInputElement | undefined;
   onCleanup(() => watcher.abort());
 
   async function loadInfo() {
@@ -130,14 +181,19 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
     });
   }
 
-  function openEr() {
-    setHasOpenedEr(true);
-    setSelection({ kind: "er" });
+  function showScreen(next: Screen) {
+    if (next === "diagram") setHasOpenedEr(true);
+    setScreen(next);
   }
 
   function openSql() {
-    setSelection({ kind: "sql" });
+    showScreen("sql");
     queueMicrotask(() => sqlCommands()?.focus());
+  }
+
+  function chooseScreen(value: string) {
+    if (value === "sql") openSql();
+    else if (value === "data" || value === "diagram") showScreen(value);
   }
 
   function handleWrite() {
@@ -155,10 +211,17 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
   async function openTable(name: string, view?: View) {
     if (view) setViews((known) => new Map(known).set(name, view));
     setTab("rows");
+    showScreen("data");
     if (selectedTable() === name) return;
-    setSelection({ kind: "table", name });
+    setSelectedTable(name);
     setStructure({ status: "loading" });
     await loadStructure(name);
+  }
+
+  /** On the diagram, a name in the side menu moves to that table; elsewhere it opens the table. */
+  function pickFromSide(name: string) {
+    if (screen() === "diagram") erCommands()?.goTo(name);
+    else void openTable(name);
   }
 
   function copySql(text: string) {
@@ -192,10 +255,53 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
     setImportTable({ table: selectedTable() });
   }
 
+  function focusSideFilter() {
+    setIsSideOpen(true);
+    queueMicrotask(() => sideFilter?.focus());
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
-    if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      setIsPaletteOpen((open) => !open);
+      return;
+    }
+    if (takesTyping(event.target) || isInOverlay(event.target)) return;
+    if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      focusSideFilter();
+    } else if (screen() === "diagram") {
+      erCommands()?.handleKey(event);
+    }
+  }
+
+  function resizeSide(event: PointerEvent) {
+    if (event.button !== 0) return;
+    const handle = event.currentTarget;
+    if (!(handle instanceof HTMLElement)) return;
+    handle.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = sideWidth();
+    const move = (moved: PointerEvent) => setSideWidth(clampSideWidth(startWidth + moved.clientX - startX));
+    const stop = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", stop);
+      handle.removeEventListener("pointercancel", stop);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", stop);
+    handle.addEventListener("pointercancel", stop);
+  }
+
+  function clampSideWidth(width: number): number {
+    return Math.min(MAX_SIDE_WIDTH, Math.max(MIN_SIDE_WIDTH, width));
+  }
+
+  function handleDividerKey(event: KeyboardEvent) {
+    const by = event.key === "ArrowLeft" ? -SIDE_WIDTH_STEP : event.key === "ArrowRight" ? SIDE_WIDTH_STEP : 0;
+    if (by === 0) return;
     event.preventDefault();
-    setIsPaletteOpen((open) => !open);
+    setSideWidth((width) => clampSideWidth(width + by));
   }
 
   onSettled(() => {
@@ -205,20 +311,29 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
   });
   onCleanup(() => window.removeEventListener("keydown", handleKeyDown, true));
 
-  const selectedTable = () => {
-    const current = selection();
-    return current.kind === "table" ? current.name : undefined;
-  };
   const readyInfo = () => {
     const current = info();
     return current.status === "ready" ? current.value : undefined;
   };
   const isReadOnly = () => readyInfo()?.readOnly ?? false;
+  const hasUnsaved = (name: string) => changeCount(pendings().get(name) ?? emptyPending) > 0;
+
+  const sections = createMemo((): SideSection[] => {
+    const tables = readyInfo()?.tables ?? [];
+    const section = (id: string, label: string, type: "table" | "view") => ({
+      id,
+      label,
+      items: tables
+        .filter((table) => table.type === type)
+        .map((table) => ({ name: table.name, detail: countLabel(table.columns.length, "column"), unsaved: hasUnsaved(table.name) })),
+    });
+    return [section("tables", "Tables", "table"), section("views", "Views", "view")];
+  });
 
   const commands = createMemo((): Command[] => {
     const list: Command[] = [];
     const editor = (run: (commands: SqlEditorCommands) => void) => () => {
-      setSelection({ kind: "sql" });
+      showScreen("sql");
       const known = sqlCommands();
       if (known) run(known);
     };
@@ -226,17 +341,18 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
       list.push({ group: table.type === "view" ? "View" : "Table", label: table.name, run: () => void openTable(table.name) });
     }
     list.push(
+      { group: "Go to", label: "Data", run: () => showScreen("data") },
       { group: "Go to", label: "SQL editor", run: openSql },
-      { group: "Go to", label: "ER diagram", run: openEr },
+      { group: "Go to", label: "ER diagram", run: () => showScreen("diagram") },
+      { group: "Go to", label: "Filter the list of tables", shortcut: "/", run: focusSideFilter },
       { group: "SQL", label: "Run the statement under the cursor", shortcut: `${MOD} Enter`, run: editor((known) => known.run(false)) },
       { group: "SQL", label: "Run all", shortcut: `${MOD} Shift Enter`, run: editor((known) => known.run(true)) },
       { group: "SQL", label: "Explain the statement under the cursor", run: editor((known) => known.explain()) },
       { group: "SQL", label: "History", run: editor((known) => known.showHistory()) },
     );
     const table = selectedTable();
-    const pending = table === undefined ? undefined : pendings().get(table);
     const known = tableCommands();
-    if (table !== undefined && known && pending && changeCount(pending) > 0) {
+    if (table !== undefined && known && hasUnsaved(table)) {
       list.push(
         { group: "Edit", label: `Save changes to ${table}`, shortcut: `${MOD} S`, run: known.save },
         { group: "Edit", label: `Discard changes to ${table}`, run: known.discard },
@@ -253,79 +369,96 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
     return list;
   });
 
+  /** Runs a menu item after the menu closes, so that a dialog it opens takes the focus. */
+  const fromMenu = (run: () => void) => () => {
+    setIsMenuOpen(false);
+    queueMicrotask(run);
+  };
+
   return (
-    <div class="app">
+    <div class={["app", { "app--side-closed": !isSideOpen() }]} style={{ "--side-width": `${sideWidth()}px` }}>
       <header class="app__bar">
-        <strong>sqbyte-web</strong>
+        <IconButton
+          size="sm"
+          variant="ghost"
+          icon={<SidebarIcon />}
+          aria-label={isSideOpen() ? "Hide the list of tables" : "Show the list of tables"}
+          aria-expanded={isSideOpen() ? "true" : "false"}
+          aria-controls="side-menu"
+          onClick={() => setIsSideOpen((open) => !open)}
+        />
         <Show when={readyInfo()}>
           {(ready) => (
-            <>
-              <span class="app__file">{ready().file}</span>
-              <Show when={ready().readOnly}>
-                <Badge variant="warning">read-only</Badge>
-              </Show>
-            </>
+            <span class="app__file" title={ready().file}>
+              {ready().file}
+            </span>
           )}
         </Show>
+        <Show when={isReadOnly()}>
+          <Badge variant="warning">read-only</Badge>
+        </Show>
+        <Tabs value={screen()} onChange={chooseScreen} class="app__screens">
+          <TabList aria-label="Screen">
+            <Tab value="data">Data</Tab>
+            <Tab value="sql">SQL</Tab>
+            <Tab value="diagram">Diagram</Tab>
+          </TabList>
+        </Tabs>
         <span class="app__spacer" />
-        <Button variant="ghost" size="sm" onClick={() => setIsPaletteOpen(true)} title="Tables, views and actions from the keyboard">
-          Commands <Kbd>{MOD}</Kbd> <Kbd>K</Kbd>
+        <Button variant="ghost" size="sm" onClick={() => setIsPaletteOpen(true)} aria-label="Commands" title="Tables, views and actions from the keyboard">
+          <Kbd>{MOD}</Kbd>
+          <Kbd>K</Kbd>
         </Button>
-        <Show when={!isReadOnly()}>
-          <Button variant="ghost" size="sm" onClick={openImport}>
-            Import…
-          </Button>
-        </Show>
-        <Button variant="ghost" size="sm" onClick={downloadDatabase} title="A copy of the database file">
-          Download DB
-        </Button>
-        <Button variant="ghost" size="sm" onClick={() => applyTheme(!isDark())}>
-          {isDark() ? "Light" : "Dark"}
-        </Button>
-        <Show when={props.onSignOut}>
-          {(signOut) => (
-            <Button variant="ghost" size="sm" onClick={() => signOut()()}>
-              Sign out
-            </Button>
-          )}
-        </Show>
-      </header>
-      <nav class="app__side" aria-label="Tables">
-        <button
-          type="button"
-          class={["side-item", { "side-item--active": selection().kind === "sql" }]}
-          onClick={() => setSelection({ kind: "sql" })}
+        <Menu
+          open={isMenuOpen()}
+          onOpenChange={setIsMenuOpen}
+          placement="bottom-end"
+          trigger={<MoreIcon />}
+          triggerLabel="More actions"
+          triggerVariant="ghost"
+          triggerSize="sm"
         >
-          SQL
-        </button>
-        <button type="button" class={["side-item", { "side-item--active": selection().kind === "er" }]} onClick={openEr}>
-          ER diagram
-        </button>
+          <Show when={!isReadOnly()}>
+            <MenuItem onSelect={fromMenu(openImport)}>Import CSV or JSON…</MenuItem>
+          </Show>
+          <MenuItem onSelect={fromMenu(downloadDatabase)}>Download the database file</MenuItem>
+          <MenuItem onSelect={fromMenu(() => applyTheme(!isDark()))}>{isDark() ? "Light theme" : "Dark theme"}</MenuItem>
+          <Show when={props.onSignOut}>
+            {(signOut) => (
+              <>
+                <MenuSeparator />
+                <MenuItem onSelect={fromMenu(() => signOut()())}>Sign out</MenuItem>
+              </>
+            )}
+          </Show>
+        </Menu>
+      </header>
+      <nav class="app__side" id="side-menu" aria-label="Database contents" hidden={!isSideOpen()}>
         <LoadView load={info()}>
-          {(value) => (
-            <For each={value.tables} fallback={<p class="muted side-note">No tables</p>}>
-              {(table) => (
-                <button
-                  type="button"
-                  class={["side-item", { "side-item--active": selectedTable() === table.name }]}
-                  onClick={() => void openTable(table.name)}
-                  title={`${table.columns.length} columns`}
-                >
-                  <span class="side-item__name">{table.name}</span>
-                  <Show when={table.type === "view"}>
-                    <span class="side-item__kind">view</span>
-                  </Show>
-                  <Show when={changeCount(pendings().get(table.name) ?? emptyPending) > 0}>
-                    <span class="side-item__unsaved" title="Unsaved changes">
-                      ●
-                    </span>
-                  </Show>
-                </button>
-              )}
-            </For>
+          {() => (
+            <SideMenu
+              sections={sections()}
+              current={screen() === "diagram" ? diagramSelection() : selectedTable()}
+              onPick={pickFromSide}
+              onFilterRef={(input) => (sideFilter = input)}
+            />
           )}
         </LoadView>
       </nav>
+      <Show when={isSideOpen()}>
+        <div
+          class="app__divider"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Width of the list of tables"
+          aria-valuenow={sideWidth()}
+          aria-valuemin={MIN_SIDE_WIDTH}
+          aria-valuemax={MAX_SIDE_WIDTH}
+          tabindex="0"
+          onPointerDown={resizeSide}
+          onKeyDown={handleDividerKey}
+        />
+      </Show>
       <main class="app__main">
         <Show when={openNotice()}>
           <Alert variant="info" class="app__notice" onDismiss={() => setOpenNotice("")}>
@@ -337,7 +470,7 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
             {notice()}
           </Alert>
         </Show>
-        <div class="app__panel" hidden={selection().kind !== "sql"}>
+        <div class="app__panel" hidden={screen() !== "sql"}>
           <SqlEditor
             sql={sql()}
             onSqlChange={setSql}
@@ -348,52 +481,71 @@ export function App(props: { notice: string; onSignOut: (() => void) | undefined
           />
         </div>
         <Show when={hasOpenedEr()}>
-          <div class="app__panel" hidden={selection().kind !== "er"}>
+          <div class="app__panel" hidden={screen() !== "diagram"}>
             <ErView
               revision={schemaRevision() + externalRevision()}
               isDark={isDark()}
               fileName={readyInfo()?.file ?? ""}
+              selected={diagramSelection()}
+              onSelect={setDiagramSelection}
               onOpenTable={(name) => void openTable(name)}
+              onCommands={setErCommands}
             />
           </div>
         </Show>
-        <Show when={selectedTable()} keyed>
-          {(name) => (
-            <Tabs value={tab()} onChange={setTab} class="app__panel">
-              <TabList>
-                <Tab value="rows">Rows</Tab>
-                <Tab value="structure">Structure</Tab>
-              </TabList>
-              <TabPanel value="rows" class="app__tab-panel">
-                <LoadView load={structure()}>
-                  {(value) => (
-                    <TableView
-                      table={name}
-                      structure={value}
-                      view={views().get(name) ?? defaultView}
-                      onViewChange={(view) => setViews((known) => new Map(known).set(name, view))}
-                      pending={pendings().get(name) ?? emptyPending}
-                      onPendingChange={(pending) => setPendings((known) => new Map(known).set(name, pending))}
-                      serverReadOnly={isReadOnly()}
-                      revision={schemaRevision()}
-                      externalRevision={externalRevision()}
-                      stale={staleTables().has(name)}
-                      onStaleClear={() => clearStale(name)}
-                      onCopySql={copySql}
-                      onOpenTable={(table, view) => void openTable(table, view)}
-                      onExport={(format) => exportTable(name, format)}
-                      onImport={isReadOnly() || value.type === "view" ? undefined : openImport}
-                      onCommands={setTableCommands}
-                    />
-                  )}
-                </LoadView>
-              </TabPanel>
-              <TabPanel value="structure" class="app__tab-panel">
-                <LoadView load={structure()}>{(value) => <StructureView structure={value} />}</LoadView>
-              </TabPanel>
-            </Tabs>
-          )}
-        </Show>
+        <div class="app__panel" hidden={screen() !== "data"}>
+          <Show
+            when={selectedTable()}
+            keyed
+            fallback={
+              <div class="app__empty">
+                <p>Pick a table or a view in the list to see its rows.</p>
+                <p class="muted">
+                  Press <Kbd>/</Kbd> to filter the list by name.
+                </p>
+              </div>
+            }
+          >
+            {(name) => (
+              <Tabs value={tab()} onChange={setTab} class="app__panel">
+                <div class="app__table-head">
+                  <h2 class="app__table-name">{name}</h2>
+                  <TabList>
+                    <Tab value="rows">Rows</Tab>
+                    <Tab value="structure">Structure</Tab>
+                  </TabList>
+                </div>
+                <TabPanel value="rows" class="app__tab-panel">
+                  <LoadView load={structure()}>
+                    {(value) => (
+                      <TableView
+                        table={name}
+                        structure={value}
+                        view={views().get(name) ?? defaultView}
+                        onViewChange={(view) => setViews((known) => new Map(known).set(name, view))}
+                        pending={pendings().get(name) ?? emptyPending}
+                        onPendingChange={(pending) => setPendings((known) => new Map(known).set(name, pending))}
+                        serverReadOnly={isReadOnly()}
+                        revision={schemaRevision()}
+                        externalRevision={externalRevision()}
+                        stale={staleTables().has(name)}
+                        onStaleClear={() => clearStale(name)}
+                        onCopySql={copySql}
+                        onOpenTable={(table, view) => void openTable(table, view)}
+                        onExport={(format) => exportTable(name, format)}
+                        onImport={isReadOnly() || value.type === "view" ? undefined : openImport}
+                        onCommands={setTableCommands}
+                      />
+                    )}
+                  </LoadView>
+                </TabPanel>
+                <TabPanel value="structure" class="app__tab-panel">
+                  <LoadView load={structure()}>{(value) => <StructureView structure={value} />}</LoadView>
+                </TabPanel>
+              </Tabs>
+            )}
+          </Show>
+        </div>
       </main>
       <CommandPalette open={isPaletteOpen()} onClose={() => setIsPaletteOpen(false)} commands={commands()} />
       <Show when={importTable()}>

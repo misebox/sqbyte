@@ -1,3 +1,59 @@
+/* ---- Colours and type ----
+   Colour goes only to what is selected (key), to unsaved edits (unsaved) and to errors (soluid's danger).
+   The soluid tokens are pointed at these, so the components follow. */
+
+:root {
+  --ground: #f3f5f7;
+  --surface: #ffffff;
+  --ink: #1c2530;
+  --quiet: #66727f;
+  --rule: #d8dee4;
+  --key: #1f7a8c;
+  --unsaved: #b7791f;
+}
+
+[data-theme="dark"] {
+  --ground: #14181d;
+  --surface: #1b2027;
+  --ink: #e3e8ed;
+  --quiet: #8a96a3;
+  --rule: #2c343d;
+  --key: #4db3c4;
+  --unsaved: #e0a84a;
+}
+
+:root,
+[data-theme="dark"] {
+  --rule-strong: color-mix(in oklab, var(--rule), var(--ink) 22%);
+  --header: color-mix(in oklab, var(--surface), var(--ink) 6%);
+  --key-subtle: color-mix(in oklab, var(--key) 14%, var(--ground));
+
+  --so-bg: var(--surface);
+  --so-bg-subtle: var(--ground);
+  --so-text: var(--ink);
+  --so-text-muted: var(--quiet);
+  --so-border: var(--rule);
+  --so-color-primary-base: var(--key);
+  --so-color-warning-base: var(--unsaved);
+
+  --so-font-size-sm: 12px;
+  --so-font-size-md: 13px;
+  --so-font-size-lg: 15px;
+  --so-font-size-xl: 18px;
+
+  --motion: 180ms ease-out;
+}
+
+[data-theme="dark"] {
+  --so-color-primary-fg: var(--ground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion: 0s;
+  }
+}
+
 html,
 body {
   margin: 0;
@@ -6,6 +62,11 @@ body {
   color: var(--so-text);
   font-family: system-ui, sans-serif;
   font-size: var(--so-font-size-md);
+}
+
+.icon {
+  display: block;
+  flex-shrink: 0;
 }
 
 #app {
@@ -71,23 +132,52 @@ body {
 
 .app {
   display: grid;
-  grid-template-columns: 240px 1fr;
-  grid-template-rows: auto 1fr;
+  grid-template-columns: var(--side-width) 1fr;
+  grid-template-rows: 44px 1fr;
   height: 100%;
+}
+
+.app--side-closed {
+  grid-template-columns: 0 1fr;
 }
 
 .app__bar {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: var(--so-space-3);
-  padding: var(--so-space-2) var(--so-space-4);
-  border-bottom: 1px solid var(--so-border);
+  gap: var(--so-space-2);
+  min-width: 0;
+  padding: 0 var(--so-space-3);
+  border-bottom: 1px solid var(--rule);
+  background: var(--ground);
 }
 
 .app__file {
+  overflow: hidden;
+  max-width: 28ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: ui-monospace, monospace;
-  color: var(--so-text-muted);
+  font-size: var(--so-font-size-lg);
+  font-weight: 600;
+}
+
+/* The tabs fill the bar's height, so the selected tab's underline sits on the bar's bottom rule. */
+.app__screens {
+  display: flex;
+  align-self: stretch;
+  margin-inline-start: var(--so-space-4);
+}
+
+.app__screens .so-tab-list {
+  height: 100%;
+  overflow: visible;
+  box-shadow: none;
+}
+
+.app__screens .so-tab {
+  margin-bottom: -1px;
+  padding: 0 var(--so-space-3);
 }
 
 .app__spacer {
@@ -95,58 +185,225 @@ body {
 }
 
 .app__side {
-  overflow-y: auto;
-  padding: var(--so-space-2);
-  border-right: 1px solid var(--so-border);
-  background: var(--so-bg-subtle);
+  grid-column: 1;
+  grid-row: 2;
+  min-height: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--rule);
+  background: var(--ground);
 }
 
-.side-item {
+.app__side[hidden] {
+  display: none;
+}
+
+/* Sits on the side menu's right border and widens the area that can be grabbed. */
+.app__divider {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: end;
+  z-index: 5;
+  width: 7px;
+  margin-right: -4px;
+  cursor: col-resize;
+}
+
+.app__divider:hover,
+.app__divider:focus-visible {
+  outline: none;
+  background: linear-gradient(to right, transparent 3px, var(--key) 3px 4px, transparent 4px);
+}
+
+.app__main {
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app__empty {
+  margin: auto;
+  padding: var(--so-space-5);
+  text-align: center;
+}
+
+.app__empty p {
+  margin: 0 0 var(--so-space-2);
+}
+
+.app__table-head {
   display: flex;
-  width: 100%;
-  gap: var(--so-space-2);
-  align-items: baseline;
-  padding: var(--so-space-1) var(--so-space-2);
-  border: 0;
-  border-radius: var(--so-radius);
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
+  gap: var(--so-space-4);
+  align-items: stretch;
+  padding: 0 var(--so-space-3);
+  box-shadow: inset 0 -1px 0 var(--rule);
 }
 
-.side-item:hover {
-  background: var(--so-color-neutral-subtle, var(--so-border));
+.app__table-head .so-tab-list {
+  box-shadow: none;
 }
 
-.side-item--active {
-  background: var(--so-color-primary-subtle, var(--so-border));
+.app__table-name {
+  align-self: center;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+  font-size: var(--so-font-size-lg);
   font-weight: 600;
 }
 
-.side-item__name {
+/* ---- Side menu ---- */
+
+.side {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.side__filter {
+  padding: var(--so-space-2);
+}
+
+.side__filter .so-text-field__input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--surface);
+}
+
+.side__sections {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--so-space-2) var(--so-space-3);
+}
+
+.side__section + .side__section {
+  margin-top: var(--so-space-2);
+}
+
+.side__heading {
+  display: flex;
+  gap: var(--so-space-1);
+  align-items: center;
+  width: 100%;
+  padding: var(--so-space-1) var(--so-space-1);
+  border: 0;
+  border-radius: var(--so-radius);
+  background: none;
+  color: var(--quiet);
+  font: inherit;
+  font-size: var(--so-font-size-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.side__heading:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.side__heading:disabled {
+  cursor: default;
+}
+
+.side__chevron {
+  display: flex;
+  transition: transform var(--motion);
+}
+
+.side__chevron .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.side__chevron--open {
+  transform: rotate(90deg);
+}
+
+.side__label {
+  flex: 1;
+  text-align: start;
+}
+
+.side__count {
+  font-weight: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Rows from 1fr to 0fr animate the height without measuring it. */
+.side__fold {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion);
+}
+
+.side__fold--closed {
+  grid-template-rows: 0fr;
+}
+
+.side__list {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+}
+
+.side__fold--closed .side__list {
+  visibility: hidden;
+  transition: visibility 0s var(--motion);
+}
+
+.side__item {
+  display: flex;
+  gap: var(--so-space-2);
+  align-items: baseline;
+  padding: 3px var(--so-space-2) 3px 22px;
+  border-radius: var(--so-radius);
+  cursor: pointer;
+}
+
+.side__item:hover,
+.side__item--cursor {
+  background: color-mix(in oklab, var(--rule) 70%, var(--ground));
+}
+
+.side__item--cursor {
+  box-shadow: inset 0 0 0 1px var(--rule-strong);
+}
+
+.side__item--current,
+.side__item--current:hover {
+  background: var(--key-subtle);
+  box-shadow: inset 2px 0 0 var(--key);
+  font-weight: 600;
+}
+
+.side__name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.side-item__kind,
-.side-note {
-  color: var(--so-text-muted);
+.side__detail,
+.side__note {
+  color: var(--quiet);
   font-size: var(--so-font-size-sm);
+  font-weight: normal;
+  white-space: nowrap;
 }
 
-.side-item__unsaved {
-  margin-inline-start: auto;
-  color: var(--so-color-warning-base);
-  font-size: var(--so-font-size-sm);
+.side__note {
+  margin: var(--so-space-2);
 }
 
-.app__main {
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
+.side__unsaved {
+  color: var(--unsaved);
+  font-size: var(--so-font-size-sm);
 }
 
 .app__notice {
@@ -430,7 +687,7 @@ body {
 
 .result {
   border-collapse: collapse;
-  font-size: var(--so-font-size-sm);
+  font-size: var(--so-font-size-md);
 }
 
 .result th,
@@ -476,7 +733,7 @@ body {
   overflow: auto;
   border: 1px solid var(--so-border);
   border-radius: var(--so-radius);
-  font-size: var(--so-font-size-sm);
+  font-size: var(--so-font-size-md);
 }
 
 .block-grid__extent {
@@ -558,50 +815,151 @@ body {
 .er {
   display: flex;
   flex-direction: column;
-  gap: var(--so-space-3);
   height: 100%;
-  box-sizing: border-box;
-  padding: var(--so-space-3);
 }
 
 .er__bar {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--so-space-3);
+  gap: var(--so-space-2);
   align-items: center;
+  padding: var(--so-space-2) var(--so-space-3);
+  box-shadow: inset 0 -1px 0 var(--rule);
 }
 
 .er__details {
   display: flex;
-  gap: var(--so-space-1);
+  gap: 2px;
+  margin-inline-end: var(--so-space-2);
 }
 
-.er__focus {
+.er__hint {
+  color: var(--quiet);
+  font-size: var(--so-font-size-sm);
+}
+
+.er__selection {
   display: flex;
   gap: var(--so-space-2);
   align-items: center;
 }
 
-.er__select {
-  max-width: 240px;
-  padding: var(--so-space-1) var(--so-space-2);
-  border: 1px solid var(--so-border-control);
-  border-radius: var(--so-radius);
-  background: var(--so-bg);
-  color: var(--so-text);
-  font: inherit;
+.er__selected-name {
+  color: var(--key);
+  font-family: ui-monospace, monospace;
+  font-weight: 600;
 }
 
-.er__hint {
-  margin: 0;
-}
-
-.er__canvas {
+.er__stage {
+  position: relative;
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  border: 1px solid var(--so-border);
+  overflow: hidden;
+  background: var(--ground);
+}
+
+/* The dot grid moves and scales with the diagram; ErView sets the step and the offset. */
+.er__canvas {
+  height: 100%;
+  background-image: radial-gradient(circle, var(--rule-strong) 1px, transparent 1.5px);
+  background-size: var(--grid-step, 24px) var(--grid-step, 24px);
+  background-position: var(--grid-x, 0) var(--grid-y, 0);
+  cursor: grab;
+  touch-action: none;
+}
+
+.er__canvas:focus-visible {
+  outline: 2px solid var(--key);
+  outline-offset: -2px;
+}
+
+.er__canvas--over-table {
+  cursor: pointer;
+}
+
+.er__canvas--dragging {
+  cursor: grabbing;
+}
+
+.er__message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: var(--so-space-5);
+  pointer-events: none;
+}
+
+.er__message > * {
+  pointer-events: auto;
+}
+
+.er__save-failure {
+  position: absolute;
+  top: var(--so-space-3);
+  left: var(--so-space-3);
+  max-width: 480px;
+}
+
+.er__corner {
+  position: absolute;
+  right: var(--so-space-3);
+  bottom: var(--so-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-2);
+  align-items: flex-end;
+}
+
+.er__zoom {
+  display: flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--rule);
   border-radius: var(--so-radius);
+  background: var(--surface);
+}
+
+.er__scale {
+  min-width: 4.5em;
+  height: var(--so-control-height-sm);
+  border: 0;
+  border-radius: var(--so-radius);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--so-font-size-sm);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.er__scale:hover {
+  background: var(--so-color-neutral-subtle);
+}
+
+.minimap {
+  display: block;
+  border: 1px solid var(--rule);
+  border-radius: var(--so-radius);
+  background: var(--surface);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.minimap__entity {
+  fill: var(--rule);
+}
+
+.minimap__entity--selected {
+  fill: var(--key);
+}
+
+.minimap__frame {
+  fill: color-mix(in oklab, var(--key) 10%, transparent);
+  stroke: var(--key);
+  stroke-width: 1.5;
 }
 
 /* ---- SQL editor ---- */

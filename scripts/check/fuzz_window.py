@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 
-from paths import SQBYTE, SQLITE, run_directory
+from paths import SQBYTE, SQLITE, cli, run_directory
 
 S = run_directory() + "/"
 seed, n, show = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -116,7 +116,7 @@ with open(S + "wz.sql", "w") as out:
 
 
 def run(program):
-    x = subprocess.run([program, ":memory:"], stdin=open(S + "wz.sql", "rb"), capture_output=True)
+    x = subprocess.run([*cli(program), ":memory:"], stdin=open(S + "wz.sql", "rb"), capture_output=True)
     d = {}
     for b in ("\n" + x.stdout.decode(errors="replace")).split("\n#")[1:]:
         h, _, rows = b.partition("\n")

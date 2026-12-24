@@ -11,6 +11,9 @@
     "Table",
     "Tabs",
     "Dialog",
-    "Select"
+    "Select",
+    "IconButton",
+    "TextField",
+    "Menu"
   ]
 }

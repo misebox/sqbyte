@@ -3,7 +3,7 @@
 安全性の検査が入ったビルド (zig build -Doptimize=safe) で実行する"""
 import collections, random, shutil, subprocess, sys
 
-from paths import SQBYTE as ENGINE, SQLITE, run_directory
+from paths import SQBYTE as ENGINE, SQLITE, cli, run_directory
 
 S = run_directory()
 SEED = S + "/seed.db"
@@ -11,7 +11,7 @@ SQL = """PRAGMA integrity_check; SELECT count(*), sum(a), max(length(b)) FROM t;
 UPDATE t SET b = b || 'y' WHERE id % 3 = 0; DELETE FROM t WHERE id % 4 = 0; INSERT INTO t(a,b) SELECT a, zeroblob(3000) FROM t LIMIT 20; DROP INDEX tb; VACUUM; DROP TABLE t;"""
 BUILD = f"PRAGMA auto_vacuum={sys.argv[3] if len(sys.argv) > 3 else 0};" + """PRAGMA page_size=1024; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b);
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<300) INSERT INTO t SELECT n, n%17, substr(hex(zeroblob(n*7)), 1, n*6) || n FROM c; DELETE FROM t WHERE id BETWEEN 50 AND 90;"""
-subprocess.run([SQLITE, SEED, BUILD], check=True)
+subprocess.run([*cli(SQLITE), SEED, BUILD], check=True)
 original = open(SEED, "rb").read()
 random.seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
 results = collections.Counter()

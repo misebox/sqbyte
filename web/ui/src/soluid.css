@@ -1154,3 +1154,254 @@ body {
   font-size: var(--so-font-size-lg);
 }
 
+
+/* IconButton.css */
+.so-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--so-radius);
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+  user-select: none;
+  padding: 0;
+}
+
+.so-icon-button:disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+/* --- Sizes (square) --- */
+
+.so-icon-button--sm {
+  width: var(--so-control-height-sm);
+  height: var(--so-control-height-sm);
+  font-size: var(--so-font-size-sm);
+}
+
+.so-icon-button--md {
+  width: var(--so-control-height-md);
+  height: var(--so-control-height-md);
+  font-size: var(--so-font-size-md);
+}
+
+.so-icon-button--lg {
+  width: var(--so-control-height-lg);
+  height: var(--so-control-height-lg);
+  font-size: var(--so-font-size-lg);
+}
+
+/* --- Variants --- */
+
+.so-icon-button--primary {
+  background-color: var(--so-color-primary-base);
+  color: var(--so-color-primary-fg);
+}
+.so-icon-button--primary:hover:not(:disabled) {
+  background-color: var(--so-color-primary-hover);
+}
+.so-icon-button--primary:active:not(:disabled) {
+  background-color: var(--so-color-primary-active);
+}
+
+.so-icon-button--neutral {
+  background-color: transparent;
+  color: var(--so-text);
+  border-color: var(--so-color-neutral-border);
+}
+.so-icon-button--neutral:hover:not(:disabled) {
+  background-color: var(--so-color-neutral-subtle);
+}
+.so-icon-button--neutral:active:not(:disabled) {
+  background-color: var(--so-color-neutral-border);
+}
+
+.so-icon-button--danger {
+  background-color: var(--so-color-danger-base);
+  color: var(--so-color-danger-fg);
+}
+.so-icon-button--danger:hover:not(:disabled) {
+  background-color: var(--so-color-danger-hover);
+}
+.so-icon-button--danger:active:not(:disabled) {
+  background-color: var(--so-color-danger-active);
+}
+
+.so-icon-button--ghost {
+  background-color: transparent;
+  color: var(--so-text);
+}
+.so-icon-button--ghost:hover:not(:disabled) {
+  background-color: var(--so-color-neutral-subtle);
+}
+.so-icon-button--ghost:active:not(:disabled) {
+  background-color: var(--so-color-neutral-border);
+}
+
+
+/* TextField.css */
+.so-text-field__input {
+  width: 100%;
+  border: 1px solid var(--so-border-control);
+  border-radius: var(--so-radius);
+  background-color: var(--so-bg);
+  color: var(--so-text);
+  font-family: inherit;
+  line-height: var(--so-line-height);
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+  box-sizing: border-box;
+}
+
+.so-text-field__input::placeholder {
+  color: var(--so-text-muted);
+}
+
+.so-text-field__input:focus {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+.so-text-field__input:disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+.so-text-field__input[aria-invalid="true"] {
+  border-color: var(--so-color-danger-base);
+}
+
+.so-text-field__input[aria-invalid="true"]:focus {
+  outline-color: var(--so-color-danger-base);
+  border-color: transparent;
+}
+
+/* --- Sizes --- */
+
+.so-text-field__input--sm {
+  height: var(--so-control-height-sm);
+  padding: 0 var(--so-space-2);
+  font-size: var(--so-font-size-sm);
+}
+
+.so-text-field__input--md {
+  height: var(--so-control-height-md);
+  padding: 0 var(--so-space-3);
+  font-size: var(--so-font-size-md);
+}
+
+.so-text-field__input--lg {
+  height: var(--so-control-height-lg);
+  padding: 0 var(--so-space-4);
+  font-size: var(--so-font-size-lg);
+}
+
+
+/* Menu.css */
+.so-menu-anchor {
+  display: inline-flex;
+  position: relative;
+}
+
+/* A trigger given a Button look keeps Button's styles. */
+.so-menu-trigger:not(.so-button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* An icon alone is smaller than the 24px a pressable target has to clear. */
+  min-width: 24px;
+  min-height: 24px;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.so-menu {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: var(--so-z-overlay);
+  background-color: var(--so-bg);
+  border: 1px solid var(--so-border);
+  border-radius: var(--so-radius);
+  box-shadow: var(--so-shadow-md);
+  padding: var(--so-space-1) 0;
+  min-width: 160px;
+  animation: so-menu-in 0.15s ease-out;
+}
+
+/* Portalled to <body>, so it sits at the document origin until floating-ui
+   writes its coordinates. Hidden until then. */
+.so-menu:not([data-so-placed]) {
+  visibility: hidden;
+}
+
+@keyframes so-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --- MenuItem --- */
+
+.so-menu-item {
+  display: flex;
+  align-items: center;
+  padding: var(--so-space-2) var(--so-space-3);
+  font-size: var(--so-font-size-md);
+  color: var(--so-text);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.1s;
+}
+
+.so-menu-item:hover,
+.so-menu-item:focus-visible {
+  background-color: var(--so-color-neutral-subtle);
+}
+
+.so-menu-item:focus-visible {
+  outline: 2px solid var(--so-ring);
+  outline-offset: -2px;
+}
+
+.so-menu-item--disabled {
+  opacity: var(--so-disabled-opacity);
+  cursor: not-allowed;
+}
+
+.so-menu-item--disabled:hover,
+.so-menu-item--disabled:focus-visible {
+  background-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .so-menu {
+    animation: none;
+  }
+}
+
+/* --- MenuSeparator --- */
+
+.so-menu-separator {
+  height: 1px;
+  background-color: var(--so-border);
+  margin: var(--so-space-1) 0;
+}
+

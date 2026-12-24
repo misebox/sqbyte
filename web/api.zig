@@ -2,6 +2,7 @@
 const std = @import("std");
 const sqbyte = @import("sqbyte");
 const json = @import("json.zig");
+const catalog = @import("catalog.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Database = sqbyte.Database;
@@ -154,6 +155,7 @@ pub fn findRelation(arena: Allocator, db: *Database, name: []const u8) !Relation
     } else {
         relation.read_only_reason = "Columns named rowid, _rowid_ and oid hide the rowid, so rows cannot be identified.";
     }
+    if (relation.read_only_reason == null and catalog.isInternal(name)) relation.read_only_reason = "Internal tables cannot be edited.";
     return relation;
 }
 
@@ -290,73 +292,51 @@ fn rowLimit(column_count: usize) usize {
     return @max(1, full_load_cell_limit / @max(1, column_count));
 }
 
-/// 列、インデックス、外部キー
+/// 列、制約、インデックス、トリガー、外部キー、CREATE 文
 pub fn writeStructure(arena: Allocator, w: *Writer, db: *Database, name: []const u8) !void {
     const relation = try findRelation(arena, db, name);
-    const quoted = try quoteIdentifier(arena, name);
+    const loaded = try catalog.retain(db);
+    defer loaded.release();
+    const table = if (relation.is_view) null else loaded.findTable(name);
     try w.writeAll("{\"name\":");
     try json.writeString(w, name);
-    try w.print(",\"type\":\"{s}\",\"withoutRowid\":{},\"sql\":", .{ if (relation.is_view) "view" else "table", relation.is_without_rowid });
-    {
-        const statement = try prepare(db, "SELECT sql FROM sqlite_schema WHERE name = ?", &.{.{ .text = name }});
-        defer statement.deinit();
-        try json.writeCell(w, if (try statement.step()) statement.column(0) else .null);
-    }
+    try w.print(",\"type\":\"{s}\",\"internal\":{},\"withoutRowid\":{},\"sql\":", .{ if (relation.is_view) "view" else "table", catalog.isInternal(name), relation.is_without_rowid });
+    try catalog.writeStoredSql(w, db, name);
     try w.writeAll(",\"columns\":[");
     {
-        const statement = try db.prepare(try std.mem.concat(arena, u8, &.{ "PRAGMA table_xinfo(", quoted, ")" }));
+        const statement = try db.prepare(try std.mem.concat(arena, u8, &.{ "PRAGMA table_xinfo(", try quoteIdentifier(arena, name), ")" }));
         defer statement.deinit();
         var count: usize = 0;
         while (try statement.step()) : (count += 1) {
             if (count > 0) try w.writeByte(',');
+            const column_name = textOf(statement.column(1));
             try w.writeAll("{\"name\":");
-            try json.writeString(w, textOf(statement.column(1)));
+            try json.writeString(w, column_name);
             try w.writeAll(",\"type\":");
             try json.writeString(w, textOf(statement.column(2)));
             try w.print(",\"notNull\":{},\"default\":", .{sqbyte.toInt(statement.column(3)) != 0});
             try json.writeCell(w, statement.column(4));
-            try w.print(",\"primaryKey\":{d},\"hidden\":{d}}}", .{ sqbyte.toInt(statement.column(5)), sqbyte.toInt(statement.column(6)) });
+            try w.print(",\"primaryKey\":{d},\"hidden\":{d}", .{ sqbyte.toInt(statement.column(5)), sqbyte.toInt(statement.column(6)) });
+            try catalog.writeColumnDetails(w, table, column_name);
+            try w.writeByte('}');
         }
     }
-    try w.writeAll("],\"indexes\":[");
-    try writeIndexes(arena, w, db, quoted);
-    try w.writeAll("],\"foreignKeys\":[");
+    try w.writeByte(']');
+    try catalog.writeTableDetails(w, db, loaded, name);
+    try w.writeAll(",\"foreignKeys\":[");
     var count: usize = 0;
-    if (!relation.is_view) try writeForeignKeys(arena, w, db, name, null, &count);
+    if (!relation.is_view) try writeForeignKeys(arena, w, db, loaded, name, null, &count);
     try w.writeAll("],\"referencedBy\":[");
     count = 0;
-    if (!relation.is_view) for (try tableNames(arena, db)) |child| try writeForeignKeys(arena, w, db, child, name, &count);
+    if (!relation.is_view) for (try tableNames(arena, db)) |child| try writeForeignKeys(arena, w, db, loaded, child, name, &count);
     try w.writeAll("],\"readOnlyReason\":");
     if (relation.read_only_reason) |reason| try json.writeString(w, reason) else try w.writeAll("null");
     try w.writeByte('}');
 }
 
-fn writeIndexes(arena: Allocator, w: *Writer, db: *Database, quoted_table: []const u8) !void {
-    const statement = try db.prepare(try std.mem.concat(arena, u8, &.{ "PRAGMA index_list(", quoted_table, ")" }));
-    defer statement.deinit();
-    var count: usize = 0;
-    while (try statement.step()) : (count += 1) {
-        const index_name = textOf(statement.column(1));
-        if (count > 0) try w.writeByte(',');
-        try w.writeAll("{\"name\":");
-        try json.writeString(w, index_name);
-        try w.print(",\"unique\":{},\"origin\":", .{sqbyte.toInt(statement.column(2)) != 0});
-        try json.writeString(w, textOf(statement.column(3)));
-        try w.print(",\"partial\":{},\"columns\":[", .{sqbyte.toInt(statement.column(4)) != 0});
-        const columns = try db.prepare(try std.mem.concat(arena, u8, &.{ "PRAGMA index_info(", try quoteIdentifier(arena, index_name), ")" }));
-        defer columns.deinit();
-        var column_count: usize = 0;
-        while (try columns.step()) : (column_count += 1) {
-            if (column_count > 0) try w.writeByte(',');
-            try json.writeCell(w, columns.column(2));
-        }
-        try w.writeAll("]}");
-    }
-}
-
 /// child の表の外部キーを書く。parent が null でなければ、その表を参照するものだけを、参照する表の名前を付けて書く。
 /// foreign_key_list は複数列のキーを列ごとの行で返すので、id ごとにまとめる。参照する列を省いたキーは、参照される表の主キーの列を書く
-fn writeForeignKeys(arena: Allocator, w: *Writer, db: *Database, child: []const u8, parent: ?[]const u8, count: *usize) !void {
+fn writeForeignKeys(arena: Allocator, w: *Writer, db: *Database, loaded: *const sqbyte.schema.Schema, child: []const u8, parent: ?[]const u8, count: *usize) !void {
     const statement = try db.prepare(try std.mem.concat(arena, u8, &.{ "PRAGMA foreign_key_list(", try quoteIdentifier(arena, child), ")" }));
     defer statement.deinit();
     var from: Writer.Allocating = .init(arena);
@@ -376,6 +356,7 @@ fn writeForeignKeys(arena: Allocator, w: *Writer, db: *Database, child: []const 
             try json.writeString(w, textOf(statement.column(5)));
             try w.writeAll(",\"onDelete\":");
             try json.writeString(w, textOf(statement.column(6)));
+            try w.print(",\"deferred\":{}", .{catalog.isDeferred(loaded, child, id)});
             current = id;
             parent_keys = if (statement.column(4) == .null) try primaryKeyNames(arena, try readColumns(arena, db, target)) else &.{};
         } else {
@@ -626,7 +607,7 @@ test "表の一覧と構造" {
     , fixture.take());
     try writeStructure(arena, w, fixture.db, "c\"1");
     try testing.expectEqualStrings(
-        \\{"name":"c\"1","type":"table","withoutRowid":true,"sql":"CREATE TABLE \"c\"\"1\"(a, b, pid REFERENCES p(id) ON DELETE CASCADE, PRIMARY KEY(b, a)) WITHOUT ROWID","columns":[{"name":"a","type":"","notNull":true,"default":null,"primaryKey":2,"hidden":0},{"name":"b","type":"","notNull":true,"default":null,"primaryKey":1,"hidden":0},{"name":"pid","type":"","notNull":false,"default":null,"primaryKey":0,"hidden":0}],"indexes":[{"name":"ci","unique":false,"origin":"c","partial":false,"columns":["pid"]},{"name":"sqlite_autoindex_c\"1_1","unique":true,"origin":"pk","partial":false,"columns":["b","a"]}],"foreignKeys":[{"table":"p","onUpdate":"NO ACTION","onDelete":"CASCADE","from":["pid"],"to":["id"]}],"referencedBy":[],"readOnlyReason":null}
+        \\{"name":"c\"1","type":"table","internal":false,"withoutRowid":true,"sql":"CREATE TABLE \"c\"\"1\"(a, b, pid REFERENCES p(id) ON DELETE CASCADE, PRIMARY KEY(b, a)) WITHOUT ROWID","columns":[{"name":"a","type":"","notNull":true,"default":null,"primaryKey":2,"hidden":0,"collation":null,"generated":null,"unique":false,"checks":[]},{"name":"b","type":"","notNull":true,"default":null,"primaryKey":1,"hidden":0,"collation":null,"generated":null,"unique":false,"checks":[]},{"name":"pid","type":"","notNull":false,"default":null,"primaryKey":0,"hidden":0,"collation":null,"generated":null,"unique":false,"checks":[]}],"strict":false,"autoincrement":false,"constraints":[{"kind":"PRIMARY KEY","name":null,"columns":[{"name":"b","expression":null,"collation":null,"descending":false},{"name":"a","expression":null,"collation":null,"descending":false}],"expression":null}],"indexes":[{"name":"sqlite_autoindex_c\"1_1","table":"c\"1","unique":true,"origin":"pk","where":null,"columns":[{"name":"b","expression":null,"collation":"BINARY","descending":false},{"name":"a","expression":null,"collation":"BINARY","descending":false}],"sql":null},{"name":"ci","table":"c\"1","unique":false,"origin":"c","where":null,"columns":[{"name":"pid","expression":null,"collation":"BINARY","descending":false}],"sql":"CREATE INDEX ci ON \"c\"\"1\"(pid)"}],"triggers":[],"foreignKeys":[{"table":"p","onUpdate":"NO ACTION","onDelete":"CASCADE","deferred":false,"from":["pid"],"to":["id"]}],"referencedBy":[],"readOnlyReason":null}
     , fixture.take());
     try testing.expectError(error.NotFound, writeStructure(arena, w, fixture.db, "missing"));
 }
@@ -643,7 +624,7 @@ test "参照する外部キーと、参照する列を省いた外部キー" {
     const w = &fixture.output.writer;
     try writeStructure(arena, w, fixture.db, "p");
     try testing.expect(std.mem.endsWith(u8, fixture.take(),
-        \\"foreignKeys":[],"referencedBy":[{"table":"c","onUpdate":"NO ACTION","onDelete":"NO ACTION","from":["x","y"],"to":["b","a"]},{"table":"d","onUpdate":"NO ACTION","onDelete":"NO ACTION","from":["z"],"to":["a"]}],"readOnlyReason":null}
+        \\"foreignKeys":[],"referencedBy":[{"table":"c","onUpdate":"NO ACTION","onDelete":"NO ACTION","deferred":false,"from":["x","y"],"to":["b","a"]},{"table":"d","onUpdate":"NO ACTION","onDelete":"NO ACTION","deferred":false,"from":["z"],"to":["a"]}],"readOnlyReason":null}
     ));
     try writeStructure(arena, w, fixture.db, "v");
     try testing.expect(std.mem.endsWith(u8, fixture.take(),

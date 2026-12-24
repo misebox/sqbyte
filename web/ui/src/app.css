@@ -152,14 +152,34 @@ body {
   background: var(--ground);
 }
 
+/* Opens the database properties. */
 .app__file {
   overflow: hidden;
   max-width: 28ch;
+  padding: 2px var(--so-space-1);
+  border: 0;
+  border-radius: var(--so-radius);
+  background: none;
+  color: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: ui-monospace, monospace;
   font-size: var(--so-font-size-lg);
   font-weight: 600;
+  cursor: pointer;
+}
+
+.app__file:hover {
+  background: color-mix(in oklab, var(--ground), var(--ink) 7%);
+}
+
+.app__file:focus-visible {
+  outline: 2px solid var(--key);
+  outline-offset: 1px;
+}
+
+.app__file--current {
+  color: var(--key);
 }
 
 /* The tabs fill the bar's height, so the selected tab's underline sits on the bar's bottom rule. */
@@ -232,10 +252,12 @@ body {
   margin: 0 0 var(--so-space-2);
 }
 
+/* min-height keeps the height of the tabs in a head without them. */
 .app__table-head {
   display: flex;
   gap: var(--so-space-4);
   align-items: stretch;
+  min-height: 40px;
   padding: 0 var(--so-space-3);
   box-shadow: inset 0 -1px 0 var(--rule);
 }
@@ -253,6 +275,14 @@ body {
   font-family: ui-monospace, monospace;
   font-size: var(--so-font-size-lg);
   font-weight: 600;
+}
+
+.app__kind {
+  align-self: center;
+  margin-inline-start: calc(-1 * var(--so-space-2));
+  color: var(--quiet);
+  font-size: var(--so-font-size-sm);
+  white-space: nowrap;
 }
 
 /* ---- Side menu ---- */
@@ -786,18 +816,108 @@ body {
   background: var(--so-bg-subtle);
 }
 
-/* ---- Structure ---- */
+/* ---- Structure, indexes, triggers and database properties ---- */
 
-.structure section + section {
-  margin-top: var(--so-space-4);
+.details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-5);
+  max-width: 1100px;
 }
 
-.structure h3 {
+.details__section h3,
+.details__heading {
   display: flex;
   gap: var(--so-space-2);
   align-items: center;
   margin: 0 0 var(--so-space-2);
   font-size: var(--so-font-size-lg);
+  font-weight: 600;
+}
+
+.details__heading h3 {
+  margin: 0;
+}
+
+.details__count {
+  color: var(--quiet);
+  font-size: var(--so-font-size-sm);
+  font-weight: 400;
+}
+
+.details__options {
+  margin: 0;
+}
+
+.details__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--so-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--so-space-2) var(--so-space-5);
+  align-items: baseline;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--quiet);
+  font-size: var(--so-font-size-sm);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.code,
+.chip {
+  font-family: ui-monospace, monospace;
+  font-size: var(--so-font-size-sm);
+}
+
+.chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--so-space-1);
+}
+
+.chip {
+  padding: 1px var(--so-space-1);
+  border: 1px solid var(--rule);
+  border-radius: var(--so-radius);
+  white-space: nowrap;
+}
+
+/* A name that opens the table, index or trigger it names. */
+.object-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--key);
+  font: inherit;
+  font-family: ui-monospace, monospace;
+  text-align: start;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--key) 40%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.object-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.object-link:focus-visible {
+  outline: 2px solid var(--key);
+  outline-offset: 1px;
+  border-radius: 2px;
 }
 
 .sql-text {

@@ -19,6 +19,16 @@ zig build test
 
 macOS では、動的ライブラリに `strip -x` を実行するとさらに約 50 KB 減る。
 
+CLI と sqbyte-web は、`scripts/install.sh` で速度優先でビルドし、`~/.local/bin` に入れられる。
+
+```sh
+scripts/install.sh                     # 両方
+scripts/install.sh cli                 # CLI だけ
+PREFIX=/usr/local scripts/install.sh   # /usr/local/bin に入れる
+```
+
+sqbyte-web のビルドには bun が要る（[sqbyte-web](#sqbyte-web)）。
+
 ## CLI
 
 ```sh

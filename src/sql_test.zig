@@ -132,6 +132,10 @@ test "式と型変換" {
     try expectFresh("SELECT substr('héllo', -4, 2), instr('abc', 'c'), round(2.567, 2), typeof(x'00'), printf('%05.1f|%s', 3.14159, 'z')", "él|3|2.57|blob|003.1|z");
     try expectFresh("SELECT date('2024-01-31', '+1 month'), strftime('%Y-%j', '2024-12-31'), unixepoch('1970-01-02')", "2024-03-02|2024-366|86400");
     try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
+    // STRICT 表の ANY 列は値を変えない。STRICT でない表の ANY は NUMERIC
+    const strict_any = "CREATE TABLE s(a ANY, b ANY DEFAULT '7') STRICT; INSERT INTO s(a) VALUES('1'), (' 2 '); INSERT INTO s(a) SELECT '-0.0';";
+    try expectFresh(strict_any ++ "UPDATE s SET a = '1.0' WHERE a = '1'; SELECT typeof(a), a, typeof(b), a = 1 FROM s", "text|1.0|text|0\ntext| 2 |text|0\ntext|-0.0|text|0");
+    try expectFresh("CREATE TABLE n(a ANY); INSERT INTO n VALUES('1.0'), (' 2 '); SELECT typeof(a), a FROM n", "integer|1\ninteger|2");
 }
 
 test "ウィンドウ関数" {

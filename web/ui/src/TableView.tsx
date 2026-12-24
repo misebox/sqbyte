@@ -218,7 +218,9 @@ export function TableView(props: TableViewProps) {
     void reload();
   }
 
-  onSettled(() => props.onCommands({ save: () => void save(), discard }));
+  onSettled(() => {
+    props.onCommands({ save: () => void save(), discard });
+  });
   onCleanup(() => props.onCommands(undefined));
 
   const ready = () => {
@@ -716,7 +718,7 @@ export function TableView(props: TableViewProps) {
                 <p class="block-grid__failure">{source()?.failure()}</p>
               </Show>
               <div class="table-view__body">
-                <div class="table-view__grid" ref={grid} tabindex="0" onKeyDown={handleKeyDown}>
+                <div class="table-view__grid" ref={grid} tabindex="0" data-takes-typing onKeyDown={handleKeyDown}>
                   <Show
                     when={source()}
                     fallback={

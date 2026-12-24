@@ -183,6 +183,8 @@ pub const Mutation = struct {
                 if (ctx.column_mentions) |mentions| try mentions.note(binder.arena, table, target.*, name);
                 if (target.* == null and (!table.hasRowidNamed(name) or self.is_view) and !ctx.checks_names_only)
                     return ctx.fail("table {s} has no column named {s}", .{ table.name, name });
+                // rowid の名前は別名の列への代入にする。両方を書いたら、後に書いたほうを使う
+                if (target.* == null and table.hasRowidNamed(name)) target.* = table.rowid_alias;
                 if (target.*) |position| if (table.columns[position].generated != null)
                     return ctx.fail("cannot INSERT into generated column \"{s}\"", .{table.columns[position].name});
             }

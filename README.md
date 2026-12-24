@@ -104,7 +104,7 @@ sqbyte-web app.db --host 0.0.0.0 --allow-host db.example   # ほかのマシン�
 - ER 図は、表と外部キーから描く (ビューは描かない)。図の表をクリックするとその表を開く。表を選ぶと、その表と、参照する表、参照される表だけを描く。描く列 (表の名前だけ、主キー、主キーと外部キー、全部) を切り替え、SVG と PNG で保存できる。SQL エディターで DB を変えると描き直す。
 - rusterd の名前は文字、数字、`_` だけなので、ほかの文字を含む表と列の名前は、その文字を `_` に変えて描く。
 - SQL エディターは、構文を色分けし、表名、列名、キーワードを補完する (Ctrl+Space でも出す)。Cmd/Ctrl+Enter はカーソルのある文 (選んでいれば選んだ部分) を、Cmd/Ctrl+Shift+Enter は全体を実行する。結果はタブで最大 20 個残す。構文のエラーは、エディターの中で位置に印を付け、行と桁を出す。実行した SQL はブラウザーに履歴として 200 件まで残し、検索して呼び戻せる。
-- 「Explain」は、カーソルのある文を `EXPLAIN QUERY PLAN` で実行し、結果を木の形で出す。今の sqbyte は `EXPLAIN` に対応していないので、そのエラーを出す。
+- 「Explain」は、カーソルのある文を `EXPLAIN QUERY PLAN` で実行し、結果を木の形で出す。
 - ほかのプロセス (sqlite3 やアプリ) が DB を変えると、表の一覧、ER 図、表の行を読み直す。サーバーは DB ファイルと WAL ファイルの大きさ、更新時刻、ヘッダーの変更カウンターを 250 ms ごとに見る。sqlite3 で書いてから、待っている要求にサーバーが答えるまで 17〜34 ms だった (Apple Silicon)。保存していない編集がある表は読み直さず、ほかのプロセスが変えたことを知らせる。編集は消えない。
 - 表と、SQL の結果 (読むだけの 1 文) を CSV、JSON、SQL (`CREATE TABLE` と `INSERT`) で全行ダウンロードできる。CSV と JSON の書き方は SQLite の CLI の `.mode csv` と `.mode json` と同じ。DB ファイルは、1 つの読み取りのトランザクションの中で読んだ写しをダウンロードする。
 - CSV と JSON を、ある表か新しい表に取り込める。最初の 20 行と、どの欄をどの列に入れるかを確かめてから、1 つのトランザクションで入れる。CSV の値は SQLite の `.import` と同じく文字列として入れ、列の型に従って変わる。JSON の数は数、`true` と `false` は 1 と 0、オブジェクトと配列は JSON の文字列にする。
@@ -137,6 +137,18 @@ sqbyte-web app.db --host 0.0.0.0 --allow-host db.example   # ほかのマシン�
 - JSON 関数 (JSON5 の入力を含む)、`->` / `->>`、`json_each()` / `json_tree()`
 - ロールバックジャーナルと WAL による復旧、複数プロセスからの利用 (ロックも SQLite と互換)
 - `VACUUM`、`auto_vacuum` (`NONE` / `FULL` / `INCREMENTAL`)、`incremental_vacuum`
+- `EXPLAIN QUERY PLAN` (`EXPLAIN` は対応しない)
+
+`EXPLAIN QUERY PLAN` は、sqbyte のプランナーが選んだ計画を、SQLite と同じ列 (`id`、`parent`、`notused`、`detail`) で返す。文は実行しない。`detail` は SQLite と同じ書き方にするが、計画の作り方が違うので、次の点で SQLite と違う。
+
+- FROM 句の副問い合わせ、ビュー、CTE は外側の問い合わせに展開しないので、常に `CO-ROUTINE` か `MATERIALIZE` の行がある
+- `EXISTS` は結合に書き換えず、`CORRELATED SCALAR SUBQUERY` で示す
+- インデックスのない結合のハッシュ表は `AUTOMATIC INDEX` (副問い合わせの行なら `AUTOMATIC COVERING INDEX`) で示す。`BLOOM FILTER` の行はない
+- `GROUP BY` と `DISTINCT` は常にハッシュ表で集めるので、インデックスの順に読めるときも `USE TEMP B-TREE` の行がある
+- 複合 SELECT は、並べ替えずに併合する `UNION` だけを `MERGE (UNION)` で示し、それ以外は `COMPOUND QUERY` で示す
+- テーブル値関数は `SCAN 名前 VIRTUAL TABLE` で示す (`INDEX` の番号はない)。ウィンドウ関数の段は示さない
+- 副問い合わせの番号は、内側と左のものから振る。複合 SELECT の各 SELECT には番号を振らないので、SQLite と番号がずれることがある
+- `id` は 1 からの連番、`notused` は 0。CLI は行をそのまま出す (SQLite の CLI は木の形にする)
 
 外部キーの検査は、SQLite と違って既定で有効になる。`PRAGMA foreign_keys = OFF` で、接続ごとに無効にできる。既存の違反は `PRAGMA foreign_key_check` で調べられる。
 

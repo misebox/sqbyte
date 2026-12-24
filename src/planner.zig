@@ -86,6 +86,16 @@ fn maskOfAll(sources: []const *Source, exprs: []const *Expr) u64 {
     return mask;
 }
 
+/// 使う列が全てインデックスにあり、表の行を読まずに済むか
+pub fn coversUsedColumns(source: *const Source, index: *const schema.Index) bool {
+    columns: for (source.columns, 0..) |column, i| {
+        if (!column.is_used or i == index.table.rowid_alias) continue;
+        for (index.fields) |field| if (field == @as(u16, @intCast(i))) continue :columns;
+        return false;
+    }
+    return true;
+}
+
 const Planner = struct {
     arena: Allocator,
     sources: []*Source,
@@ -411,15 +421,6 @@ const Planner = struct {
         return choice;
     }
 
-    fn coversUsedColumns(source: *const Source, index: *const schema.Index) bool {
-        columns: for (source.columns, 0..) |column, i| {
-            if (!column.is_used or i == index.table.rowid_alias) continue;
-            for (index.fields) |field| if (field == @as(u16, @intCast(i))) continue :columns;
-            return false;
-        }
-        return true;
-    }
-
     // ---- 結合順 ----
 
     fn isEligible(self: *const Planner, position: usize, placed: u64) bool {
@@ -570,7 +571,7 @@ fn reverseToSatisfy(path: Path, terms: []const OrderTerm) ?bool {
 fn orderedScan(source: *const Source, terms: []const OrderTerm, allows_lookups: bool) ?Path {
     for (source.scan.table.table.indexes) |index| {
         if (index.where_text != null) continue;
-        if (!allows_lookups and !Planner.coversUsedColumns(source, index)) continue;
+        if (!allows_lookups and !coversUsedColumns(source, index)) continue;
         var path: Path = .{ .kind = .index, .index = index };
         path.is_reverse = reverseToSatisfy(path, terms) orelse continue;
         return path;
@@ -628,7 +629,7 @@ fn coveringScan(source: *const Source) ?Path {
     var narrowest: ?*const schema.Index = null;
     for (table.indexes) |index| {
         if (index.where_text != null or index.fields.len >= stored_columns) continue;
-        if (!Planner.coversUsedColumns(source, index)) continue;
+        if (!coversUsedColumns(source, index)) continue;
         if (narrowest == null or index.fields.len < narrowest.?.fields.len) narrowest = index;
     }
     return if (narrowest) |index| .{ .kind = .index, .index = index } else null;

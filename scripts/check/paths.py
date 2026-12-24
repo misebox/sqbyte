@@ -1,4 +1,4 @@
-"""確認用のスクリプトが使う場所。SQBYTE で比べる sqbyte の CLI を替えられる"""
+"""確認用のスクリプトが使う場所と CLI。SQBYTE で比べる sqbyte の CLI を替えられる"""
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -9,3 +9,8 @@ SQLITE = os.path.join(SQLITE_DIRECTORY, "sqlite3")
 SQBYTE = os.environ.get("SQBYTE", os.path.join(ROOT, "zig-out", "bin", "sqbyte"))
 
 os.makedirs(WORK, exist_ok=True)
+
+
+def cli(program: str) -> list[str]:
+    """CLI を動かすコマンドの先頭。SQLite の CLI は制御文字を ^N のように書き換えるので、sqbyte と同じくそのまま出させる"""
+    return [program, "-escape", "off"] if program == SQLITE else [program]

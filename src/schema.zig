@@ -287,15 +287,18 @@ pub const Schema = struct {
         const columns = try arena.alloc(Column, definition.columns.len);
         var stored: std.ArrayList(u16) = .empty;
         for (definition.columns, columns, 0..) |column, *target, i| {
+            // STRICT 表の ANY 列は値を変えずに保存する
+            const is_strict_any = definition.is_strict and std.ascii.eqlIgnoreCase(column.type_name, "ANY");
+            const affinity: value_module.Affinity = if (is_strict_any) .blob else .fromDeclaration(column.type_name);
             target.* = .{
                 .name = column.name,
                 .type_name = column.type_name,
-                .affinity = .fromDeclaration(column.type_name),
+                .affinity = affinity,
                 .collation = column.collation,
                 .is_not_null = column.is_not_null,
                 .not_null_conflict = column.not_null_conflict,
                 .default_text = column.default_text,
-                .missing_value = if (column.default_text) |text| try constantValue(arena, text, .fromDeclaration(column.type_name)) orelse .null else .null,
+                .missing_value = if (column.default_text) |text| try constantValue(arena, text, affinity) orelse .null else .null,
                 .generated = column.generated,
             };
             if (target.isVirtual()) continue;

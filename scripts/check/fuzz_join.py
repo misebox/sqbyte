@@ -1,6 +1,6 @@
 """ランダムな外部結合の結果を SQLite と比べる: fuzz_join.py SEED 件数"""
 import random, subprocess, sys
-from paths import SQBYTE, SQLITE, WORK
+from paths import SQBYTE, SQLITE, WORK, cli
 S=WORK+"/"
 seed,n=int(sys.argv[1]),int(sys.argv[2]); r=random.Random(seed)
 out=["create table t1(a,b);create table t2(a,c);create table t3(a integer primary key,d);create table t4(b,c,d);create table t5(a collate nocase,e);",
@@ -35,7 +35,7 @@ for i in range(n):
     out.append(f"select '#{i}'; select * from (select {sel} from {f}{w});" if r.random()<.2 else f"select '#{i}'; select {sel} from {f}{w};")
 open(S+"jf.sql","w").write("\n".join(out))
 def run(p):
-    o=subprocess.run([p,":memory:"],stdin=open(S+"jf.sql"),capture_output=True,text=True).stdout
+    o=subprocess.run([*cli(p),":memory:"],stdin=open(S+"jf.sql"),capture_output=True,text=True).stdout
     d={}
     for b in o.split("#")[1:]:
         h,*rows=b.split("\n"); d[int(h)]=sorted(x for x in rows if x)
@@ -45,7 +45,7 @@ bad=[i for i in range(n) if a.get(i)!=b.get(i)]
 setup=[l for l in out if not l.startswith("select")]
 def fails(i):
     q=[l for l in out if l.startswith(f"select '#{i}';")]
-    e=subprocess.run([SQLITE,":memory:"],input="\n".join(setup+q),capture_output=True,text=True).stderr
+    e=subprocess.run([*cli(SQLITE),":memory:"],input="\n".join(setup+q),capture_output=True,text=True).stderr
     return "mbiguous" in e
 bad=[i for i in bad if a.get(i) or not fails(i)]
 print(seed,"bad",len(bad),"rows",sum(map(len,a.values())))

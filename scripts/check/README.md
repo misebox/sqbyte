@@ -36,4 +36,6 @@ zig build -Doptimize=fast     # 比べる sqbyte の CLI (zig-out/bin/sqbyte)
 3. `replay`（`replay/`）が、同じ SQL を sqbyte で実行した結果を書き出す
 4. 結果をブロックごとに比べ、違いを `tmp/check/report.txt` に書く
 
+`EXPLAIN QUERY PLAN` の行は、木の形と `detail` だけを比べる。`id` と `notused` は SQLite の内部の値なので比べない。プランナーの選ぶ計画が SQLite と違うブロックは、`known-differences.txt` に入れてある。
+
 1 と 2 の結果は `tmp/check/corpus/` に残り、次からは 3 と 4 だけを行う。`known-differences.txt` は、既知の違いの「テスト名 #ブロック番号」の一覧。違いを直したか、受け入れると決めたら、`--update` で置き換える。

@@ -132,6 +132,10 @@ test "式と型変換" {
     try expectFresh("SELECT substr('héllo', -4, 2), instr('abc', 'c'), round(2.567, 2), typeof(x'00'), printf('%05.1f|%s', 3.14159, 'z')", "él|3|2.57|blob|003.1|z");
     try expectFresh("SELECT date('2024-01-31', '+1 month'), strftime('%Y-%j', '2024-12-31'), unixepoch('1970-01-02')", "2024-03-02|2024-366|86400");
     try expectFresh("CREATE TABLE t(i INT, r REAL, s TEXT, n); INSERT INTO t VALUES('12', 3, 4, 5.0); SELECT typeof(i), typeof(r), typeof(s), typeof(n), i = '12' FROM t", "integer|real|text|real|1");
+    // STRICT 表の ANY 列は値を変えない。STRICT でない表の ANY は NUMERIC
+    const strict_any = "CREATE TABLE s(a ANY, b ANY DEFAULT '7') STRICT; INSERT INTO s(a) VALUES('1'), (' 2 '); INSERT INTO s(a) SELECT '-0.0';";
+    try expectFresh(strict_any ++ "UPDATE s SET a = '1.0' WHERE a = '1'; SELECT typeof(a), a, typeof(b), a = 1 FROM s", "text|1.0|text|0\ntext| 2 |text|0\ntext|-0.0|text|0");
+    try expectFresh("CREATE TABLE n(a ANY); INSERT INTO n VALUES('1.0'), (' 2 '); SELECT typeof(a), a FROM n", "integer|1\ninteger|2");
 }
 
 test "ウィンドウ関数" {
@@ -197,6 +201,15 @@ test "制約と UPSERT" {
     try expectFresh(setup ++ "INSERT OR REPLACE INTO t(k, n) VALUES('A', 1); INSERT OR IGNORE INTO t(k) VALUES('a'); SELECT * FROM t", "2|A|1");
     try expectFresh(setup ++ "INSERT INTO t(k, n) VALUES('A', 5) ON CONFLICT(k) DO UPDATE SET n = n + excluded.n RETURNING id, n", "1|12");
     try expectFresh(setup ++ "CREATE UNIQUE INDEX p ON t(n) WHERE id > 1; INSERT INTO t(n) VALUES(7); INSERT INTO t(n) VALUES(7)", "error: UNIQUE constraint failed: t.n");
+}
+
+test "rowid の別名がある表の INSERT は、rowid の名前の列にも値を入れる" {
+    const setup = "CREATE TABLE k(id INTEGER PRIMARY KEY, v);";
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES(5, 1); INSERT INTO k(oid, v) SELECT '6', 2; SELECT id, rowid, v FROM k", "5|5|1\n6|6|2");
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES('x', 1)", "error: datatype mismatch");
+    // 両方を書いたら、後に書いたほうを使う
+    try expectFresh(setup ++ "INSERT INTO k(id, _rowid_, v) VALUES(1, 2, 0), (NULL, 3, 0); INSERT INTO k(rowid, id, v) VALUES(8, 9, 0); SELECT id FROM k", "2\n3\n9");
+    try expectFresh(setup ++ "INSERT INTO k VALUES(5, 1); INSERT INTO k(rowid, v) VALUES(5, 2) ON CONFLICT DO UPDATE SET v = excluded.rowid * 10 + excluded.v; SELECT * FROM k", "5|52");
 }
 
 test "ビュー・トリガー・外部キー" {
@@ -801,6 +814,7 @@ test "書かない文だけが読み取り専用になる" {
         .{ .sql = "SELECT * FROM t", .is_read_only = true },
         .{ .sql = "PRAGMA table_info(t)", .is_read_only = true },
         .{ .sql = "INSERT INTO t VALUES(1)", .is_read_only = false },
+        .{ .sql = "EXPLAIN QUERY PLAN DELETE FROM t", .is_read_only = true },
         .{ .sql = "CREATE TABLE u(b)", .is_read_only = false },
         .{ .sql = "PRAGMA user_version = 1", .is_read_only = false },
         .{ .sql = "BEGIN", .is_read_only = false },
@@ -810,4 +824,30 @@ test "書かない文だけが読み取り専用になる" {
         defer statement.deinit();
         try testing.expectEqual(case.is_read_only, statement.isReadOnly());
     }
+}
+
+test "EXPLAIN QUERY PLAN は、選んだ計画を SQLite と同じ形の行で返し、文を実行しない" {
+    const db = try Database.open(testing.allocator, ":memory:", .{});
+    defer db.close();
+    try db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE INDEX tb ON t(b); CREATE TABLE u(x, y); INSERT INTO t VALUES(1, 2, 3)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t", "1|0|0|SCAN t");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t WHERE b = 1", "1|0|0|SEARCH t USING INDEX tb (b=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT b FROM t WHERE b > 1", "1|0|0|SEARCH t USING COVERING INDEX tb (b>?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1", "1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM u, t WHERE t.a = u.x", "1|0|0|SCAN u\n2|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT * FROM t ORDER BY c", "1|0|0|SCAN t\n2|0|0|USE TEMP B-TREE FOR ORDER BY");
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT (SELECT y FROM u WHERE x = a) FROM t",
+        \\1|0|0|SCAN t
+        \\2|0|0|CORRELATED SCALAR SUBQUERY 1
+        \\3|2|0|SCAN u
+    );
+    try expectSql(db, "EXPLAIN QUERY PLAN SELECT a FROM t UNION ALL SELECT x FROM u",
+        \\1|0|0|COMPOUND QUERY
+        \\2|1|0|LEFT-MOST SUBQUERY
+        \\3|2|0|SCAN t
+        \\4|1|0|UNION ALL
+        \\5|4|0|SCAN u
+    );
+    try expectSql(db, "EXPLAIN QUERY PLAN DELETE FROM t WHERE a = 1; SELECT count(*) FROM t", "1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)\n1");
+    try expectSql(db, "EXPLAIN SELECT 1", "error: EXPLAIN without QUERY PLAN is not supported");
 }

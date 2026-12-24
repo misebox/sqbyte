@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 
-from paths import HERE, SQBYTE, SQLITE, WORK
+from paths import HERE, SQBYTE, SQLITE, WORK, cli
 
 PREFIX = re.compile(r"^(Parse error|Runtime error|Error) near line \d+: ")
 
@@ -28,9 +28,7 @@ def clean(output):
 
 
 def run(program, database, sql):
-    # SQLite の CLI は制御文字を ^@ のように書き換える。sqbyte と同じく、そのまま出させる
-    options = ["-escape", "off"] if program == SQLITE else []
-    result = subprocess.run([program, *options, database], input=sql, capture_output=True, timeout=600)
+    result = subprocess.run([*cli(program), database], input=sql, capture_output=True, timeout=600)
     return clean((result.stdout + result.stderr).decode(errors="replace"))
 
 

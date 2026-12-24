@@ -22,6 +22,7 @@ REPLAY = os.path.join(REPLAY_PREFIX, "bin", "replay")
 REPORT = os.path.join(WORK, "report.txt")
 KNOWN = os.path.join(HERE, "known-differences.txt")
 UNSUPPORTED = re.compile(r"not supported|not support", re.I)
+EXPLAIN = re.compile(r"\bEXPLAIN\s+QUERY\s+PLAN\b", re.I)
 
 
 def blocks(path):
@@ -33,6 +34,19 @@ def blocks(path):
                 result[key] = []
             elif key is not None:
                 result[key].append(line.rstrip("\n"))
+    return result
+
+
+def plan(lines):
+    """EXPLAIN QUERY PLAN の行を、木の深さと detail にする。id と notused は SQLite の内部の値なので比べない"""
+    depth, result = {}, []
+    for line in lines:
+        fields = line.split("|", 3)
+        if len(fields) < 4 or not all(field.isdigit() for field in fields[:3]):
+            result.append(line)
+            continue
+        depth[fields[0]] = depth.get(fields[1], -1) + 1
+        result.append("  " * depth[fields[0]] + fields[3])
     return result
 
 
@@ -75,6 +89,8 @@ def one(name):
             continue
         if any(UNSUPPORTED.search(line) for line in got if line.startswith("Error")):
             broken = True
+        if EXPLAIN.search(text):
+            got, expected[number] = plan(got), plan(expected[number])
         if got == expected[number]:
             same += 1
         elif broken:

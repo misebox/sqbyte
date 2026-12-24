@@ -4,6 +4,8 @@ pub const Database = database.Database;
 pub const Statement = database.Statement;
 pub const Value = database.Value;
 pub const Error = database.Error;
+/// 読み込んだスキーマ。Database.schema の型
+pub const schema = @import("schema.zig");
 pub const formatNumber = @import("value.zig").formatNumber;
 pub const toInt = @import("value.zig").toInt;
 pub const toReal = @import("value.zig").toReal;

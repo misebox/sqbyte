@@ -142,6 +142,8 @@ pub const Trigger = struct {
     timing: ast.TriggerTiming,
     event: ast.TriggerEvent,
     update_columns: []const []const u8,
+    when_text: ?[]const u8,
+    body_text: []const u8,
     text: []const u8,
     is_running: bool = false,
     is_compiling: bool = false,
@@ -255,6 +257,8 @@ pub const Schema = struct {
                     .timing = definition.timing,
                     .event = definition.event,
                     .update_columns = definition.update_columns,
+                    .when_text = definition.when_text,
+                    .body_text = definition.body_text,
                     .text = definition.text,
                 };
                 try self.triggers.append(arena, trigger);

@@ -1,12 +1,12 @@
 """生成列 (と WITHOUT ROWID) の乱数比較: fuzz_generated.py SEED 件数 表示数 [--without-rowid]"""
 import os, random, subprocess, sys
 
-from paths import SQBYTE as OWN, SQLITE as REF, WORK as S
+from paths import SQBYTE as OWN, SQLITE as REF, WORK as S, cli
 
 WITHOUT = '--without-rowid' in sys.argv
 
 def run(binary, path, sql):
-    p = subprocess.run([binary, path], input=sql, capture_output=True, text=True, timeout=60)
+    p = subprocess.run([*cli(binary), path], input=sql, capture_output=True, text=True, timeout=60)
     return p.stdout, p.returncode, p.stderr
 
 def literal(r):

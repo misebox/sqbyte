@@ -2,7 +2,7 @@
 使い方: crash_wal.py <回数> [synchronous]"""
 import os, random, shutil, subprocess, sys, tempfile, time
 
-from paths import SQBYTE, SQLITE, WORK as S
+from paths import SQBYTE, SQLITE, WORK as S, cli
 
 ROUNDS = int(sys.argv[1])
 SYNCHRONOUS = sys.argv[2] if len(sys.argv) > 2 else "FULL"
@@ -22,7 +22,7 @@ WRITER = f"PRAGMA cache_size=10; PRAGMA synchronous={SYNCHRONOUS}; PRAGMA wal_au
 
 
 def run(engine, path, sql):
-    return subprocess.run([engine, path], input=sql, capture_output=True, text=True)
+    return subprocess.run([*cli(engine), path], input=sql, capture_output=True, text=True)
 
 
 random.seed(11)

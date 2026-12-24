@@ -199,6 +199,15 @@ test "制約と UPSERT" {
     try expectFresh(setup ++ "CREATE UNIQUE INDEX p ON t(n) WHERE id > 1; INSERT INTO t(n) VALUES(7); INSERT INTO t(n) VALUES(7)", "error: UNIQUE constraint failed: t.n");
 }
 
+test "rowid の別名がある表の INSERT は、rowid の名前の列にも値を入れる" {
+    const setup = "CREATE TABLE k(id INTEGER PRIMARY KEY, v);";
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES(5, 1); INSERT INTO k(oid, v) SELECT '6', 2; SELECT id, rowid, v FROM k", "5|5|1\n6|6|2");
+    try expectFresh(setup ++ "INSERT INTO k(rowid, v) VALUES('x', 1)", "error: datatype mismatch");
+    // 両方を書いたら、後に書いたほうを使う
+    try expectFresh(setup ++ "INSERT INTO k(id, _rowid_, v) VALUES(1, 2, 0), (NULL, 3, 0); INSERT INTO k(rowid, id, v) VALUES(8, 9, 0); SELECT id FROM k", "2\n3\n9");
+    try expectFresh(setup ++ "INSERT INTO k VALUES(5, 1); INSERT INTO k(rowid, v) VALUES(5, 2) ON CONFLICT DO UPDATE SET v = excluded.rowid * 10 + excluded.v; SELECT * FROM k", "5|52");
+}
+
 test "ビュー・トリガー・外部キー" {
     try expectFresh(
         \\CREATE TABLE t(a); CREATE TABLE log(text); CREATE VIEW v AS SELECT a * 2 AS d FROM t;

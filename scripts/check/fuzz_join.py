@@ -1,7 +1,7 @@
 """ランダムな外部結合の結果を SQLite と比べる: fuzz_join.py SEED 件数"""
-import random, subprocess, sys
-from paths import SQBYTE, SQLITE, WORK
-S=WORK+"/"
+import random, shutil, subprocess, sys
+from paths import SQBYTE, SQLITE, run_directory
+S=run_directory()+"/"
 seed,n=int(sys.argv[1]),int(sys.argv[2]); r=random.Random(seed)
 out=["create table t1(a,b);create table t2(a,c);create table t3(a integer primary key,d);create table t4(b,c,d);create table t5(a collate nocase,e);",
 "create index i1 on t1(a);create index i2 on t2(c,a);create index i4 on t4(b,d);"]
@@ -51,3 +51,4 @@ bad=[i for i in bad if a.get(i) or not fails(i)]
 print(seed,"bad",len(bad),"rows",sum(map(len,a.values())))
 for i in bad[:3]:
     print([l for l in out if l.startswith(f"select '#{i}';")][0]); print(" want",a.get(i)[:6] if a.get(i) is not None else None,"\n got ",b.get(i)[:6] if b.get(i) is not None else None)
+shutil.rmtree(S)

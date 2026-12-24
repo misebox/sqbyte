@@ -7,12 +7,14 @@ known-differences.txt にない違いを表示する。--update は known-differ
 今の結果で置き換える。先に setup.sh を実行しておく。
 """
 import concurrent.futures
+import functools
 import os
 import re
+import shutil
 import subprocess
 import sys
 
-from paths import HERE, SQLITE_DIRECTORY, WORK
+from paths import HERE, SQLITE_DIRECTORY, WORK, run_directory
 
 TESTS = os.path.join(SQLITE_DIRECTORY, "test")
 RECORD = os.path.join(SQLITE_DIRECTORY, "record")
@@ -50,28 +52,32 @@ def plan(lines):
     return result
 
 
-def run(command, output, seconds):
+def run(command, output, seconds, directory):
     with open(output, "wb") as f:
         try:
-            p = subprocess.run(command, stdout=f, stderr=subprocess.PIPE, timeout=seconds, cwd=CORPUS)
+            p = subprocess.run(command, stdout=f, stderr=subprocess.PIPE, timeout=seconds, cwd=directory)
             return p.returncode, p.stderr.decode(errors="replace")
         except subprocess.TimeoutExpired:
             return "timeout", ""
 
 
-def one(name):
+def one(name, run_work):
     base = os.path.join(CORPUS, name)
+    # テストが作る DB ファイルは、テストごとのディレクトリーに置く
+    work = os.path.join(run_work, name)
+    os.mkdir(work)
     if not os.path.exists(base + ".expected"):
         try:
-            subprocess.run(["/usr/bin/tclsh", os.path.join(HERE, "extract.tcl"), os.path.join(TESTS, name + ".test"), base + ".sql"], timeout=30, capture_output=True, cwd=CORPUS)
+            subprocess.run(["/usr/bin/tclsh", os.path.join(HERE, "extract.tcl"), os.path.join(TESTS, name + ".test"), base + ".sql"], timeout=30, capture_output=True, cwd=work)
         except subprocess.TimeoutExpired:
             pass
-        if run([RECORD, base + ".sql"], base + ".expected", 30)[0] != 0:
+        if run([RECORD, base + ".sql"], base + ".expected", 30, work)[0] != 0:
             # 途中までの期待値を残すと、次の実行で正しい期待値として使ってしまう
             os.remove(base + ".expected")
             return name, None
-    code, err = run([REPLAY, base + ".sql"], base + ".actual", 120)
-    expected, actual = blocks(base + ".expected"), blocks(base + ".actual")
+    actual_path = os.path.join(work, "actual")
+    code, err = run([REPLAY, base + ".sql"], actual_path, 120, work)
+    expected, actual = blocks(base + ".expected"), blocks(actual_path)
     texts = open(base + ".sql", errors="replace").read().split("--==")
     same = diff = tainted = 0
     found = []
@@ -107,16 +113,18 @@ def main():
     os.makedirs(CORPUS, exist_ok=True)
     subprocess.run(["zig", "build", "-Doptimize=safe", "-p", REPLAY_PREFIX], cwd=os.path.join(HERE, "replay"), check=True)
 
+    run_work = run_directory()
     total = [0, 0, 0]
     rows = []
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for name, result in pool.map(one, names):
+        for name, result in pool.map(functools.partial(one, run_work=run_work), names):
             if result is None:
                 continue
             same, diff, tainted, code, err, found = result
             for i, n in enumerate((same, diff, tainted)):
                 total[i] += n
             rows.append((name, code, err, found))
+    shutil.rmtree(run_work)
     print("same", total[0], "diff", total[1], "after-unsupported", total[2])
 
     texts = {}
